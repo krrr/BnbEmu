@@ -797,8 +797,10 @@ class MonsterBattleController(
     /** 检查当前小关全部目标是否清空：末关触发最终胜利，中间关触发无缝换盘。 */
     private fun checkStageClear() {
         val nextBoardRef: MapRef?
+        val nextStageSpec: MonsterStageSpec?
         val stageSnapshot: MonsterStageSpec
         val winnerSlot: Int
+        val despawnIds: List<Int>
         synchronized(lock) {
             if (battle.isDestroyed || battle.gameOverSent || transitionPending || boardLoadPending) return
             if (stageObjectives.isEmpty()) return
@@ -809,9 +811,30 @@ class MonsterBattleController(
 
             stageSnapshot = currentStage
             nextBoardRef = MapCatalog.nextMonsterBoard(stageSnapshot.mapName)
+            nextStageSpec = nextBoardRef?.let { MapCatalog.of(it.mapId)?.monsterStage }
             winnerSlot = battle.slotStates.indices.firstOrNull { battle.slotStates[it].isHuman } ?: chiefSlotProvider()
-            if (nextBoardRef != null) {
+            if (nextBoardRef != null && nextStageSpec != null) {
                 transitionPending = true
+                // 客户端 S169 mode=2 换盘时会直接释放旧 CPlayMap，但 CNetSyncMan 不会清空 +0x3C/+0x54 活怪表；
+                // 必须在发 S169 mode=2 前对所有未释放的初始怪/动态怪/投射物补发 S179，防止旧怪持悬空地图指针跨关崩溃。
+                val remaining = LinkedHashSet<Int>()
+                for (id in 0 until stageSnapshot.initialCount) {
+                    if (id !in releasedObjects) remaining += id
+                }
+                for (id in spawnedObjects.keys) {
+                    if (id !in releasedObjects) remaining += id
+                }
+                for (id in projectileObjects) {
+                    if (id !in releasedObjects) remaining += id
+                }
+                despawnIds = remaining.sorted()
+                for (id in despawnIds) {
+                    releasedObjects.add(id)
+                    spawnedObjects.remove(id)
+                    projectileObjects.remove(id)
+                }
+            } else {
+                despawnIds = emptyList()
             }
         }
 
@@ -821,10 +844,8 @@ class MonsterBattleController(
             return
         }
 
-        val nextStageSpec = MapCatalog.of(nextBoardRef.mapId)?.monsterStage
         if (nextStageSpec == null) {
             Logger.warn("[Monster] 下一关 ${nextBoardRef.name} 缺少 StageClearScript，改按最终关结算")
-            synchronized(lock) { transitionPending = false }
             battle.finishMonsterVictory(winnerSlot, detail = "怪物关通关(${stageSnapshot.mapName})")
             return
         }
@@ -832,18 +853,21 @@ class MonsterBattleController(
         Logger.info("[Monster] 中间关通关: ${stageSnapshot.mapName} -> 即将切换至 ${nextBoardRef.name} (nativeMapId=${nextBoardRef.themeId})")
         battle.pauseForStageTransition()
         val settlement = battle.settleIntermediateStage()
-        battle.broadcast(
-            InitGameResult(mode = 0, mapId = 0),
-            GameResult(
-                winnerTeam = WINNER_TEAM_HUMAN,
-                delayMs = 500,
-                expBefore = settlement?.expBefore ?: 0,
-                expAfter = settlement?.expAfter ?: battle.config.winExpAfter,
-                lucciGained = settlement?.lucciGained ?: battle.config.winLucci,
-                slots = battle.resultSlots(),
-                missionClear = false,
-            ),
+        val transitionPackets = ArrayList<PKT>(despawnIds.size + 2)
+        for (id in despawnIds) {
+            transitionPackets += MonsterDespawn(id, 1)
+        }
+        transitionPackets += InitGameResult(mode = 0, mapId = 0)
+        transitionPackets += GameResult(
+            winnerTeam = WINNER_TEAM_HUMAN,
+            delayMs = 500,
+            expBefore = settlement?.expBefore ?: 0,
+            expAfter = settlement?.expAfter ?: battle.config.winExpAfter,
+            lucciGained = settlement?.lucciGained ?: battle.config.winLucci,
+            slots = battle.resultSlots(),
+            missionClear = false,
         )
+        battle.broadcast(*transitionPackets.toTypedArray())
 
         val waitMs = if (battle.config.monsterStageTransitionDelayOverrideMs >= 0L) {
             battle.config.monsterStageTransitionDelayOverrideMs

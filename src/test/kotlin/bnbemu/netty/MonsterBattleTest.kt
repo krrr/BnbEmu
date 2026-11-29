@@ -929,6 +929,36 @@ class MonsterBattleTest {
     }
 
     @Test
+    fun `intermediate stage clear despawns surviving NoInfluence and dynamic monsters before S169 mode 2`() {
+        val ctrl = startMonsterBoard("MonTurtle01")
+        // Spawn a recurring NoInfluence=1 red starfish (class 11) in slot 64 while keeping initial NoInfluence 0..3 alive
+        handleBuf(encodeReq { Encode2(19); EncodeBuffer(scriptInitBytes(11)) }, MonsterCreateReq)
+        ch.outboundMessages().clear()
+
+        val objectives = ctrl.currentStage.objectives.sorted()
+        assertEquals((4..27).toList(), objectives)
+        for (id in objectives) {
+            ctrl.onDamage(id, 1, 0)
+            ctrl.onDestroy(id, 1)
+        }
+
+        val pkts = collectUntilOp(169, minCount = 2)
+        val despawnIds = pkts.filter { opcodeOf(it) == 179 }.map { pkt ->
+            val b = encode(pkt)
+            try {
+                b.Decode2
+            } finally {
+                b.release()
+            }
+        }
+        // Objectives 4..27 were despawned individually on C137; 0..3 and dynamic 64 must be despawned on transition before S169 mode=2
+        assertEquals((4..27).toList() + listOf(0, 1, 2, 3, 64), despawnIds)
+        val first169Idx = pkts.indexOfFirst { opcodeOf(it) == 169 }
+        val last179Idx = pkts.indexOfLast { opcodeOf(it) == 179 }
+        assertTrue(last179Idx < first169Idx, "All S179 despawns must precede transition settlement and S169 mode=2")
+    }
+
+    @Test
     fun `final boss clear emits missionClear true while player death and timeout emit loss without crashing`() {
         // 1. Final boss clear (MonPen03) -> missionClear = 1, winnerTeam = 0
         val ctrl = startMonsterBoard("MonPen03")
