@@ -78,4 +78,4 @@
     抓包 `5a 5a a5 22 55 5a` = 0/0/75/15/0。实现见 `packet/EnterSessionResult.kt`，
     回归见 `src/test/kotlin/bnbemu/netty/EnterSessionResultTest.kt`。
 
-- **大厅聊天（C→S op 18）**：参见 `handler/lobby/ChatMsg.kt`（客户端发送 `E1(chatType) + E1(1) + DecodeTokenStr(文字)`；S→C 显示聊天 opcode 尚未确定）。
+- **大厅聊天（C→S op 18 → S→C op 21 / op 23）**：参见 `handler/lobby/ChatMsgReq.kt` 与 `packet/ChatMessage.kt`（客户端发送 `E1(chatType) + E1(1) + DecodeTokenStr(文字)`；全体回 S→C op 21 `EncodeCipherStr("$name : $text") + E1(0)`，大厅/房间/对局共用；队伍回 S→C op 23 `EncodeCipherStr("$name : $text")`）。

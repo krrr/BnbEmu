@@ -10,6 +10,7 @@ import bnbemu.packet.ClientStage
 import bnbemu.server.Room
 import org.tinylog.kotlin.Logger
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 const val MAX_DUMP_LEN = 99
 
@@ -45,12 +46,22 @@ class ClientSocket : SimpleChannelInboundHandler<ByteBuf>() {
      */
     var shopReturnStage: Int = ClientStage.Lobby.value
 
+    val isConnected: Boolean
+        get() = ::ctx.isInitialized && ::ch.isInitialized && ch.isActive
+
     override fun handlerAdded(ctx: ChannelHandlerContext) {
         this.ctx = ctx
         this.ch = ctx.channel()
+        activeSockets += this
+    }
+
+    override fun handlerRemoved(ctx: ChannelHandlerContext) {
+        activeSockets -= this
+        super.handlerRemoved(ctx)
     }
 
     override fun channelInactive(ctx: ChannelHandlerContext) {
+        activeSockets -= this
         Room.leaveIfMember(this)
         super.channelInactive(ctx)
     }
@@ -117,5 +128,15 @@ class ClientSocket : SimpleChannelInboundHandler<ByteBuf>() {
 
     fun close() {
         ctx.close()
+    }
+
+    companion object {
+        private val activeSockets = ConcurrentHashMap.newKeySet<ClientSocket>()
+
+        /** 当前处于大厅舞台且已绑定玩家档案的活跃连线（供大厅聊天广播）。 */
+        fun lobbyClients(): List<ClientSocket> =
+            activeSockets.filter {
+                it.isConnected && it.playerId != null && it.stage == ClientStage.Lobby.value
+            }
     }
 }

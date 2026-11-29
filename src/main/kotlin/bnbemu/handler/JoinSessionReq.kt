@@ -8,6 +8,7 @@ import bnbemu.packet.user.CoupleStateSync
 import bnbemu.packet.DynamicMapInfo
 import bnbemu.packet.FxConfig
 import bnbemu.packet.ItemDef
+import bnbemu.packet.ChatSystemNotice
 import bnbemu.packet.lobby.JoinSessionResult
 import bnbemu.packet.lobby.lobbyRosterFor
 import bnbemu.packet.user.MyPageSlots
@@ -121,5 +122,9 @@ val JoinSessionReq = PKTHandler { c ->
                 ?: lobbyRosterFor(PlayerService.activeProfile.charName, PlayerService.activeProfile.userId)
         ),
         SessionList(),
+        ChatSystemNotice(CHANNEL_OPEN_SOURCE_NOTICE),
     )
 }
+
+private const val CHANNEL_OPEN_SOURCE_NOTICE =
+    "This standalone version is free and open-source. If you paid for it, you were scammed."

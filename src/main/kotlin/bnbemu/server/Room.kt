@@ -188,7 +188,7 @@ class Room {
         get() = slots.asSequence()
             .mapNotNull { it.client } // 取得所有slot中有玩家的 ClientSocket
             .filter { runCatching { it.ch }.isSuccess && runCatching { it.ctx }.isSuccess }  // 初始化，防止在单元测试等场景抛出异常
-            .distinctBy { it.ch.id() } // 過濾掉 2P 的重複連線 對2P只會發一次
+            .distinctBy { it.ch } // 過濾掉 2P 的重複連線 (不用 ch.id() 是因 EmbeddedChannel 共用單例 id)
 
     // ========================================================================
     // 地图人数上限 → 更换地图后自动踢出超额的电脑玩家 (2026-11-12)

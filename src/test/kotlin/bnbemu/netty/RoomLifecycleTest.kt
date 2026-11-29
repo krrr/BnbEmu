@@ -3,7 +3,7 @@ package bnbemu.netty
 import bnbemu.domain.PlayerProfile
 import bnbemu.handler.StageInitReq
 import bnbemu.handler.StageStateSyncReq
-import bnbemu.handler.lobby.ChatMsg
+import bnbemu.handler.lobby.ChatMsgReq
 import bnbemu.handler.lobby.CreateSessionReq
 import bnbemu.handler.lobby.RoomDetailInfoReq
 import bnbemu.handler.room.ShopToRoomReq
@@ -216,7 +216,7 @@ class RoomLifecycleTest {
             with(ChangeEquipReq) { equipBuf.handle(cs) }
             assertEquals(0, equipBuf.readableBytes())
 
-            // 4. ChatMsg (op 18): "!notice hi" (E1(0) + E1(1) + EncodeCipherStr("!notice hi"))
+            // 4. ChatMsgReq (op 18): "!notice hi" (E1(0) + E1(1) + EncodeCipherStr("!notice hi"))
             val chatBuf = Unpooled.buffer().apply {
                 SendPacketBase(this).apply {
                     Encode1(0)
@@ -224,7 +224,7 @@ class RoomLifecycleTest {
                     EncodeCipherStr("!notice hi")
                 }
             }
-            with(ChatMsg) { chatBuf.handle(cs) }
+            with(ChatMsgReq) { chatBuf.handle(cs) }
             assertEquals(0, chatBuf.readableBytes())
         } finally {
             ch.finishAndReleaseAll()

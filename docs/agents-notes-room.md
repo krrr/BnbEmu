@@ -47,7 +47,7 @@
   也不要再靠"紧跟一发 op 122 补回"（op 122 排在前面的批次里那种补救会反而丢钱）；
   ⚠️ 不要顺手补发 op 198/60：op 198 会先清空客户端背包再按 op 60 重建实际装扮；
   房间/对局形象只依赖 op 20 与 op 105，表情/动作表 op 60 等下次进频道握手 op 81 再同步即可。
-  实现 `handler/lobby/ChatMsg.kt` 的 `forceSetCurrentBomber`；回归测试 `DebugCharCommandTest.kt`。
+  实现 `handler/lobby/ChatMsgReq.kt` 的 `forceSetCurrentBomber`；回归测试 `DebugCharCommandTest.kt`。
 - **房间内选择地图（C→S op 85 SelectMapReq / S→C op 108 SelectMap，2026-11-03 逆向 CA.exe 确认）**：在房间界面选择地图时由客户端发出 **op 85 (0x55)**（CA.exe 中 `0x51c60f` 触发，原 TW_5 为 op 97）。body = `E2(themeId) + E4(mapId)`（6 字节，实测 `A5 75 96 CA 53 3A` → themeId 28, mapId 175）。
   ⚠️ 发包后客户端在 `0x51c65b` 设置选图等待锁 `[esi + 0x2f78] = 1` 并调用虚表 `[+0x1c4](0)` 禁用选图按钮。
   **服务端响应必须下发 S→C op 108 SelectMap**（原 TW_5 误标为 112；112 实为开局 165B 对局地图与出生点初始化 `GameStartMapInfo`）。

@@ -7,7 +7,6 @@ OnConnEstablished: 7
 CrashInfo: 8
 EnterChannelStageReq: 9
 ChannelsStateReq: 15
-# ⚠️ 舊 TW/CN/JP 表把聊天放在 op 25, 真實 EN 客戶端發的是 op 18 (綁定見檔尾 ChatMsg)
 Unk_25: 25
 AdminNotifyMsg: 26
 SystemCmd: 27
@@ -110,8 +109,8 @@ RegisterSessionKey: 297
 UserStageSyncReq: 302
 SelfUserInfoReq: 310
 CreateSessionReq: 75
-# ⚠️ 目前只確認 C→S 方向。S→C 的「顯示聊天」opcode 尚未確定:
-ChatMsg: 18
+# S→C 對應 op 21 ChatMessage (全體) / op 23 TeamChatMessage (隊伍):
+ChatMsgReq: 18
 UserInfoReq: 73
 MyPageReq: 301
 

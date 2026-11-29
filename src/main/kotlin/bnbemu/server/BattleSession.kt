@@ -842,7 +842,7 @@ class BattleSession(
      * 调试专用：只广播 S→C op159 [BomberDie]，**不改** `matchState`、**不触发**结算。
      *
      * 用途：验证"op159 到底会不会让客户端播死亡音效 / 进入状态 17"。
-     * 对局中在聊天框输入 `!die <slot>` 即可触发（见 handler/ChatMsg.kt，仅 debugMode；
+     * 对局中在聊天框输入 `!die <slot>` 即可触发（见 handler/ChatMsgReq.kt，仅 debugMode；
      * 前缀不能是 `/`，`/` 开头的整行会被客户端命令表吃掉，op 18 根本不会发出）。
      */
     fun debugBroadcastBomberDie(slotId: Int) {

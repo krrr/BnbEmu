@@ -6,13 +6,16 @@ import bnbemu.netty.ClientSocket
 import bnbemu.netty.Decode1
 import bnbemu.netty.DecodeTokenStr
 import bnbemu.netty.PKTHandler
+import bnbemu.packet.ChatMessage
 import bnbemu.packet.ClientStage
 import bnbemu.packet.ROOM_STAGE_IDS
 import bnbemu.packet.StageNotice
+import bnbemu.packet.TeamChatMessage
 import bnbemu.packet.room.SlotBomber
 import bnbemu.packet.user.UserDynamicInfo
 import bnbemu.server.Room
 import bnbemu.server.bomber
+import bnbemu.server.color
 import bnbemu.service.PlayerService
 import bnbemu.service.player
 import org.tinylog.kotlin.Logger
@@ -29,21 +32,19 @@ import org.tinylog.kotlin.Logger
  *   - 文字欄**已套角色名令牌變換**（"asf" → `D6 08 3C`，與 op 72/81 同款 encodeName，
  *     見 packet/SessionList.kt 的 encodeName/decodeName）。
  *
- * ⚠️ 目前只實作「接收與解析」，**不回包也不廣播**，原因：
- *   S→C 的「顯示聊天」opcode 尚未確定。曾誤判為 op 18（依據 CA.exe 0x4EDBBE 的解析流程），
- *   但經全 exe 引用掃描確認該函數**沒有任何呼叫者**（死代碼），且 CStage 大廳分派鏈
- *   （0x502B38 起）也不含 0x12 分支 —— 客戶端收到 op 18 會落到默認分支直接忽略。
- *   要釘死正確 opcode 需要真實伺服器的聊天抓包。
- *
- * 另註：客戶端自己**不做本地回顯**，所以在上面的 opcode 確定之前，打字在畫面上不會有反應。
+ * 客戶端不做本地回顯，需由服務端回傳 S→C 顯示封包（見 `packet/ChatMessage.kt`）：
+ *   - `chatType == 0`（全體）→ 回傳 **S→C op 21** `ChatMessage`（`EncodeCipherStr("$senderName : $text") + Encode1(0)`）：
+ *     大廳走 `CLobbyStage` → `CChatStage::sub_4EEB50` → `sub_4ED834`；
+ *     房間走 `CSessionStage::sub_4F5924` → `sub_4F5593` → `sub_4ED834`；
+ *     對局走 `S2C_Op21_BattleChat`（角色頭頂 3000ms 氣泡）+ `sub_4F5924` → `sub_4ED834`（局內聊天框）。
+ *   - `chatType == 1`（隊伍）→ 回傳 **S→C op 23** `TeamChatMessage`（`EncodeCipherStr("$senderName : $text")`）。
  */
-val ChatMsg = PKTHandler { c ->
+val ChatMsgReq = PKTHandler { c ->
     val chatType = Decode1
     Decode1 // 觀測恆為 1，語義未定
     val text = DecodeTokenStr
 
-    // 目前僅記錄，供後續確定 S→C 顯示 opcode 後接上廣播
-    Logger.info("[ChatMsg] 收到聊天 type=$chatType 文字=\"$text\"")
+    Logger.info("[ChatMsgReq] 收到聊天 type=$chatType 文字=\"$text\"")
 
     // 调试命令（仅 debugMode，聊天框输入；前缀推荐 !，别用 /）：
     // ⚠️ / 开头的整行会被客户端本地吃掉：CA.exe 0x004EB22D 先判首字节 == 47 ('/')，
@@ -112,15 +113,15 @@ val ChatMsg = PKTHandler { c ->
         if (notice != null) {
             val msg = notice.groupValues[1].trim()
             if (msg.isEmpty()) {
-                Logger.warn("[ChatMsg] notice 命令缺少文本，已忽略")
+                Logger.warn("[ChatMsgReq] notice 命令缺少文本，已忽略")
             } else if (msg.length > MAX_NOTICE_LEN) {
-                Logger.warn("[ChatMsg] notice 文本过长 (${msg.length} > $MAX_NOTICE_LEN)，已忽略")
+                Logger.warn("[ChatMsgReq] notice 文本过长 (${msg.length} > $MAX_NOTICE_LEN)，已忽略")
             } else {
                 val pkt = StageNotice(msg)
                 // 房间里有其他玩家就一起看，否则至少回给自己（单机时 Room.current?.uniqueClients 可能为空）
                 val clients = Room.current?.uniqueClients?.toList().orEmpty()
                 if (clients.isEmpty()) c send pkt else clients.forEach { it send pkt }
-                Logger.info("[ChatMsg] 下发 op22 公告 \"$msg\" 给 ${maxOf(clients.size, 1)} 条连线")
+                Logger.info("[ChatMsgReq] 下发 op22 公告 \"$msg\" 给 ${maxOf(clients.size, 1)} 条连线")
             }
         }
 
@@ -128,9 +129,46 @@ val ChatMsg = PKTHandler { c ->
         val charCmd = DEBUG_CHAR.find(cmd)
         if (charCmd != null) forceSetCurrentBomber(c, charCmd.groupValues[1].toInt())
     }
+
+    broadcastChat(c, chatType, text)
 }
 
-// 命令名固定不带前缀（ChatMsg 里已把行首的 ! # @ ~ 等符号剥掉；/ 前缀到不了服务端）
+/**
+ * 将 C→S op 18 收到的聊天消息广播回客户端显示：
+ * - 在房间/对局内：广播给房间内成员（team 模式仅发给同 color 队友）
+ * - 在大厅/房间外：广播给当前大厅活跃连接（并包含发送者自身）
+ */
+private fun broadcastChat(c: ClientSocket, chatType: Int, text: String) {
+    if (text.isBlank()) return
+
+    val senderName = c.player?.charName?.takeIf { it.isNotBlank() } ?: "Player"
+    val room = Room.current
+    val inRoom = room != null && room.uniqueClients.any { it === c }
+
+    val (pkt, targets) = if (chatType == 1) {
+        TeamChatMessage(senderName, text) to if (inRoom) teamRecipients(room, c) else listOf(c)
+    } else {
+        ChatMessage(senderName, text) to if (inRoom) {
+            room.uniqueClients.toList()
+        } else {
+            (ClientSocket.lobbyClients() + c).distinct()
+        }
+    }
+
+    targets.filter { it.isConnected }.forEach { it send pkt }
+}
+
+private fun teamRecipients(room: Room, sender: ClientSocket): List<ClientSocket> {
+    val senderColor = room.slots.firstOrNull { it.isHuman && it.client === sender }?.color?.toInt()
+        ?: return listOf(sender)
+    val teammates = room.slots
+        .filter { it.isHuman && it.color.toInt() == senderColor }
+        .mapNotNull { it.client }
+        .distinct()
+    return if (sender in teammates) teammates else teammates + sender
+}
+
+// 命令名固定不带前缀（ChatMsgReq 里已把行首的 ! # @ ~ 等符号剥掉；/ 前缀到不了服务端）
 private val DEBUG_DIE = Regex("^die" + BLANK + "(\\d+)")
 private val DEBUG_LIST = Regex("^list" + BLANK + "([\\d,\\s]+)")
 private val DEBUG_ST = Regex("^st" + BLANK + "(\\d+)" + BLANK + "(\\d+)(.*)")
@@ -186,14 +224,14 @@ private fun bomberLabel(id: Int): String =
 private fun forceSetCurrentBomber(c: ClientSocket, bomber: Int) {
     if (bomber !in 0..MAX_BOMBER_ID) {
         Logger.warn(
-            "[ChatMsg] char: 角色 id 必须在 0..$MAX_BOMBER_ID" +
+            "[ChatMsgReq] char: 角色 id 必须在 0..$MAX_BOMBER_ID" +
                 "（客户端 CBomberAttr 只有 32 条记录），收到 $bomber，已忽略"
         )
         return
     }
     val player = c.player
     if (player == null) {
-        Logger.warn("[ChatMsg] char: 当前连线未绑定玩家档案（playerId=${c.playerId}），无法设置角色，已忽略")
+        Logger.warn("[ChatMsgReq] char: 当前连线未绑定玩家档案（playerId=${c.playerId}），无法设置角色，已忽略")
         return
     }
 
@@ -234,12 +272,12 @@ private fun forceSetCurrentBomber(c: ClientSocket, bomber: Int) {
         else -> "舞台 ${c.stage} 非房间，op105 未下发"
     }
     Logger.info(
-        "[ChatMsg] char 强制设置角色 ${bomberLabel(before)} → ${bomberLabel(bomber)} | " +
+        "[ChatMsgReq] char 强制设置角色 ${bomberLabel(before)} → ${bomberLabel(bomber)} | " +
             "服务端 bomber=${player.bomber}（装备槽 ${player.equips.size} 件不变） | " +
             "客户端 op20 bomber=$bomber lucci=${player.lucci} | $where"
     )
     if (CharacterType.entries.none { it.value == bomber }) {
-        Logger.warn("[ChatMsg]   ⚠️ $bomber 不在 CharacterType 表里，已按原值下发；模型/动作可能缺失")
+        Logger.warn("[ChatMsgReq]   ⚠️ $bomber 不在 CharacterType 表里，已按原值下发；模型/动作可能缺失")
     }
 }
 
@@ -255,11 +293,11 @@ private fun forceSetCurrentBomber(c: ClientSocket, bomber: Int) {
     ⚠️ 不能用 `DecodeStr`——它先按 ACP 转字符串，windows-1252 对 `0x81/0x8D/0x8F/0x90/0x9D`
     是有损的，令牌会坏。正确做法是 `Decode2` 取长度后直接 `readBytes`。
   - **客户端不做任何本地回显**，服务器不回包则玩家打出的字在画面上毫无反应。
-  - ⚠️ **S→C 的「显示聊天」opcode 尚未确定**。曾误判为 op 18（依据 `0x004EDBBE` 的解析流程：
-    读 DecodeStr 整行 + Decode4 会话数值 + Decode1 类型，用 `" : "`（`0x008A0414`）切分说话者/内容，
-    并在 `0x004EDC75` 用 `sessionMgr->GetSessionId(0)` 比对会话数值），但经全 exe 引用扫描确认
-    `0x004EDBBE` 及其所在分派器 `0x004EEB62` **没有任何调用者**（死代码），且 CStage 大厅分派链
-    （`0x00502B38` 起）不含 `0x12` 分支 —— 客户端收到 op 18 会落到默认分支直接忽略。
-    **需要真实服务器的聊天抓包才能钉死该 opcode**（抓包里没有聊天样本，静态分析也断了链）。
-  - 当前实现：`handler/ChatMsg.kt` 只做接收与解析（解码文字并打印），不广播。
+  - **S→C 显示聊天 opcode 已确认**（2026-11-29 补完 `CA.exe` 虚表继承链逆向）：
+    - 普通全体聊天（`chatType == 0`）回 **S→C op 21** `ChatMessage`：`EncodeCipherStr("$senderName : $text") + Encode1(0)`。
+      - 大厅 `CLobbyStage::sub_510287` → `CChatStage::sub_4EEB50` → `sub_4ED834`；
+      - 房间 `CSessionStage::sub_4F5924` → `sub_4F5593` → `sub_4ED834`；
+      - 对局 `CGameStage` → `S2C_Op21_BattleChat`（气泡）+ `sub_4F5924` → `sub_4ED834`（聊天框）。
+    - 队伍聊天（`chatType == 1`）回 **S→C op 23** `TeamChatMessage`：`EncodeCipherStr("$senderName : $text")`。
+    - 注：先前误判死代码的 `0x004EDBBE` 实为 `CChatStage::sub_4EEB50` 的 `op 18` 分支（公会聊天，需匹配 `sub_6CF40E(dword_993C40, 0)` 公会 ID）。
  */
