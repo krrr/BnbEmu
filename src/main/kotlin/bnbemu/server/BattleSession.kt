@@ -16,8 +16,8 @@ import bnbemu.packet.battle.DrillResult
 import bnbemu.packet.battle.GameResult
 import bnbemu.packet.battle.GameResultSlotSnapshot
 import bnbemu.packet.battle.InitGameResult
-import bnbemu.packet.battle.LucciDropEntry
-import bnbemu.packet.battle.LucciTileDrop
+import bnbemu.packet.battle.ItemDropEntry
+import bnbemu.packet.battle.DynamicItemDrop
 import bnbemu.packet.battle.MAP_SCRIPT_BOMB_ID_FIRST
 import bnbemu.packet.battle.MAP_SCRIPT_BOMB_ID_LAST
 import bnbemu.packet.battle.MAP_SCRIPT_SLOT
@@ -1152,7 +1152,7 @@ class BattleSession(
     }
 
     /**
-     * 金银岛金钱方块被炸开（`C→S op 134 LucciTileHitReq` → `S→C op 295 LucciTileDrop`）。
+     * 金银岛金钱方块被炸（`C→S op 134 LucciTileHitReq` → `S→C op 295 DynamicItemDrop`）。
      *
      * @param cells `(row, col)`，与 op 134 线序一致
      */
@@ -1174,10 +1174,10 @@ class BattleSession(
         if (targets.isEmpty()) return
 
         val drops = targets.map { (row, col) ->
-            LucciDropEntry(itemSeq = allocateDynamicItemSeq(), row = row, col = col)
+            ItemDropEntry(itemSeq = allocateDynamicItemSeq(), row = row, col = col)
         }
         broadcast(
-            LucciTileDrop(
+            DynamicItemDrop(
                 itemId = itemId,
                 sourceX = sourceX.coerceIn(0, 0xFFFF),
                 sourceY = sourceY.coerceIn(0, 0xFFFF),
@@ -1334,7 +1334,7 @@ class BattleSession(
         /**
          * 客户端 `CItemMan`（`sub_65DB41` / `sub_65DF5E`）动态道具序号保留区间（含端点）。
          * 总容量 1000 槽（`0..999`），`0..599` 给开局地图/箱子道具，`600..999` 供局内动态掉落
-         * （`S→C op 183 MonsterDropItem`、`S→C op 295 LucciTileDrop`）。
+         * （`S→C op 183 MonsterDropItem`、`S→C op 295 DynamicItemDrop`）。
          */
         const val DYNAMIC_ITEM_SEQ_FIRST = 600
         const val DYNAMIC_ITEM_SEQ_LAST = 999

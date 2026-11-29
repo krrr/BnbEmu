@@ -64,7 +64,7 @@ BombKickThrow: 141
 MovableBoxMove: 142
 EatItemResult: 143
 EatObstacleResult: 144
-LucciTileDrop: 295
+DynamicItemDrop: 295
 BomberDie: 159
 ReviveBomber: 160
 SetBomberState: 146

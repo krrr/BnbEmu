@@ -313,13 +313,13 @@
   **局内**叫「地图脚本控制权」（客户端 `sub_68848D` 就读它决定谁发 op 133）——
   开局那一发必须给 0 号槽补回这一位（`SetPlayer.mapScriptController`，由 `StartGameReq` 按
   `MapCatalog.of(mapId)?.hasMapScriptBombs` 传入），否则炮台全程哑火。
-  op 134 **不是炮台射击**，是「金钱方块（CGOTileLucci）被炸开、滚出一枚金币」的上报（`sub_578D5A`）：
+  op 134 **不是炮台射击**，是「金钱方块（CGOTileLucci）被炸、滚出一枚金币」的上报（`sub_578D5A`）：
   `E1 金币 itemId + E4 瓦片像素X + E4 瓦片像素Y + N×(row,col) 落点`，只有地图脚本控制权持有者发，
   客户端本地不建对象。
   **别回声 S→C 134**（那是另一个 1 字节包，会让所有客户端弹 UI）；原配回包是 **S→C op 295**
   （`sub_548AF3`：`E1(itemId) E2(sourceX) E2(sourceY) E1(count) + count×{E2(itemSeq), E1(row), E1(col)}`，
   `itemSeq` 与 `MonsterDropItem` 共用 `CItemMan` 动态池 `600..999`），见 `handler/battle/LucciTileHitReq.kt`、
-  `packet/battle/LucciTileDrop.kt`。
+  `packet/battle/DynamicItemDrop.kt`。
   详见`handler/battle/MapScriptBombReq.kt`、`packet/battle/MapScriptBomb.kt`。
 
 - 局内包第 1 栏 E2「context 槽号」= **客户端 CGameContext 在 CGameStage 里的下标（0/1/2）**，不是房间号：

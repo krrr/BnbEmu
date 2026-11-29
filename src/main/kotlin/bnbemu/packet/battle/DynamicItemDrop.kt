@@ -3,13 +3,13 @@ package bnbemu.packet.battle
 import bnbemu.netty.PKT
 
 /**
- * 单个金银岛掉落金币目标格。
+ * 动态道具掉落包，地图现存方块炸开掉落不走这套。例子：金银岛钱堆被炸掉落金币等。
  *
  * @property itemSeq `CItemMan` 动态池分配的序号（`600..999`）
  * @property row     落点行（`0..12`），先 row 后 col
  * @property col     落点列（`0..14`）
  */
-data class LucciDropEntry(
+data class ItemDropEntry(
     val itemSeq: Int,
     val row: Int,
     val col: Int,
@@ -31,13 +31,13 @@ data class LucciDropEntry(
  * 所以 [itemId] 可以是任意 `ItemAttr` 记录下标 —— 调试命令 `!ride` 就是用它把载具道具
  * 摆到角色脚下（见 `server/ChatDebugCommands.kt` 的 `spawnRideItem`）。
  */
-fun LucciTileDrop(
+fun DynamicItemDrop(
     itemId: Int,
     sourceX: Int,
     sourceY: Int,
-    drops: List<LucciDropEntry>,
+    drops: List<ItemDropEntry>,
 ) = PKT {
-    require(drops.size in 1..255) { "LucciTileDrop count must be 1..255, got ${drops.size}" }
+    require(drops.size in 1..255) { "DynamicItemDrop count must be 1..255, got ${drops.size}" }
     Encode1(itemId)
     Encode2(sourceX)
     Encode2(sourceY)

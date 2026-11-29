@@ -6,8 +6,8 @@ import bnbemu.handler.battle.LucciTileHitReq
 import bnbemu.handler.battle.decodeLucciTileHitRequest
 import bnbemu.handler.battle.decodeMapScriptBombRequest
 import bnbemu.handler.room.StartGameReq
-import bnbemu.packet.battle.LucciDropEntry
-import bnbemu.packet.battle.LucciTileDrop
+import bnbemu.packet.battle.ItemDropEntry
+import bnbemu.packet.battle.DynamicItemDrop
 import bnbemu.packet.battle.MAP_SCRIPT_BOMB_ID_FIRST
 import bnbemu.packet.battle.MAP_SCRIPT_BOMB_ID_LAST
 import bnbemu.packet.battle.MAP_SCRIPT_SLOT
@@ -433,14 +433,14 @@ class MapScriptBombTest {
     }
 
     @Test
-    fun lucciTileDropEncodesOp295WireFormat() {
-        val pkt = LucciTileDrop(
+    fun dynamicItemDropEncodesOp295WireFormat() {
+        val pkt = DynamicItemDrop(
             itemId = 38,
             sourceX = 160,
             sourceY = 119,
             drops = listOf(
-                LucciDropEntry(itemSeq = 600, row = 2, col = 3),
-                LucciDropEntry(itemSeq = 999, row = 4, col = 5),
+                ItemDropEntry(itemSeq = 600, row = 2, col = 3),
+                ItemDropEntry(itemSeq = 999, row = 4, col = 5),
             ),
         )
         assertEquals(295, OpcodeManager.getSendOp(pkt::class.java), "S→C op 295 = sub_548AF3")
@@ -497,7 +497,7 @@ class MapScriptBombTest {
             val (op, raw) = drainPackets().single()
             assertEquals(295, op)
             val seq = d2(raw, 6)
-            assertTrue(seq in 600..999, "LucciTileDrop seq=$seq 必须位于 CItemMan 动态池 600..999")
+            assertTrue(seq in 600..999, "DynamicItemDrop seq=$seq 必须位于 CItemMan 动态池 600..999")
             if (i == capacity) wrappedSeq = seq
         }
         assertEquals(600, wrappedSeq)

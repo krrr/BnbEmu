@@ -39,7 +39,7 @@ import org.tinylog.kotlin.Logger
  * ```
  * 解出来是 `itemId=38 / 瓦片像素 (0,79) → 瓦片格 (row1,col0) / 落点 (row1,col2)`。
  *
- * 回应必须是 **S→C op 295 (`LucciTileDrop` / `CA.exe` `sub_548AF3`)**：
+ * 回应必须是 **S→C op 295 (`DynamicItemDrop` / `CA.exe` `sub_548AF3`)**：
  * ```
  * E1(itemId) E2(sourceX) E2(sourceY) E1(count) + count × { E2(itemSeq), E1(row), E1(col) }
  * ```

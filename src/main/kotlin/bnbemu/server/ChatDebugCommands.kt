@@ -9,8 +9,8 @@ import bnbemu.packet.ClientStage
 import bnbemu.packet.ROOM_STAGE_IDS
 import bnbemu.packet.SYSTEM_CHAT_SENDER
 import bnbemu.packet.StageNotice
-import bnbemu.packet.battle.LucciDropEntry
-import bnbemu.packet.battle.LucciTileDrop
+import bnbemu.packet.battle.ItemDropEntry
+import bnbemu.packet.battle.DynamicItemDrop
 import bnbemu.packet.room.SlotBomber
 import bnbemu.packet.user.UserDynamicInfo
 import bnbemu.service.PlayerService
@@ -325,7 +325,7 @@ object ChatDebugCommands {
      * 调试命令 `!ride <vehicle> [row col]`：把一件载具道具「爆」在当前角色脚下。
      *
      * 这是让角色**当场坐上载具**的唯一可行路径 —— 骑乘完全是客户端本地行为：
-     * 服务端只能「把道具放到格子上」（S→C op 295 `LucciTileDrop`，客户端 `sub_548AF3`
+     * 服务端只能「把道具放到格子上」（S→C op 295 `DynamicItemDrop`，客户端 `sub_548AF3`
      * 逐格调 `CGameMap_SpawnGroundItem(map, srcX, srcY, row, col, itemSeq, itemType, 10)`）；
      * 之后客户端每帧检查自己所在格（`sub_5607AB(map, x, y)` → `sub_45CD3A`），
      * 见到道具就发 C→S op 110，收到回显的 S→C op 143 后走
@@ -369,11 +369,11 @@ object ChatDebugCommands {
         val itemSeq = b.allocateDynamicItemSeq()
         // 起飞像素 = 该格中心（x = 40*col + 20，y = 40*row + 39），抛物线极短，视觉上就是"脚下冒出"
         b.broadcast(
-            LucciTileDrop(
+            DynamicItemDrop(
                 itemId = itemType,
                 sourceX = col * CELL_PX + CELL_PX / 2,
                 sourceY = row * CELL_PX + CELL_PX - 1,
-                drops = listOf(LucciDropEntry(itemSeq = itemSeq, row = row, col = col)),
+                drops = listOf(ItemDropEntry(itemSeq = itemSeq, row = row, col = col)),
             )
         )
         reply("!ride: $key itemType=$itemType -> ground item seq=$itemSeq at ($row,$col)")
