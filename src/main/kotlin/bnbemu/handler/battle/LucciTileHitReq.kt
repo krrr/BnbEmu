@@ -39,11 +39,14 @@ import org.tinylog.kotlin.Logger
  * ```
  * 解出来是 `itemId=38 / 瓦片像素 (0,79) → 瓦片格 (row1,col0) / 落点 (row1,col2)`。
  *
+ * 回应必须是 **S→C op 295 (`LucciTileDrop` / `CA.exe` `sub_548AF3`)**：
+ * ```
+ * E1(itemId) E2(sourceX) E2(sourceY) E1(count) + count × { E2(itemSeq), E1(row), E1(col) }
+ * ```
  * ⚠️ **服务端不能把它翻成 S→C op 134 回传**：S→C 空间的 134 是另一个包（1 字节，
  * `S2C_GamePacket_Dispatch` 未识别后落到 `sub_4F5924` → `sub_68605C(CMainSystem+1444)`，
  * 帧循环里会拿它去播 UI 序列/弹窗），回声只会让所有客户端弹一次莫名的界面。
- * 更不能按「炮台开火」翻译成 op 139 —— 那会在金币格上凭空造一颗水泡
- *
+ * 更不能按「炮台开火」翻译成 op 139 —— 那会在金币格上凭空造一颗水泡。
  */
 data class LucciTileHitRequest(
     val itemId: Int,
@@ -69,16 +72,27 @@ val LucciTileHitReq = PKTHandler { c ->
     if (readableBytes() > 0) skipBytes(readableBytes())
 
     val room = Room.current ?: return@PKTHandler
+    val battle = room.battle ?: return@PKTHandler
     val slotIdx = room.slots.indexOfFirst { it.client === c }
     if (slotIdx < 0) return@PKTHandler
-    if ((room.slots[slotIdx].state.toInt() and FLAG_CHIEF) == 0 && debugMode) {
-        Logger.debug("[LucciTileHitReq] 非地图脚本控制权的槽位 $slotIdx 上报金币, 照记不改状态")
+    if ((room.slots[slotIdx].state.toInt() and FLAG_CHIEF) == 0) {
+        Logger.warn("[LucciTileHitReq] 非地图脚本控制权的槽位 $slotIdx 上报金币, 忽略")
+        return@PKTHandler
     }
 
-    Logger.info(
+    Logger.debug(
         "[LucciTileHitReq] slot=$slotIdx lucciItem=${request.itemId} " +
             "tile=(${request.tileRow},${request.tileCol}) px=(${request.sourceX},${request.sourceY}) " +
             "cells=${request.cells}"
+    )
+
+    battle.onLucciTileHit(
+        client = c,
+        mapId = room.activeMapId,
+        itemId = request.itemId,
+        sourceX = request.sourceX,
+        sourceY = request.sourceY,
+        cells = request.cells,
     )
 }
 

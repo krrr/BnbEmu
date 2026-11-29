@@ -1,0 +1,45 @@
+package bnbemu.packet.battle
+
+import bnbemu.netty.PKT
+
+/**
+ * 单个金银岛掉落金币目标格。
+ *
+ * @property itemSeq `CItemMan` 动态池分配的序号（`600..999`）
+ * @property row     落点行（`0..12`），先 row 后 col
+ * @property col     落点列（`0..14`）
+ */
+data class LucciDropEntry(
+    val itemSeq: Int,
+    val row: Int,
+    val col: Int,
+)
+
+/**
+ * S→C op 295 (`S2C_GamePacket_Dispatch` L293779 → `sub_548AF3` L278795)：
+ * 金银岛金钱方块 (`CGOTileLucci`) 被炸到后，广播金币从瓦片 `(sourceX, sourceY)` 飞向目标格 `(row, col)`。
+ *
+ * 与 `C→S op 134` (`sub_578D5A`) 的两处关键差异：
+ * 1. 起飞像素坐标 `sourceX / sourceY` 为 **2 字节** `E2`（`C→S op 134` 为 `E4`）。
+ * 2. 服务端按格从 `CItemMan` 动态保留池 (`600..999`) 分配 `itemSeq` 写入 `count × { E2(itemSeq), E1(row), E1(col) }`。
+ *
+ * 客户端收到后检查 `!sub_56133D(map, row, col, 1, 0)` 并调 `sub_55C96F(map, sourceX, sourceY, row, col, itemSeq, itemId, 10)`
+ * 播放抛物线吐金币动画并生成可拾取的 `CGOItem`。
+ */
+fun LucciTileDrop(
+    itemId: Int,
+    sourceX: Int,
+    sourceY: Int,
+    drops: List<LucciDropEntry>,
+) = PKT {
+    require(drops.size in 1..255) { "LucciTileDrop count must be 1..255, got ${drops.size}" }
+    Encode1(itemId)
+    Encode2(sourceX)
+    Encode2(sourceY)
+    Encode1(drops.size)
+    for (drop in drops) {
+        Encode2(drop.itemSeq)
+        Encode1(drop.row)
+        Encode1(drop.col)
+    }
+}

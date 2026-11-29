@@ -16,6 +16,8 @@ import bnbemu.packet.battle.DrillResult
 import bnbemu.packet.battle.GameResult
 import bnbemu.packet.battle.GameResultSlotSnapshot
 import bnbemu.packet.battle.InitGameResult
+import bnbemu.packet.battle.LucciDropEntry
+import bnbemu.packet.battle.LucciTileDrop
 import bnbemu.packet.battle.MAP_SCRIPT_BOMB_ID_FIRST
 import bnbemu.packet.battle.MAP_SCRIPT_BOMB_ID_LAST
 import bnbemu.packet.battle.MAP_SCRIPT_SLOT
@@ -1133,6 +1135,57 @@ class BattleSession(
         }
     }
 
+    private val dynamicItemLock = Any()
+    private var nextDynamicItemSeq = DYNAMIC_ITEM_SEQ_FIRST
+
+    /**
+     * 分配 `CItemMan` 动态道具序号（`600..999` 循环），供 `S→C op 183` 与 `S→C op 295` 共用。
+     */
+    internal fun allocateDynamicItemSeq(): Int = synchronized(dynamicItemLock) {
+        val seq = nextDynamicItemSeq
+        nextDynamicItemSeq = if (seq >= DYNAMIC_ITEM_SEQ_LAST) DYNAMIC_ITEM_SEQ_FIRST else seq + 1
+        seq
+    }
+
+    internal fun resetDynamicItemSeq() = synchronized(dynamicItemLock) {
+        nextDynamicItemSeq = DYNAMIC_ITEM_SEQ_FIRST
+    }
+
+    /**
+     * 金银岛金钱方块被炸开（`C→S op 134 LucciTileHitReq` → `S→C op 295 LucciTileDrop`）。
+     *
+     * @param cells `(row, col)`，与 op 134 线序一致
+     */
+    fun onLucciTileHit(
+        client: ClientSocket,
+        mapId: Int,
+        itemId: Int,
+        sourceX: Int,
+        sourceY: Int,
+        cells: List<Pair<Int, Int>>,
+    ) {
+        if (isDestroyed || gameOverSent) return
+        if (!isActiveClient(client)) return
+        if (itemId !in 1..255) return
+        val template = MapCatalog.of(mapId)
+        val targets = cells.distinct()
+            .filter { (row, col) -> template?.containsCell(col, row) != false }
+            .take(255)
+        if (targets.isEmpty()) return
+
+        val drops = targets.map { (row, col) ->
+            LucciDropEntry(itemSeq = allocateDynamicItemSeq(), row = row, col = col)
+        }
+        broadcast(
+            LucciTileDrop(
+                itemId = itemId,
+                sourceX = sourceX.coerceIn(0, 0xFFFF),
+                sourceY = sourceY.coerceIn(0, 0xFFFF),
+                drops = drops,
+            )
+        )
+    }
+
     // ========================================================================
     // 怪物模式内部支撑方法（供 MonsterBattleController 调用）
     // ========================================================================
@@ -1262,6 +1315,7 @@ class BattleSession(
         synchronized(bombs) { bombs.clear() }
         nextScriptBombId = MAP_SCRIPT_BOMB_ID_FIRST
         nextMonsterBombId = MONSTER_BOMB_ID_FIRST
+        resetDynamicItemSeq()
         movableBoxes.clear()
         movableBoxSentAt.clear()
         bombMoves.clear()
@@ -1276,5 +1330,13 @@ class BattleSession(
     companion object {
         const val MONSTER_BOMB_ID_FIRST = 0x6000
         const val MONSTER_BOMB_ID_LAST = 0x7FFF
+
+        /**
+         * 客户端 `CItemMan`（`sub_65DB41` / `sub_65DF5E`）动态道具序号保留区间（含端点）。
+         * 总容量 1000 槽（`0..999`），`0..599` 给开局地图/箱子道具，`600..999` 供局内动态掉落
+         * （`S→C op 183 MonsterDropItem`、`S→C op 295 LucciTileDrop`）。
+         */
+        const val DYNAMIC_ITEM_SEQ_FIRST = 600
+        const val DYNAMIC_ITEM_SEQ_LAST = 999
     }
 }

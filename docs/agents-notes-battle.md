@@ -60,19 +60,23 @@
     3. **2.5s 到期引爆（仅 S→C op 138 state=0）**：`BattleSession.onTick` 到期后仅广播 `SetBombState(bombId, state=0)`（不发 op 148）；客户端 `0x00534B18 -> 0x00534338` 按 `bombId` 查找到 `bomb+0x90` 匹配的水泡并调用 `0x00565E9F` 引爆、清除棋盘格与危险区、调用 `vtable[+0x0c](0)` 释放槽位水泡容量，AI 随即恢复移动与下一轮放泡。实现见 `handler/room/SetBomberEventReq.kt` + `packet/room/SetBomberEvent.kt` + `server/BattleSession.kt`；回归测试 `tools/test_ai_sync.py`。
     4. **飞镖引爆水泡（C→S op 121 + op 108 → S→C op 138）**：
        - `op 121` (`0x00539CC2`，入队点 `0x00465EC8`) 8B = `E1(0) E2(起点Xpx) E2(起点Ypx) E1(方向) E2(射程px)`；
-         `op 108` 6B = `E2(对象混淆ID) E1(gridX) E1(gridY) E2(delayMs)`，`delayMs` = `1200*射程px/1000 - 2*ping`（飞镖飞行时间）。
+         `op 108` 6B = `E2(targetObjectId) E1(gridX) E1(gridY) E2(delayMs)`，`delayMs` = `1200*射程px/1000 - 2*ping`（贴脸飞镖可能钳位为 0；水泡本地早爆亦发 `delayMs=0`）。
        - ⚠️ **飞镖命中绝不本地引爆**：`0x00465EC8` 命中分支只有 `CSendPacket_CtorWithOp(108)+Send`，全函数无 `sub_565E9F`；
          CGODart 只是本地飞行动画 + 射线命中判定。客户端在等服务端下令：`S→C op138` (`0x005481BD → 0x00534B18 → 0x00534338 → 0x00565E9F`)。
          曾误把 `0x0046DFAD`（`sub_5B67BA` vtable 调用，水泡自身帧更新撞障碍时本地引爆）当成飞镖路径，已纠正。
-       - ⚠️ `op108` 的 `objId` 是 `sub_44B67A(obj+144)` 客户端混淆 ID，**不是** `bombToken`/`BattleSession.bombs[].id`；
-         必须按 `gridX/gridY` 反查服务端水泡，用 op139 回填过的 id 发 `SetBombState(id, 0)`。
-       - 服务端实现 `BattleSession.onObjectHit`（`server/BattleSession.kt`）：命中格无水泡/越界不处理；找到即**立刻从 `bombs` 移除**
-         （既是同一颗泡重复上报的去重——实测连发两镖会收到两条逐字节相同的 op108，也防 `onTick` 2.5s 二次引爆）；
-         按 `delayMs` 延时广播 op138。`delayMs>0`（飞镖）广播**含发射者本人**（他本地没炸）；
-         `delayMs==0`（客户端已本地引爆的路径）排除发射者，只同步其它端。
-       - handler：`handler/room/ThrowDartReq.kt`（op121，仅解析）、`handler/room/ObjectHitReq.kt`（op108）；
+       - ⚠️ **`op108` 的 `objId` 实为 `bomb+144` = `bombId`**：`sub_45AB56` 将 op139 的 `bombId` 写入 `bomb+144`，
+         `sub_534338`、`C2S_Op108_And_Op154_Action1` 与飞镖 `sub_465EC8` 读的都是同一个 `sub_44B67A(obj+144)`（未确认泡为 `0xFFFF`）；
+       - 服务端实现 `BattleSession.onBombHit`（`server/BattleSession.kt`）：
+         1. `targetObjectId != 0xFFFF` 时**先按 `id == targetObjectId` 精确匹配**活跃水泡；
+            若未命中（例如 `op 139` 尚未回填的 `0xFFFF` 本地早爆泡），再按 `(gridX, gridY)` 兜底；仍未命中或越界则跳过。
+         2. 找到即**立刻从 `bombs` 移除**并取消 `launchedBombActivations` 尚未触发的落地激活排程
+            （既对连发重复上报去重，也防止 `onTick` 2.5s 二次引爆或补发 `state=1`）。
+         3. 按 `delayMs` 延时向**包含发射者在内的全体客户端**广播 `S→C op138 SetBombState(bombId, state=0)`：
+            - `CGOBomb::Update` (`sub_45A633`) 命中图钉/连锁火焰/发射泡落地邻火发 `op108(delayMs=0)` 后会本地引爆并把 `bomb+240` 置 `1` 锁住 `CBombBag::AllocBomb` 槽位，**唯一正常解锁路径就是收到服务端回发的 `S→C op138 state=0`**（`sub_534B18` 先清 `bomb+240`，再因 `bomb+8==0` 直接返回、不重复引爆）；
+            - 贴脸飞镖同样会钳位出 `delayMs == 0` 且客户端本地并未引爆，也必须包含发射者。
+       - handler：`handler/room/ThrowDartReq.kt`（op121，仅解析）、`handler/room/BombHitReq.kt`（op108）；
          `EN_18_recv.yaml` 里旧的 `PlayEmotionReq: 108`（真端 TS 另一版本语义）已注释。
-         回归测试 `ThrowDartReqTest` / `ObjectHitReqTest` / `DartDetonationTest`。
+         回归测试 `ThrowDartReqTest` / `BombHitReqTest` / `DartDetonationTest`。
 - **局内炸箱子、爆出道具与拾取道具/障碍物闭环**：
     1. **炸毁可破坏方块上报（C→S op 126 DestroyBoxReq，`0x0054CE36`）**：水泡爆炸在 `0x00476F31` / `0x0047739B` 本地消除方块并生成隐藏道具（`0x00471F4B`）后，发送 5B `E1(gridX) E1(gridY) E1(slotId) E2(nextBoxState)`。服务端 `DestroyBoxReq.kt` 消费即可。
     2. **水泡炸出地面道具列表与角色状态上报（C→S op 154 BoxItemSpawnReport，`0x0053DD08` / `0x0046DB1D`）**：
@@ -308,7 +312,10 @@
   op 134 **不是炮台射击**，是「金钱方块（CGOTileLucci）被炸开、滚出一枚金币」的上报（`sub_578D5A`）：
   `E1 金币 itemId + E4 瓦片像素X + E4 瓦片像素Y + N×(row,col) 落点`，只有地图脚本控制权持有者发，
   客户端本地不建对象。
-  **别回声 S→C 134**（那是另一个 1 字节包，会让所有客户端弹 UI）。服务端只记账，见 `handler/battle/LucciTileHitReq.kt`。
+  **别回声 S→C 134**（那是另一个 1 字节包，会让所有客户端弹 UI）；原配回包是 **S→C op 295**
+  （`sub_548AF3`：`E1(itemId) E2(sourceX) E2(sourceY) E1(count) + count×{E2(itemSeq), E1(row), E1(col)}`，
+  `itemSeq` 与 `MonsterDropItem` 共用 `CItemMan` 动态池 `600..999`），见 `handler/battle/LucciTileHitReq.kt`、
+  `packet/battle/LucciTileDrop.kt`。
   详见`handler/battle/MapScriptBombReq.kt`、`packet/battle/MapScriptBomb.kt`。
 
 - 局内包第 1 栏 E2「context 槽号」= **客户端 CGameContext 在 CGameStage 里的下标（0/1/2）**，不是房间号：

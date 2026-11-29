@@ -35,7 +35,9 @@ import bnbemu.packet.battle.MonsterStageEvent
 import bnbemu.packet.battle.SetBomberEvent
 import bnbemu.packet.lobby.SESSION_TYPE_MONSTER
 import bnbemu.server.BATTLE_CONTEXT_MONSTER
+import bnbemu.server.BattleSession
 import bnbemu.server.Bomb
+import bnbemu.server.FLAG_CHIEF
 import bnbemu.server.FLAG_CLOSED
 import bnbemu.server.MonsterBattleController
 import bnbemu.server.Room
@@ -186,7 +188,7 @@ class MonsterBattleTest {
         assertEquals(177, opcodeOf(MonsterCreate(64, 0, 5, ByteArray(24))))
         assertEquals(178, opcodeOf(MonsterControl(0, 0)))
         assertEquals(179, opcodeOf(MonsterDespawn(0, 1)))
-        assertEquals(183, opcodeOf(MonsterDropItem(0x4000, 1, 2, 3)))
+        assertEquals(183, opcodeOf(MonsterDropItem(600, 1, 2, 3)))
         assertEquals(268, opcodeOf(MonsterLaser(1, 2, 1, 1, 1, 1, 1, 1000)))
     }
 
@@ -673,12 +675,44 @@ class MonsterBattleTest {
         val p183 = encode(drain().single { opcodeOf(it) == 183 })
         try {
             val seq = p183.Decode2
-            assertTrue(seq in MonsterBattleController.MONSTER_DROP_ITEM_SEQ_FIRST..MonsterBattleController.MONSTER_DROP_ITEM_SEQ_LAST)
+            assertEquals(BattleSession.DYNAMIC_ITEM_SEQ_FIRST, seq)
+            assertTrue(seq in BattleSession.DYNAMIC_ITEM_SEQ_FIRST..BattleSession.DYNAMIC_ITEM_SEQ_LAST)
             assertEquals(7, p183.Decode1)
             assertEquals(5, p183.Decode1, "row")
             assertEquals(11, p183.Decode1, "col")
             assertEquals(0, p183.readableBytes())
         } finally { p183.release() }
+
+        // 序号在 600..999（CItemMan 动态槽位）内自增，并在 999 后回绕到 600（不越界 >= 1000）
+        val capacity = BattleSession.DYNAMIC_ITEM_SEQ_LAST - BattleSession.DYNAMIC_ITEM_SEQ_FIRST + 1
+        assertEquals(400, capacity)
+        var wrappedSeq = -1
+        for (i in 1..capacity) {
+            ch.outboundMessages().clear()
+            handleBuf(encodeReq { Encode1(7); Encode1(5); Encode1(11) }, MonsterDropItemReq)
+            val pkt = encode(drain().single { opcodeOf(it) == 183 })
+            try {
+                val seq = pkt.Decode2
+                assertTrue(seq in 600..999, "Drop item seq $seq must stay within client CItemMan dynamic pool 600..999")
+                if (i == capacity) wrappedSeq = seq
+            } finally { pkt.release() }
+        }
+        assertEquals(600, wrappedSeq)
+
+        // 验证与 BattleSession 共用同一个 600..999 动态序号池：再触发金币方块掉落时接着从 601 递进，不重号
+        val req295 = room.battle!!
+        room.slots[0].state = FLAG_CHIEF
+        req295.onLucciTileHit(cs, room.activeMapId, 38, 40, 79, listOf(1 to 2))
+        val p295 = encode(drain().last { opcodeOf(it) == 295 })
+        try {
+            assertEquals(38, p295.Decode1)
+            assertEquals(40, p295.Decode2)
+            assertEquals(79, p295.Decode2)
+            assertEquals(1, p295.Decode1)
+            assertEquals(601, p295.Decode2, "op 183 与 op 295 应共用 600..999 池，避免同局撞号")
+            assertEquals(1, p295.Decode1)
+            assertEquals(2, p295.Decode1)
+        } finally { p295.release() }
 
         // Out-of-bounds cell rejected
         ch.outboundMessages().clear()

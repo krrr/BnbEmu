@@ -101,7 +101,6 @@ class MonsterBattleController(
     private var robotMergeAnnounced = false
     private var robotTransformed = false
     private val kickRequests = mutableMapOf<Int, Pair<ByteArray, Long>>()
-    private var nextDropItemSeq = MONSTER_DROP_ITEM_SEQ_FIRST
 
     init {
         stageObjectives.addAll(initialStage.objectives)
@@ -762,14 +761,12 @@ class MonsterBattleController(
 
     /** C→S op 141 (`MonsterDropItemReq`) → S→C op 183 (`MonsterDropItem`)，坐标序 `(row, col)`。 */
     fun onDropItem(itemType: Int, row: Int, col: Int) {
-        val packet: PKT = synchronized(lock) {
+        synchronized(lock) {
             if (battle.isDestroyed || battle.gameOverSent || transitionPending || boardLoadPending || !controlGranted) return
             if (!validCell(col, row)) return
-            val itemSeq = nextDropItemSeq
-            nextDropItemSeq = if (itemSeq >= MONSTER_DROP_ITEM_SEQ_LAST) MONSTER_DROP_ITEM_SEQ_FIRST else itemSeq + 1
-            MonsterDropItem(itemSeq = itemSeq, itemType = itemType, row = row, col = col)
         }
-        battle.broadcast(packet)
+        val itemSeq = battle.allocateDynamicItemSeq()
+        battle.broadcast(MonsterDropItem(itemSeq = itemSeq, itemType = itemType, row = row, col = col))
     }
 
     /** C→S op 131 (`MonsterBoardLoadedReq`, `E1=1`)：客户端换盘加载完成，下发 `S136` + `S178`。 */
@@ -899,6 +896,7 @@ class MonsterBattleController(
         robotMergeAnnounced = false
         robotTransformed = false
         kickRequests.clear()
+        battle.resetDynamicItemSeq()
     }
 
     companion object {
@@ -916,10 +914,6 @@ class MonsterBattleController(
 
         /** Boss 空心矩形水波（C117 kind=2）短引信时长 (ms)。 */
         const val RECTANGLE_FUSE_MS = 350L
-
-        /** 怪物掉落道具序号循环区间（避开普通箱子道具区间）。 */
-        const val MONSTER_DROP_ITEM_SEQ_FIRST = 0x4000
-        const val MONSTER_DROP_ITEM_SEQ_LAST = 0x7FFF
 
         private const val XOR_BYTE_MASK = 0x5A
         private const val XOR_SHORT_MASK = 0xA569

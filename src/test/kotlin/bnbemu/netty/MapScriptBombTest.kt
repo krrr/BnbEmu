@@ -2,9 +2,12 @@ package bnbemu.netty
 
 import bnbemu.data.MapCatalog
 import bnbemu.domain.PlayerProfile
+import bnbemu.handler.battle.LucciTileHitReq
 import bnbemu.handler.battle.decodeLucciTileHitRequest
 import bnbemu.handler.battle.decodeMapScriptBombRequest
 import bnbemu.handler.room.StartGameReq
+import bnbemu.packet.battle.LucciDropEntry
+import bnbemu.packet.battle.LucciTileDrop
 import bnbemu.packet.battle.MAP_SCRIPT_BOMB_ID_FIRST
 import bnbemu.packet.battle.MAP_SCRIPT_BOMB_ID_LAST
 import bnbemu.packet.battle.MAP_SCRIPT_SLOT
@@ -427,5 +430,90 @@ class MapScriptBombTest {
         }
         // 9B 无格子是合法的 (客户端 5×5 里一个空格都没有时不发包, 但布局本身成立)
         assertNotNull(Unpooled.wrappedBuffer(e1(38) + e4(40) + e4(80)).decodeLucciTileHitRequest())
+    }
+
+    @Test
+    fun lucciTileDropEncodesOp295WireFormat() {
+        val pkt = LucciTileDrop(
+            itemId = 38,
+            sourceX = 160,
+            sourceY = 119,
+            drops = listOf(
+                LucciDropEntry(itemSeq = 600, row = 2, col = 3),
+                LucciDropEntry(itemSeq = 999, row = 4, col = 5),
+            ),
+        )
+        assertEquals(295, OpcodeManager.getSendOp(pkt::class.java), "S→C op 295 = sub_548AF3")
+        val raw = body(pkt)
+        fun d1(off: Int) = (raw[off].toInt() and 0xFF) xor 0x5A
+        fun d2(off: Int) = (((raw[off].toInt() and 0xFF) shl 8) or (raw[off + 1].toInt() and 0xFF)) xor 0xA569
+
+        // E1(itemId) + E2(sourceX) + E2(sourceY) + E1(count) + 2 × (E2 + E1 + E1) = 14B
+        assertEquals(14, raw.size)
+        assertEquals(38, d1(0), "itemId")
+        assertEquals(160, d2(1), "sourceX (UInt16)")
+        assertEquals(119, d2(3), "sourceY (UInt16)")
+        assertEquals(2, d1(5), "count")
+        assertEquals(600, d2(6)); assertEquals(2, d1(8)); assertEquals(3, d1(9))
+        assertEquals(999, d2(10)); assertEquals(4, d1(12)); assertEquals(5, d1(13))
+    }
+
+    @Test
+    fun lucciTileHitReqBroadcastsOp295WithinDynamicItemPool() {
+        fun drainPackets(): List<Pair<Int, ByteArray>> = buildList {
+            while (true) {
+                val msg = channel.readOutbound<PKT>() ?: break
+                add(OpcodeManager.getSendOp(msg::class.java) to body(msg))
+            }
+        }
+        fun d1(raw: ByteArray, off: Int) = (raw[off].toInt() and 0xFF) xor 0x5A
+        fun d2(raw: ByteArray, off: Int) =
+            (((raw[off].toInt() and 0xFF) shl 8) or (raw[off + 1].toInt() and 0xFF)) xor 0xA569
+
+        room.activeMapId = pangLand15Id()
+        drainPackets()
+
+        // 1. 实机样本: itemId=38, px=(0,79), cell=(1,2) → 广播 S→C op 295, itemSeq=600
+        with(LucciTileHitReq) {
+            Unpooled.wrappedBuffer(hexToBody("7C 96 CA 53 95 96 CA 53 DA 5B 58")).handle(client)
+        }
+        val (firstOp, first) = drainPackets().single()
+        assertEquals(295, firstOp)
+        assertEquals(38, d1(first, 0))
+        assertEquals(0, d2(first, 1))
+        assertEquals(79, d2(first, 3))
+        assertEquals(1, d1(first, 5))
+        assertEquals(600, d2(first, 6))
+        assertEquals(1, d1(first, 8))
+        assertEquals(2, d1(first, 9))
+
+        // 2. 连续分发跨越 999 时必须回绕到 600（永不越出 CItemMan 0..999 槽位）
+        val capacity = BattleSession.DYNAMIC_ITEM_SEQ_LAST - BattleSession.DYNAMIC_ITEM_SEQ_FIRST + 1
+        var wrappedSeq = -1
+        for (i in 1..capacity) {
+            with(LucciTileHitReq) {
+                Unpooled.wrappedBuffer(e1(38) + e4(40) + e4(79) + e1(1) + e1(2)).handle(client)
+            }
+            val (op, raw) = drainPackets().single()
+            assertEquals(295, op)
+            val seq = d2(raw, 6)
+            assertTrue(seq in 600..999, "LucciTileDrop seq=$seq 必须位于 CItemMan 动态池 600..999")
+            if (i == capacity) wrappedSeq = seq
+        }
+        assertEquals(600, wrappedSeq)
+
+        // 3. 非脚本控制权槽位 (FLAG_CHIEF==0) 不得广播
+        room.slots[0].state = FLAG_READY
+        with(LucciTileHitReq) {
+            Unpooled.wrappedBuffer(e1(38) + e4(40) + e4(79) + e1(1) + e1(2)).handle(client)
+        }
+        assertTrue(drainPackets().isEmpty())
+
+        // 4. 空格子列表 (9B) 不广播
+        room.slots[0].state = FLAG_CHIEF
+        with(LucciTileHitReq) {
+            Unpooled.wrappedBuffer(e1(38) + e4(40) + e4(79)).handle(client)
+        }
+        assertTrue(drainPackets().isEmpty())
     }
 }
