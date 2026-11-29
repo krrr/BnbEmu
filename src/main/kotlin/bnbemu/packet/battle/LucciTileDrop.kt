@@ -25,6 +25,11 @@ data class LucciDropEntry(
  *
  * 客户端收到后检查 `!sub_56133D(map, row, col, 1, 0)` 并调 `sub_55C96F(map, sourceX, sourceY, row, col, itemSeq, itemId, 10)`
  * 播放抛物线吐金币动画并生成可拾取的 `CGOItem`。
+ *
+ * ⚠️ 这个包其实是**通用的「在指定格生成一件地面道具」**：`sub_55C96F` 内部只做
+ * 「`ItemMan` 登记 itemType + 占格 + `CGOItem_Spawn` 抛物线」，**不区分道具种类**，
+ * 所以 [itemId] 可以是任意 `ItemAttr` 记录下标 —— 调试命令 `!ride` 就是用它把载具道具
+ * 摆到角色脚下（见 `server/ChatDebugCommands.kt` 的 `spawnRideItem`）。
  */
 fun LucciTileDrop(
     itemId: Int,

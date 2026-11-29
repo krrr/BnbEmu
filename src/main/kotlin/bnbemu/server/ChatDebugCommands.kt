@@ -1,5 +1,6 @@
 package bnbemu.server
 
+import bnbemu.data.MapCatalog
 import bnbemu.domain.CharacterType
 import bnbemu.domain.MAX_BOMBER_ID
 import bnbemu.netty.ClientSocket
@@ -8,6 +9,8 @@ import bnbemu.packet.ClientStage
 import bnbemu.packet.ROOM_STAGE_IDS
 import bnbemu.packet.SYSTEM_CHAT_SENDER
 import bnbemu.packet.StageNotice
+import bnbemu.packet.battle.LucciDropEntry
+import bnbemu.packet.battle.LucciTileDrop
 import bnbemu.packet.room.SlotBomber
 import bnbemu.packet.user.UserDynamicInfo
 import bnbemu.service.PlayerService
@@ -21,6 +24,43 @@ private fun bomberLabel(id: Int): String =
 
 /** op 22 公告文本上限：客户端公告控件按单行横幅排版，过长的文本会被截断或溢出 */
 private const val MAX_NOTICE_LEN = 120
+
+/** 一格 = 40px（客户端 `SetPos` 按 40 换算；行 y = 40*row+39，列 x = 40*col） */
+private const val CELL_PX = 40
+
+/**
+ * 载具名 → `ItemAttr` 记录下标（= op 295 / op 143 的 `itemType` 字节）。
+ *
+ * 客户端把这一栏当**记录下标**用：`S2C_Op143_EatItemResult`（`CA.exe 0x0054BE87`）里是
+ * `244 * itemType + CItemAttr`，再取 `+172` 作 action。`action == 2` 就是「骑乘」，
+ * 同一条记录的 `+184` 是船 id；拾取后 `sub_534E41 → sub_66064D → sub_65FE86(case 2)`
+ * 调 `CBomber::vtable+260(船id, 像素x, 像素y)` 把角色直接放到载具上（本地动作，服务端不下发）。
+ *
+ * 下标来自 `tools/ItemAttr.bin` 的顺序解析，⚠️ **必须连 11 条 `Item/EventItem00..10` 一起数**：
+ * 那 11 条的资源名是 `Icon/...`，`tools/parse_item_attr.py` 会把它们过滤掉，
+ * 直接拿脚本打印的序号会整体少 11（于是把 25 号飞艇错当成 14 号）。
+ * 键值 = 记录下标；括号里是客户端的船 id（`ItemAttr` 记录 `+184`）。
+ */
+private val RIDE_ITEMS: Map<String, Int> = linkedMapOf(
+    "airship" to 25,   // 飞艇      ship 1   Item/ItemAirship
+    "owl" to 26,       // 猫头鹰    ship 2   Item/ItemOwl
+    "turtle" to 27,    // 乌龟      ship 3   Item/ItemTurtle0
+    "turtle0" to 27,   // 乌龟      ship 3
+    "turtle1" to 28,   // 乌龟(变)  ship 4
+    "airshipbroken" to 29, // 破飞艇 ship 5
+    "octopus" to 30,   // 章鱼      ship 6   Item/ItemOctopus0
+    "octopus0" to 30,  // 章鱼      ship 6
+    "octopus1" to 31,  // 章鱼(变)  ship 7
+    "railcar" to 32,   // 轨道车    ship 8
+    "chicken" to 33,   // 小鸡      ship 9
+    "kart" to 34,      // 卡丁车    ship 11  Item/ItemKart
+    "kart0" to 35,     // 卡丁车    ship 11  Item/ItemKart0
+    "tank" to 36,      // 坦克      ship 12  Tank
+    "larva" to 37,     // 幼虫      ship 13  Larva
+)
+
+/** 合法的载具 itemType 集合（`!ride <数字>` 时用它挡掉非载具道具） */
+private val RIDE_ITEM_TYPES: Set<Int> = RIDE_ITEMS.values.toSet()
 
 
 
@@ -70,6 +110,9 @@ object ChatDebugCommands {
     //   notice <text>              -> 广播 S→C op22「舞台顶部公告横幅」，10 秒自动消失
     //   char <id>                  -> 强制设置当前角色（bomber id 0..31）：服务端档案/房间槽位
     //                                 与客户端 CUDI(op20)/房间头像(op105) 一起改，见 forceSetCurrentBomber
+    //   ride <vehicle> [row col]   -> 在（默认自己的）格子「爆出」一件载具道具（S→C op295），
+    //                                 客户端站上去吃掉 → 本地骑上坦克/猫头鹰/飞艇…
+    //                                 可用名见 RIDE_ITEMS；也接受 itemType 数字
     //   help                       -> 逐条列出命令
     // 详见 packet/room/SetBomberState.kt 的 state 表。
     init {
@@ -135,6 +178,10 @@ object ChatDebugCommands {
 
         register("char", "<id>", "force the current bomber (0..$MAX_BOMBER_ID)") {
             forceSetCurrentBomber(client, args.int(0))
+        }
+
+        register("ride", "<vehicle> [row col]", "drop a ride item under you and mount it") {
+            spawnRideItem()
         }
 
         register("help", "", "list all debug commands") {
@@ -274,6 +321,67 @@ object ChatDebugCommands {
         }
     }
 
+    /**
+     * 调试命令 `!ride <vehicle> [row col]`：把一件载具道具「爆」在当前角色脚下。
+     *
+     * 这是让角色**当场坐上载具**的唯一可行路径 —— 骑乘完全是客户端本地行为：
+     * 服务端只能「把道具放到格子上」（S→C op 295 `LucciTileDrop`，客户端 `sub_548AF3`
+     * 逐格调 `CGameMap_SpawnGroundItem(map, srcX, srcY, row, col, itemSeq, itemType, 10)`）；
+     * 之后客户端每帧检查自己所在格（`sub_5607AB(map, x, y)` → `sub_45CD3A`），
+     * 见到道具就发 C→S op 110，收到回显的 S→C op 143 后走
+     * `CBomber::OnEatItem(0x462A32) → sub_534E41 → sub_66064D → sub_65FE86(case 2)`
+     * → `CBomber::vtable+260(船id, 像素x, 像素y)`，本地把角色放到载具上。
+     * 所以道具落在脚下时是「下一帧就骑上」，没落中则留在地上，走过去照样能骑。
+     *
+     * ⚠️ 坐标来源：客户端不为「移动」单独发包，服务端唯一能拿到位置的只有动作类
+     *    C→S op112（带像素坐标，见 `handler/battle/BomberActionReq.kt`）与放泡 op106
+     *    （`SetBomberEventReq` 已写进 [BattleSlotState.gridX]/[gridY]）。
+     *    一次都没收到过时是 (0,0)（地图左上角），这时必须显式给 `row col`。
+     */
+    private fun CommandContext.spawnRideItem() {
+        val b = battleOrFail()
+        val room = Room.current ?: throw IllegalStateException("not in a room")
+        val slotIdx = room.slots.indexOfFirst { it.client === client }
+        require(slotIdx >= 0) { "you are not seated in a room slot" }
+        requireSeat(b, slotIdx)
+
+        val spec = args.str(0)
+            ?: throw IllegalStateException("missing vehicle, known: ${RIDE_ITEMS.keys.joinToString(", ")}")
+        val key = spec.lowercase()
+        val itemType = RIDE_ITEMS[key] ?: spec.toIntOrNull()
+            ?: throw IllegalStateException("unknown vehicle '$spec', known: ${RIDE_ITEMS.keys.joinToString(", ")}")
+        require(itemType in RIDE_ITEM_TYPES) {
+            "itemType $itemType is not a ride item (action=2), use one of: " +
+                RIDE_ITEMS.entries.joinToString(", ") { "${it.key}=${it.value}" }
+        }
+
+        val seat = b.slotState(slotIdx) ?: throw IllegalStateException("slot $slotIdx has no battle state")
+        val hasRow = args.has(1)
+        val hasCol = args.has(2)
+        require(hasRow == hasCol) { "give both row and col, e.g. !ride $spec 7 7" }
+        val row = if (hasRow) args.int(1) else seat.gridX
+        val col = if (hasCol) args.int(2) else seat.gridY
+        require(row in 0..12 && col in 0..14) { "cell out of board: row=$row col=$col (row 0..12, col 0..14)" }
+        require(MapCatalog.of(room.activeMapId)?.containsCell(col, row) != false) {
+            "($row,$col) is outside map ${room.activeMapId}"
+        }
+
+        val itemSeq = b.allocateDynamicItemSeq()
+        // 起飞像素 = 该格中心（x = 40*col + 20，y = 40*row + 39），抛物线极短，视觉上就是"脚下冒出"
+        b.broadcast(
+            LucciTileDrop(
+                itemId = itemType,
+                sourceX = col * CELL_PX + CELL_PX / 2,
+                sourceY = row * CELL_PX + CELL_PX - 1,
+                drops = listOf(LucciDropEntry(itemSeq = itemSeq, row = row, col = col)),
+            )
+        )
+        reply("!ride: $key itemType=$itemType -> ground item seq=$itemSeq at ($row,$col)")
+        if (!hasRow && row == 0 && col == 0) {
+            reply("!ride: no position seen yet, assumed (0,0); pass row col to aim, e.g. !ride $spec 7 7")
+        }
+    }
+
     private fun register(
         name: String,
         usage: String,
@@ -294,6 +402,12 @@ object ChatDebugCommands {
 
         fun int(index: Int, default: Int): Int =
             tokens.getOrNull(index)?.toIntOrNull() ?: default
+
+        /** 第 index 个词是否存在（区分「没给」和「给了 0」） */
+        fun has(index: Int): Boolean = tokens.getOrNull(index) != null
+
+        /** 第 index 个词原样返回，缺省 null（载具名这类非数字参数用） */
+        fun str(index: Int): String? = tokens.getOrNull(index)
 
         fun ints(): List<Int> =
             tokens.map {

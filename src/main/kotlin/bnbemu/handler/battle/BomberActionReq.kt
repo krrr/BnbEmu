@@ -8,6 +8,13 @@ import bnbemu.netty.PKTHandler
 import bnbemu.server.Room
 import org.tinylog.kotlin.Logger
 
+/** 一格 = 40px（客户端 `SetPos` 按 40 换算：x = 40*col，y = 40*row+39） */
+private const val CELL_PX = 40
+
+/** 棋盘像素上限（列 0..14 / 行 0..12 的右下角） */
+private const val BOARD_MAX_PX_X = CELL_PX * 14 + 39
+private const val BOARD_MAX_PX_Y = CELL_PX * 12 + 39
+
 // 局内角色操作/碰撞交互请求 (C→S op 112 / 0x70)
 // 逆向定位:
 //   CA.exe 0x0054C8B3 / 0x0054D1F6 / 0x0054EAE2 / 0x00650065 / 0x0054A812
@@ -38,6 +45,13 @@ val BomberActionReq = PKTHandler { c ->
     val posY = Decode2
 
     if (debugMode) Logger.debug("[op112] slot=$slotId action=0x${action.toString(16)} x=$posX y=$posY 剩余=${readableBytes()}B")
+
+    // 记下「角色最新格子位置」：`!trap` / `!ride` 这类按位置作业的调试命令没有别的来源
+    // （客户端不为移动单独发包，只有动作类 op112 才带像素坐标；另一处是放泡 op106）。
+    // 全 0 的像素坐标不可信（部分变体会带空坐标），跳过，免得把角色当成站在左上角。
+    if (posX in 0..BOARD_MAX_PX_X && posY in 0..BOARD_MAX_PX_Y && (posX or posY) != 0) {
+        Room.current?.battle?.updateSlotGrid(slotId, posY / CELL_PX, posX / CELL_PX)
+    }
 
     when (action) {
         // "只剩一支队伍" 上报 → 结算。slotId 是存活方, 决定玩家胜还是 AI 胜。
