@@ -3,7 +3,7 @@ package bnbemu.netty
 import bnbemu.domain.PlayerProfile
 import bnbemu.handler.StageInitReq
 import bnbemu.handler.StageStateSyncReq
-import bnbemu.handler.lobby.ChatMsgReq
+import bnbemu.handler.ChatMsgReq
 import bnbemu.handler.lobby.CreateSessionReq
 import bnbemu.handler.lobby.RoomDetailInfoReq
 import bnbemu.handler.room.ShopToRoomReq

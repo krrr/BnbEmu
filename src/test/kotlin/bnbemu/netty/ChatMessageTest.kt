@@ -2,7 +2,7 @@ package bnbemu.netty
 
 import bnbemu.domain.PlayerProfile
 import bnbemu.handler.JoinSessionReq
-import bnbemu.handler.lobby.ChatMsgReq
+import bnbemu.handler.ChatMsgReq
 import bnbemu.packet.ChatMessage
 import bnbemu.packet.ClientStage
 import bnbemu.packet.SYSTEM_CHAT_SENDER

@@ -109,3 +109,13 @@ object ItemCategory {
     /** 31 = 情侣戒指（`Item/ItemCoupleRing##`） */
     const val COUPLE_RING = 31
 }
+
+/**
+ * 角色 ID 上限。
+ *
+ * 槽位元数据里只有 6 位（`Slot.bomber` = meta[1]，客户端按 `& 0x3F` 取），但客户端真正能用的
+ * 只有 0..31：`CBomberAttr` 的表来自 `Attr/BomberAttr.bin` = 32 条记录，`sub_6B426D(id)`
+ * 开头就是 `if (a2 > 0x1F) return 0`（见 docs/client/character-resource-mapping.md）。
+ * 32..63 塞得进槽位却查不到资源，客户端会退化成默认形象 —— 与其让人以为命令生效了，不如直接拒收。
+ */
+const val MAX_BOMBER_ID = 31

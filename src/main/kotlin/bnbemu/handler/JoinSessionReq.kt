@@ -1,14 +1,17 @@
 package bnbemu.handler
 
+import bnbemu.debugMode
 import bnbemu.domain.DEFAULT_LUCCI
 import bnbemu.domain.StarterKit
 import bnbemu.netty.PKTHandler
 import bnbemu.packet.ChannelsGameState
+import bnbemu.packet.ChatMessage
 import bnbemu.packet.user.CoupleStateSync
 import bnbemu.packet.DynamicMapInfo
 import bnbemu.packet.FxConfig
 import bnbemu.packet.ItemDef
 import bnbemu.packet.ChatSystemNotice
+import bnbemu.packet.SYSTEM_CHAT_SENDER
 import bnbemu.packet.lobby.JoinSessionResult
 import bnbemu.packet.lobby.lobbyRosterFor
 import bnbemu.packet.user.MyPageSlots
@@ -124,6 +127,9 @@ val JoinSessionReq = PKTHandler { c ->
         SessionList(),
         ChatSystemNotice(CHANNEL_OPEN_SOURCE_NOTICE),
     )
+    if (debugMode) {
+        c.send(ChatMessage(SYSTEM_CHAT_SENDER, "Send !help to show debug commands"))
+    }
 }
 
 private const val CHANNEL_OPEN_SOURCE_NOTICE =
