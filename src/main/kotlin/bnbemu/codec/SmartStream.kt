@@ -1,6 +1,6 @@
 package bnbemu.codec
 
-import bnbemu.ACP
+import bnbemu.utils.ACP
 import java.io.ByteArrayOutputStream
 
 // ---- 塊拼裝小工具 (塊內欄位皆為明文, 勿用會 XOR 的 Encode1/2/4 DSL; op13 共用) ----

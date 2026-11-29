@@ -1,6 +1,6 @@
 package bnbemu.data
 
-import bnbemu.ACP
+import bnbemu.utils.ACP
 import bnbemu.codec.Adler32
 import bnbemu.codec.buildSsdBlock
 import bnbemu.codec.ssdEncode

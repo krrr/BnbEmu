@@ -1,7 +1,7 @@
 package bnbemu.netty
 
 import io.github.classgraph.ClassGraph
-import bnbemu.loadYamlResource
+import bnbemu.utils.loadYamlResource
 import org.tinylog.kotlin.Logger
 import java.util.IdentityHashMap
 

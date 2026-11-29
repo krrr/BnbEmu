@@ -4,7 +4,7 @@ import bnbemu.data.MapCatalog
 import bnbemu.data.MapRef
 import bnbemu.data.MonsterStageSpec
 import bnbemu.data.MonsterTemplate
-import bnbemu.debugMode
+import bnbemu.utils.debugMode
 import bnbemu.netty.ClientSocket
 import bnbemu.netty.PKT
 import bnbemu.packet.battle.BOMB_SHAPE_BEAM

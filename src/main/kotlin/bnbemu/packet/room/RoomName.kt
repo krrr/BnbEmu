@@ -1,6 +1,6 @@
 package bnbemu.packet.room
 
-import bnbemu.ACP
+import bnbemu.utils.ACP
 import bnbemu.netty.PKT
 
 // ============================================================================

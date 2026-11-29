@@ -1,6 +1,6 @@
 package bnbemu.handler.battle
 
-import bnbemu.debugMode
+import bnbemu.utils.debugMode
 import bnbemu.netty.Decode1
 import bnbemu.netty.PKTHandler
 import bnbemu.server.Room

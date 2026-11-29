@@ -1,6 +1,6 @@
 package bnbemu.repository
 
-import bnbemu.ServerConfig
+import bnbemu.utils.ServerConfig
 import bnbemu.domain.PlayerProfile
 import bnbemu.domain.UserItemEntry
 import kotlinx.serialization.Serializable

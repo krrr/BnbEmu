@@ -1,7 +1,7 @@
 package bnbemu.server
 
 import bnbemu.domain.MAX_SESSION_SLOTS
-import bnbemu.debugMode
+import bnbemu.utils.debugMode
 import bnbemu.data.MapCatalog
 import bnbemu.netty.ClientSocket
 import bnbemu.netty.PKT

@@ -1,6 +1,5 @@
 package bnbemu.handler.battle
 
-import bnbemu.debugMode
 import bnbemu.netty.Decode1
 import bnbemu.netty.Decode4
 import bnbemu.netty.PKTHandler

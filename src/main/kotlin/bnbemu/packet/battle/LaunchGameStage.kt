@@ -1,7 +1,7 @@
 package bnbemu.packet.battle
 
 import bnbemu.netty.PKT
-import bnbemu.tickCount
+import bnbemu.utils.tickCount
 
 // server = CGameSession::LaunchGameStage
 // client = CGameStage::OnLaunchGameStage (0x5588ba in EN, opcode 170)

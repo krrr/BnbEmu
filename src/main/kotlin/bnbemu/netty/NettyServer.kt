@@ -13,11 +13,11 @@ import io.netty.channel.socket.DatagramPacket
 import io.netty.channel.socket.SocketChannel
 import io.netty.channel.socket.nio.NioDatagramChannel
 import io.netty.channel.socket.nio.NioServerSocketChannel
-import bnbemu.*
 import bnbemu.codec.CRC8
 import bnbemu.packet.ConnEstablished
 import bnbemu.server.Room
 import bnbemu.service.PlayerService
+import bnbemu.utils.debugMode
 import org.tinylog.kotlin.Logger
 import java.net.InetSocketAddress
 import java.util.concurrent.CopyOnWriteArrayList

@@ -1,6 +1,6 @@
 package bnbemu.handler
 
-import bnbemu.debugMode
+import bnbemu.utils.debugMode
 import bnbemu.netty.Decode1
 import bnbemu.netty.PKTHandler
 import bnbemu.netty.readTokenBytes

@@ -1,6 +1,6 @@
 package bnbemu.netty
 
-import bnbemu.ACP
+import bnbemu.utils.ACP
 import bnbemu.packet.lobby.RoomEntry
 import bnbemu.packet.lobby.RoomList
 import bnbemu.packet.lobby.SESSION_TYPE_NORMAL

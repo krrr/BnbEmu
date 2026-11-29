@@ -1,6 +1,6 @@
 package bnbemu.packet
 
-import bnbemu.Ver
+import bnbemu.utils.Ver
 import bnbemu.netty.PKT
 
 // 握手

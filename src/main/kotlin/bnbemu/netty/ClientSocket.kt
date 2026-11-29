@@ -5,7 +5,7 @@ import io.netty.buffer.ByteBufUtil
 import io.netty.channel.Channel
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.SimpleChannelInboundHandler
-import bnbemu.debugMode
+import bnbemu.utils.debugMode
 import bnbemu.packet.ClientStage
 import bnbemu.server.Room
 import org.tinylog.kotlin.Logger

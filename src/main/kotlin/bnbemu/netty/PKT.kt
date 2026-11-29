@@ -2,9 +2,9 @@ package bnbemu.netty
 
 import io.netty.buffer.ByteBuf
 import io.netty.util.ReferenceCounted
-import bnbemu.ACP
-import bnbemu.debugMode
-import bnbemu.showDecValue
+import bnbemu.utils.ACP
+import bnbemu.utils.debugMode
+import bnbemu.utils.showDecValue
 import bnbemu.codec.decodeName
 import org.tinylog.kotlin.Logger
 

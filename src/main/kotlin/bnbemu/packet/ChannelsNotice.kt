@@ -1,6 +1,6 @@
 package bnbemu.packet
 
-import bnbemu.ACP
+import bnbemu.utils.ACP
 import bnbemu.codec.*
 import bnbemu.netty.PKT
 import bnbemu.codec.ssdEncode

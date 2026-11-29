@@ -16,7 +16,7 @@ import io.netty.channel.SimpleChannelInboundHandler
 import io.netty.channel.socket.SocketChannel
 import io.netty.channel.socket.nio.NioServerSocketChannel
 import io.netty.handler.codec.ByteToMessageDecoder
-import bnbemu.debugMode
+import bnbemu.utils.debugMode
 import bnbemu.service.PlayerService
 import org.tinylog.kotlin.Logger
 import java.nio.ByteBuffer

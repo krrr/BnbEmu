@@ -1,6 +1,6 @@
 package bnbemu.data
 
-import bnbemu.ACP
+import bnbemu.utils.ACP
 import bnbemu.codec.*
 import bnbemu.domain.CharacterRules
 import bnbemu.domain.ItemCategory

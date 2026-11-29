@@ -1,6 +1,6 @@
 package bnbemu.server
 
-import bnbemu.ServerConfig
+import bnbemu.utils.ServerConfig
 import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.data.MapCatalog
 import bnbemu.data.MapRef

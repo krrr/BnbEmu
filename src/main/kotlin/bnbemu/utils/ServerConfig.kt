@@ -1,4 +1,4 @@
-package bnbemu
+package bnbemu.utils
 
 import bnbemu.domain.DEFAULT_LEVEL
 import bnbemu.domain.DEFAULT_LUCCI

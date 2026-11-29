@@ -3,7 +3,7 @@ package bnbemu.netty
 import io.netty.buffer.Unpooled
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
-import bnbemu.ACP
+import bnbemu.utils.ACP
 import bnbemu.CaptureFixtures
 import bnbemu.packet.user.UserInfoResult
 import bnbemu.codec.decodeName

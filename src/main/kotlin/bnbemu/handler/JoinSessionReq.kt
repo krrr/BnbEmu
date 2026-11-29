@@ -1,6 +1,6 @@
 package bnbemu.handler
 
-import bnbemu.debugMode
+import bnbemu.utils.debugMode
 import bnbemu.domain.DEFAULT_LUCCI
 import bnbemu.domain.StarterKit
 import bnbemu.netty.PKTHandler

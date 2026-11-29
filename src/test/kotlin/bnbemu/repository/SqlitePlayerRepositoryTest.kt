@@ -1,6 +1,6 @@
 package bnbemu.repository
 
-import bnbemu.ServerConfig
+import bnbemu.utils.ServerConfig
 import bnbemu.data.ShopCatalogData
 import bnbemu.domain.CharacterRules
 import bnbemu.domain.EquipChangeEntry

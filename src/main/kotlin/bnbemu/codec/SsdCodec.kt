@@ -1,6 +1,6 @@
 package bnbemu.codec;
 
-import bnbemu.ACP
+import bnbemu.utils.ACP
 import java.io.ByteArrayOutputStream
 import java.util.zip.Deflater
 import java.util.zip.Inflater
