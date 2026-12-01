@@ -41,6 +41,9 @@ object NettyServer {
         UDP_PORTS.forEach { port ->
             startUdpServer(port, HandlerRouterUDP)
         }
+        BattleUdpBridge.BATTLE_UDP_PORTS.forEach { port ->
+            startUdpServer(port, BattleUdpBridge)
+        }
         // EN 破解客戶端的登入前置: passport(nmco_session) 換票據, 之後才連 3838
         PassportServer.start()
     }
@@ -165,16 +168,22 @@ object HandlerRouterUDP : SimpleChannelInboundHandler<DatagramPacket>() {
             // CWaitForLoginDlg::OnTimer / UDP handshake probe
             0 -> {
                 val userId = if (buf.readableBytes() >= 4 + crcLenUDP) buf.readInt() else 0
+                BattleUdpBridge.learnHumanEndpoint(sender, "udp3839/op0")
+                Room.current?.battle?.onHumanUdpProbe(sender)
                 // CWaitForLoginDlg::OnAckUDPCommunication
                 ctx.sendUDP(sender, 2) {}
             }
 
             1 -> {
                 val userId = if (buf.readableBytes() >= 4 + crcLenUDP) buf.readInt() else 0
+                BattleUdpBridge.learnHumanEndpoint(sender, "udp3839/op1")
+                Room.current?.battle?.onHumanUdpProbe(sender)
             }
 
             11 -> {
                 val userId = if (buf.readableBytes() >= 4 + crcLenUDP) buf.readInt() else 0
+                BattleUdpBridge.learnHumanEndpoint(sender, "udp3839/op11")
+                Room.current?.battle?.onHumanUdpProbe(sender)
             }
 
             else -> {}

@@ -1,35 +1,52 @@
 package bnbemu.server
 
-import bnbemu.utils.ServerConfig
-import bnbemu.domain.MAX_SESSION_SLOTS
+import bnbemu.server.bot.BotBattleRunner
+import bnbemu.server.bot.BotBrainRegistry
+import bnbemu.server.bot.BotCatalog
+import bnbemu.server.bot.BotRoomObservation
 import bnbemu.data.MapCatalog
 import bnbemu.data.MapRef
 import bnbemu.domain.CharacterRules
+import bnbemu.domain.CharacterType
+import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.domain.PlayerProfile
+import bnbemu.netty.BattleUdpBridge
 import bnbemu.netty.ClientSocket
 import bnbemu.netty.NettyServer.workerGroup
 import bnbemu.netty.PKT
 import bnbemu.packet.ClientStage
-import bnbemu.packet.room.PracticeSetSlotAI
-import bnbemu.packet.room.PracticeSlotReady
-import bnbemu.packet.lobby.SESSION_TYPE_BATTLE
-import bnbemu.packet.lobby.SESSION_TYPE_MONSTER
 import bnbemu.packet.battle.BackToRoom
 import bnbemu.packet.battle.GameResultSlotSnapshot
+import bnbemu.packet.battle.WINNER_TEAM_AI
+import bnbemu.packet.battle.WINNER_TEAM_HUMAN
+import bnbemu.packet.lobby.SESSION_TYPE_BATTLE
+import bnbemu.packet.lobby.SESSION_TYPE_MONSTER
+import bnbemu.packet.lobby.SESSION_TYPE_NORMAL
+import bnbemu.packet.lobby.SESSION_TYPE_PRACTICE
+import bnbemu.packet.room.PracticeSetSlotAI
+import bnbemu.packet.room.PracticeSlotReady
+import bnbemu.packet.room.RemovePlayer
+import bnbemu.packet.room.SelectColor
 import bnbemu.packet.room.SetPlayer
+import bnbemu.packet.room.SetPlayerReadyResult
 import bnbemu.packet.room.SetSlotState
+import bnbemu.packet.room.SlotBomber
 import bnbemu.packet.user.UserDynamicInfoValue
 import bnbemu.service.PlayerService
+import bnbemu.service.humanProfile
 import bnbemu.service.player
+import bnbemu.service.protocolProfile
+import bnbemu.utils.ServerConfig
 import io.netty.channel.EventLoop
 import org.tinylog.kotlin.Logger
 
-/* 创建销毁和进入退出房间同步，但是依然只有一个实例，单机版简化处理。*/
+/* 单机版房间实例：支持练习房、激战模式、怪物模式与普通 PvP 房（真人 + 服务端 Bot）。 */
 class Room {
     private val battleLock = Any()
 
-    val slots = Array(8) { Slot() }
+    val slots = Array(MAX_SESSION_SLOTS) { Slot() }
     var mapId = 89
+
     /** 当前对局实际加载的棋盘 mapId（怪物模式换盘推进 1→2→3 时随小关递增，而 [mapId] 保持第 1 小关不变）。 */
     @Volatile
     var activeMapId = mapId
@@ -43,27 +60,13 @@ class Room {
     var battle: BattleSession? = null
         private set
 
-    /**
-     * 房间号 / 会话 id —— S→C op 83 [bnbemu.packet.lobby.EnterSessionResult] 的第 3 栏位。
-     *
-     * 客户端 (CA.exe 0x00506513) 拿这个 id 去 CLobbyStage 的房屋缓存数组 (由 op 87 房间列表填充)
-     * 里找同一间房, **找不到就整段跳过**: 房间名/等级/人数不会写进 CFxContext, 只有
-     * 「进房成功 + 切房间场景」这一步照常发生。所以它只影响 UI 的会话信息刷新, 不影响进房本身。
-     *
-     * 默认 75 = tst.pcap stream4 里真实服务器给练习房发的房号 (op 87 房间列表条目里同一个号),
-     * 保持与抓包逐字节一致 (replay_test 的 practice 用例对 op 83 载荷做逐字节断言)。
-     */
     var sessionId = DEFAULT_SESSION_ID
 
-    // ---- C→S op 75 会话请求快照 (2026-11-08) ----
-    // EN 客户端的练习房 / 普通房 / 快速建房等 8 个发包点共用 op 75, 靠这几个值区分。
-    // 目前回应链仍只按练习房基准实现, 这里先完整记录请求, 等普通房 S→C 抓包钉死线序后
-    // 再按 sessionMode 分叉 (见 handler/CreateSessionReq.kt 顶部注释)。
     /** sub_517233 的 a4: 0 = 练习 / AI 房, 1 = 普通房 */
     var sessionMode = 0
 
-    /** a5 房型: 15 = 练习房, 0 = 普通房; 需原样回显到 S→C op 83 */
-    var sessionType = 15
+    /** a5 房型: 15 = 练习房, 0 = 普通房, 14 = 怪物模式, 16 = 激战模式; 需原样回显到 S→C op 83 */
+    var sessionType = SESSION_TYPE_PRACTICE
 
     /** sub_516C5A 按房型查表算出的规则 id: 15 → 66, 0 → 0 */
     var ruleId = 66
@@ -72,33 +75,107 @@ class Room {
     var name = ""
     var password = ""
 
-    /** 每个本地玩家一个 bomber id, 长度 = 玩家数, 不再固定读 1 个 */
+    /** 每个本地玩家一个 bomber id, 长度 = 玩家数 */
     var localBombers: List<Int> = emptyList()
 
+    val mode: RoomMode
+        get() = RoomMode.fromSession(sessionMode, sessionType)
+
     val isAIBattle: Boolean
-        get() = sessionType == SESSION_TYPE_BATTLE
+        get() = mode == RoomMode.AI_BATTLE
 
     val isMonsterMode: Boolean
-        get() = sessionType == SESSION_TYPE_MONSTER
+        get() = mode == RoomMode.MONSTER
+
+    val isNormalPvp: Boolean
+        get() = mode == RoomMode.NORMAL_PVP
 
     fun chiefSlotIndex(): Int =
-        slots.indexOfFirst { it.isHuman && (it.state.toInt() and FLAG_CHIEF) != 0 }
+        slots.indexOfFirst { it.occupant is SlotOccupant.Human && (it.state.toInt() and FLAG_CHIEF) != 0 }
             .takeIf { it >= 0 } ?: 0
 
     /**
      * 解析客户端上报的真人槽位（支持同一 TCP 连接挂 1P/2P，并兼容单人房 `255`/`65535` 哨兵值）。
      */
     fun resolveHumanSlot(client: ClientSocket, reportedSlot: Int): Int? {
-        val owned = slots.indices.filter { slots[it].isHuman && slots[it].client === client }
+        val owned = slots.indices.filter { slots[it].humanClient === client }
         if (reportedSlot in owned) return reportedSlot
         if ((reportedSlot == 255 || reportedSlot == 65535) && owned.size == 1) return owned.single()
         return null
     }
 
+    /** 按玩法返回槽位归属阵营编号。 */
+    fun teamIdForSlot(slotIdx: Int): Int {
+        val slot = slots.getOrNull(slotIdx) ?: return WINNER_TEAM_HUMAN
+        return when (mode) {
+            RoomMode.NORMAL_PVP -> slot.color.toInt() and SLOT_COLOR_MASK
+            RoomMode.PRACTICE, RoomMode.AI_BATTLE, RoomMode.MONSTER -> when (slot.occupant) {
+                is SlotOccupant.ClientAi -> WINNER_TEAM_AI
+                else -> WINNER_TEAM_HUMAN
+            }
+        }
+    }
+
+    /**
+     * 练习房 (`sessionType == 15`) 布局初始化：槽 0 真人房主，槽 1..7 客户端本地 AI。
+     */
+    fun setupPracticeSlots(
+        player: PlayerProfile?,
+        client: ClientSocket? = null,
+        requestedBombers: List<Int> = emptyList(),
+    ) {
+        if (player != null) {
+            val effectiveBomber = resolveAndSaveHumanBomber(player, requestedBombers)
+            slots[0].apply {
+                assignHuman(player.userId, client)
+                state = FLAG_CHIEF
+                bomber = effectiveBomber
+                color = 0
+            }
+        }
+        for (i in 1 until MAX_SESSION_SLOTS) {
+            slots[i].apply {
+                assignClientAi(DEFAULT_AI_LEVEL)
+                state = 0
+                bomber = CharacterType.Boz.value
+                color = 7
+            }
+        }
+    }
+
+    /**
+     * 普通 PvP 房 (`sessionMode != 0 && sessionType == 0`) 布局初始化：
+     * - 0 号槽：真人房主 (`FLAG_CHIEF`, 颜色 0)
+     * - 1..7 号槽：空闲开放 (`SlotOccupant.Empty`, `state = 0`)，等待服务端 Bot 入座，绝不填客户端 AI。
+     */
+    fun setupNormalPvpSlots(
+        player: PlayerProfile?,
+        client: ClientSocket? = null,
+        requestedBombers: List<Int> = emptyList(),
+    ) {
+        if (player != null) {
+            val effectiveBomber = resolveAndSaveHumanBomber(player, requestedBombers)
+            slots[0].apply {
+                assignHuman(player.userId, client)
+                state = FLAG_CHIEF
+                bomber = effectiveBomber
+                color = 0
+            }
+        }
+        for (i in 1 until MAX_SESSION_SLOTS) {
+            slots[i].apply {
+                clear()
+                state = 0
+                bomber = 0
+                color = 0
+            }
+        }
+    }
+
     /**
      * 按怪物模式 (`sessionType == 14`) 布局初始化 4 个槽位（该模式只有4个，不是8个）：
-     *   - 0 号槽：真人房主 (`FLAG_CHIEF`)
-     *   - 1..3 号槽：默认封闭 (`FLAG_CLOSED`, `isAI = false`，绝不放 AI 机器人)
+     * - 0 号槽：真人房主 (`FLAG_CHIEF`)
+     * - 1..3 号槽：默认封闭 (`FLAG_CLOSED`, `SlotOccupant.Empty`，绝不放 AI 机器人)
      */
     fun setupMonsterSlots(
         player: PlayerProfile?,
@@ -106,26 +183,26 @@ class Room {
         requestedBombers: List<Int> = emptyList(),
     ) {
         if (player != null) {
-            val requestedBomber = requestedBombers.firstOrNull() ?: player.bomber
-            val chosenBomber = if (requestedBomber in 0..15) requestedBomber else player.bomber
-            val effectiveBomber = CharacterRules.resolveEffectiveBomber(chosenBomber, player)
-            PlayerService.selectBomber(player.userId, effectiveBomber)
-
+            val effectiveBomber = resolveAndSaveHumanBomber(player, requestedBombers)
             slots[0].apply {
                 assignHuman(player.userId, client)
-                isAI = false
                 state = FLAG_CHIEF
                 bomber = effectiveBomber
                 color = 0
             }
         }
-
         for (i in 1..3) {
             slots[i].apply {
-                clearHuman()
-                isAI = false
+                clear()
                 state = FLAG_CLOSED
-                aILevel = 0
+                bomber = 0
+                color = 0
+            }
+        }
+        for (i in 4 until MAX_SESSION_SLOTS) {
+            slots[i].apply {
+                clear()
+                state = FLAG_CLOSED
                 bomber = 0
                 color = 0
             }
@@ -134,9 +211,9 @@ class Room {
 
     /**
      * 按激战模式 (sessionType=16) 布局初始化 8 个槽位:
-     *   - 0 号槽: 真人房主 (`FLAG_CHIEF`)
-     *   - 1..3 号槽: 真人空位默认封闭 (`FLAG_CLOSED`, `isAI=false`, 不放机器人)
-     *   - 4..7 号槽: NPC 敌方队伍 (`isAI=true`, 默认角色 `20..23`, 难度 `DEFAULT_AI_LEVEL`)
+     * - 0 号槽: 真人房主 (`FLAG_CHIEF`)
+     * - 1..3 号槽: 真人空位默认封闭 (`FLAG_CLOSED`, `SlotOccupant.Empty`, 不放机器人)
+     * - 4..7 号槽: NPC 敌方队伍 (`SlotOccupant.ClientAi`, 默认角色 `20..23`, 难度 `DEFAULT_AI_LEVEL`)
      */
     fun setupAiBattleSlots(
         player: PlayerProfile?,
@@ -144,114 +221,269 @@ class Room {
         requestedBombers: List<Int> = emptyList(),
     ) {
         if (player != null) {
-            val requestedBomber = requestedBombers.firstOrNull() ?: player.bomber
-            val chosenBomber = if (requestedBomber in 0..15) requestedBomber else player.bomber
-            val effectiveBomber = CharacterRules.resolveEffectiveBomber(chosenBomber, player)
-            PlayerService.selectBomber(player.userId, effectiveBomber)
-
+            val effectiveBomber = resolveAndSaveHumanBomber(player, requestedBombers)
             slots[0].apply {
                 assignHuman(player.userId, client)
-                isAI = false
                 state = FLAG_CHIEF
                 bomber = effectiveBomber
                 color = 0
             }
         }
-
         for (i in 1..3) {
             slots[i].apply {
-                clearHuman()
-                isAI = false
+                clear()
                 state = FLAG_CLOSED
-                aILevel = 0
                 bomber = 0
                 color = 0
             }
         }
-
-        for (i in 4..7) {
+        for (i in 4 until MAX_SESSION_SLOTS) {
             slots[i].apply {
-                clearHuman()
-                isAI = true
+                assignClientAi(DEFAULT_AI_LEVEL)
                 state = 0
-                aILevel = DEFAULT_AI_LEVEL
                 bomber = npcDefaultBomberForSlot(i)
                 color = 7
             }
         }
     }
 
+    private fun resolveAndSaveHumanBomber(player: PlayerProfile, requestedBombers: List<Int>): Int {
+        val requestedBomber = requestedBombers.firstOrNull() ?: player.bomber
+        val chosenBomber = if (requestedBomber in 0..15) requestedBomber else player.bomber
+        val effectiveBomber = CharacterRules.resolveEffectiveBomber(chosenBomber, player)
+        PlayerService.selectBomber(player.userId, effectiveBomber)
+        return effectiveBomber
+    }
+
+    // ========================================================================
+    // 统一房间业务命令（真人 Handler 与服务端 Bot 共用同一入口与广播逻辑）
+    // ========================================================================
+
+    /**
+     * 在普通 PvP 房中添加一名服务端 Bot（以普通玩家身份入座，走 op 100 / 104 / 102，不发 op 103）。
+     *
+     * @return 成功入座的槽号；无可用空槽或大脑 ID 非法/模式不符时返回 null。
+     */
+    fun addServerBot(
+        slotIdx: Int? = null,
+        bomber: Int? = null,
+        color: Int? = null,
+        brainId: String = BotBrainRegistry.DEFAULT_BRAIN_ID,
+        name: String? = null,
+        broadcast: Boolean = true,
+    ): Int? {
+        if (!isNormalPvp || battle != null) return null
+        if (!BotBrainRegistry.exists(brainId)) return null
+
+        val targetIdx = if (slotIdx != null) {
+            slotIdx.takeIf { it in slots.indices && slots[it].occupant == SlotOccupant.Empty }
+        } else {
+            slots.indices.firstOrNull {
+                slots[it].occupant == SlotOccupant.Empty && (slots[it].state.toInt() and FLAG_CLOSED) == 0
+            } ?: slots.indices.firstOrNull { slots[it].occupant == SlotOccupant.Empty }
+        } ?: return null
+
+        val profile = BotCatalog.createProfile(slotIndex = targetIdx, bomber = bomber, name = name)
+        val chiefColor = slots[chiefSlotIndex()].color.toInt() and SLOT_COLOR_MASK
+        val chosenColor = (color ?: defaultOpponentColor(chiefColor)) and SLOT_COLOR_MASK
+
+        val slot = slots[targetIdx]
+        slot.assignServerBot(profile = profile, brainId = brainId)
+        slot.state = 0
+        slot.bomber = profile.bomber
+        slot.color = chosenColor
+
+        // 询问可替换房间大脑（默认 DummyBotBrain 会返回 ready=true）
+        val brain = BotBrainRegistry.create(brainId)
+        val roomIntent = brain.decideRoom(
+            BotRoomObservation(
+                selfSlotId = targetIdx,
+                selfReady = false,
+                selfColor = chosenColor,
+                selfBomber = profile.bomber,
+                mapId = mapId,
+            )
+        )
+        roomIntent.color?.let { slot.color = it and SLOT_COLOR_MASK }
+        roomIntent.bomber?.let {
+            slot.bomber = it and SLOT_BOMBER_MASK
+            profile.bomber = it and SLOT_BOMBER_MASK
+        }
+        val ready = roomIntent.ready ?: true
+        if (ready) {
+            slot.state = FLAG_READY
+        }
+
+        if (broadcast && uniqueClients.any()) {
+            val packets = mutableListOf<PKT>(
+                PracticeSlotReady(slot = targetIdx, state = 2),
+                SetPlayer(slotId = targetIdx, slot = slot, player = profile),
+                SelectColor(slot = targetIdx, color = slot.color.toInt(), extended = true),
+                SlotBomber(slot = targetIdx, bomber = slot.bomber.toInt()),
+            )
+            if (ready) {
+                packets += SetPlayerReadyResult(slotId = targetIdx, slot = slot)
+            }
+            BC(*packets.toTypedArray())
+        }
+
+        Logger.info(
+            "[Room] 服务端 Bot 入座 slot=$targetIdx name='${profile.charName}' userId=${profile.userId} " +
+                "brain='$brainId' bomber=${slot.bomber.toInt()} color=${slot.color.toInt()} ready=$ready"
+        )
+        return targetIdx
+    }
+
+    /** 从普通 PvP 房移除指定槽位的服务端 Bot，并广播 S→C op 101 RemovePlayer。 */
+    fun removeServerBot(
+        slotIdx: Int,
+        banned: Boolean = false,
+        broadcast: Boolean = true,
+    ): Boolean {
+        if (battle != null) return false
+        val slot = slots.getOrNull(slotIdx) ?: return false
+        val bot = slot.botOccupant ?: return false
+        slot.clear()
+        slot.state = 0
+        slot.bomber = 0
+        slot.color = 0
+
+        if (broadcast && uniqueClients.any()) {
+            BC(RemovePlayer(slotId = slotIdx, userId = bot.profile.userId, banned = banned))
+        }
+        Logger.info("[Room] 服务端 Bot 离座 slot=$slotIdx name='${bot.profile.charName}' banned=$banned")
+        return true
+    }
+
+    fun setSlotReady(slotIdx: Int, ready: Boolean, broadcast: Boolean = true): Boolean {
+        val slot = slots.getOrNull(slotIdx) ?: return false
+        if (!slot.isProtocolHuman) return false
+        val prevState = slot.state.toInt() and 0xFF
+        // 房主位 (FLAG_CHIEF) 在客户端 sub_524EA0 约定下绝不保持 FLAG_READY (0x04)
+        slot.state = if (ready && (prevState and FLAG_CHIEF) == 0) {
+            prevState or FLAG_READY
+        } else {
+            prevState and FLAG_READY.inv()
+        }
+        if (broadcast && uniqueClients.any()) {
+            BC(SetPlayerReadyResult(slotId = slotIdx, slot = slot))
+        }
+        return true
+    }
+
+    fun setSlotColor(slotIdx: Int, colorIdx: Int, broadcast: Boolean = true): Boolean {
+        val slot = slots.getOrNull(slotIdx) ?: return false
+        slot.color = colorIdx and SLOT_COLOR_MASK
+        if (broadcast && uniqueClients.any()) {
+            BC(SelectColor(slot = slotIdx, color = slot.color.toInt(), extended = isNormalPvp))
+        }
+        return true
+    }
+
+    fun setSlotBomber(slotIdx: Int, bomberId: Int, broadcast: Boolean = true): Boolean {
+        val slot = slots.getOrNull(slotIdx) ?: return false
+        slot.bomber = bomberId and SLOT_BOMBER_MASK
+        slot.botOccupant?.profile?.bomber = bomberId and SLOT_BOMBER_MASK
+        if (broadcast && uniqueClients.any()) {
+            BC(SlotBomber(slot = slotIdx, bomber = slot.bomber.toInt()))
+        }
+        return true
+    }
+
+    /** 普通 PvP 房开局前校验：返回 null 表示允许开局，否则返回 S→C op 111 失败原因码。 */
+    fun validateNormalPvpStart(): Int? {
+        if (!isNormalPvp) return null
+        val seated = slots.indices.filter { slots[it].isProtocolHuman }
+        if (seated.size < 2) return START_ERR_NEED_MORE_PLAYERS
+        val chief = chiefSlotIndex()
+        val unready = seated.any { it != chief && (slots[it].state.toInt() and FLAG_READY) == 0 }
+        if (unready) return START_ERR_NOT_ALL_READY
+        val distinctTeams = seated.map { teamIdForSlot(it) }.distinct()
+        if (distinctTeams.size < 2) return START_ERR_NEED_OPPONENT_TEAM
+        return null
+    }
+
     val activeSlotCount: Int
-        get() = slots.count { it.isHuman || it.isAI }
+        get() = slots.count { it.isOccupied }
 
     val uniqueClients: Sequence<ClientSocket>
         get() = slots.asSequence()
-            .mapNotNull { it.client } // 取得所有slot中有玩家的 ClientSocket
-            .filter { runCatching { it.ch }.isSuccess && runCatching { it.ctx }.isSuccess }  // 初始化，防止在单元测试等场景抛出异常
-            .distinctBy { it.ch } // 過濾掉 2P 的重複連線 (不用 ch.id() 是因 EmbeddedChannel 共用單例 id)
-
-    // ========================================================================
-    // 地图人数上限 → 更换地图后自动踢出超额的电脑玩家 (2026-11-12)
-    // ========================================================================
-    // 真端选图时若房间人数超过地图 maxPlayer, 只会在 S→C op 108 回 result=1,
-    // 由客户端 (CA.exe 0x4F09D9) 弹 "MapSelectExceedMaxPlayer" 拒绝选图, 要玩家自己踢人。
-    // 模拟器改为服务端直接把超额的 AI 从高槽位起踢掉, 并同步客户端房间界面:
-    //   S→C op 106 PracticeSlotReady(state=1) + op 103 PracticeSetSlotAI(isAI=false)
-    // —— 与 C→S op 89「踢出电脑敌人」完全同一套 (见 handler/room/OpenCloseSlotReq.kt),
-    //    103 还会清掉 CPrepareStrategyAIBattle 的 [esi+0x3250] 等待锁。
-    //
-    // · 真人槽永不进踢出候选; 查不到地图模板 (随机图按钮等) 时 maxPlayerOf 退回 8, 即不踢。
-    // · 只踢不加: 换回大容量地图也不会自动把 AI 加回来, 要加回由玩家自己点槽位 (op 89)。
-    // · 开局的 op 112 名册读的是 Room.slots 的 hasSeat(), 这里改完状态后开局自然只发
-    //   上限内的槽位, 不会再出现「4 人图塞 8 个 bomber / 出生点 4..7 不存在」。
-    // ========================================================================
+            .mapNotNull { it.humanClient }
+            .filter { runCatching { it.ch }.isSuccess && runCatching { it.ctx }.isSuccess }
+            .distinctBy { it.ch }
 
     /**
      * 把房间人数裁剪到地图上限以内, 并向房间内所有客户端下发踢人同步包。
      * 只做减法、幂等: 同一张图重复选不会重复踢。
-     *
-     * @param broadcast false = 只改服务端状态 (开局兜底 / 纯状态测试)
-     * @return 被踢出的槽号 (从大到小)
      */
     fun applyMapPlayerLimit(mapId: Int, broadcast: Boolean = true): List<Int> {
         val limit = MapCatalog.maxPlayerOf(mapId).coerceIn(1, MAX_SESSION_SLOTS)
-        val seated = slots.indices.filter { slots[it].hasSeat() }
-        // 只踢「空的 AI 槽」; 从大槽号开始, 留下的槽号连续, 与真端房间 UI 顺序一致。
-        val aiSlots = slots.indices.filter { slots[it].isAI && !slots[it].isHuman }
-        val kicked = aiSlots.sortedDescending().take((seated.size - limit).coerceAtLeast(0))
+        val seated = slots.indices.filter { slots[it].isOccupied }
+        val overflow = (seated.size - limit).coerceAtLeast(0)
+        if (overflow == 0) return emptyList()
+
+        // 优先从高槽位裁剪 ClientAi，普通 PvP 下裁剪 ServerBot；永不裁剪真人槽。
+        val removable = slots.indices
+            .filter { slots[it].occupant is SlotOccupant.ClientAi || slots[it].occupant is SlotOccupant.ServerBot }
+            .sortedDescending()
+            .take(overflow)
 
         val packets = mutableListOf<PKT>()
-        for (slotIdx in kicked) {
+        for (slotIdx in removable) {
             val slot = slots[slotIdx]
-            slot.isAI = false
-            slot.clearHuman()
-            slot.state = FLAG_CLOSED
-            packets += PracticeSlotReady(slot = slotIdx, state = 1)
-            packets += PracticeSetSlotAI(slot = slotIdx, isAI = false)
+            when (val occ = slot.occupant) {
+                is SlotOccupant.ClientAi -> {
+                    slot.clear()
+                    slot.state = FLAG_CLOSED
+                    packets += PracticeSlotReady(slot = slotIdx, state = 1)
+                    packets += PracticeSetSlotAI(slot = slotIdx, isAI = false)
+                }
+                is SlotOccupant.ServerBot -> {
+                    slot.clear()
+                    slot.state = FLAG_CLOSED
+                    packets += RemovePlayer(slotId = slotIdx, userId = occ.profile.userId, banned = false)
+                    packets += PracticeSlotReady(slot = slotIdx, state = 1)
+                }
+                is SlotOccupant.Human, SlotOccupant.Empty -> Unit
+            }
         }
 
         if (broadcast && packets.isNotEmpty()) BC(*packets.toTypedArray())
-        return kicked
+        return removable
     }
 
     /**
      * 进入战斗：销毁可能残留的旧战斗，按当前房间槽位与 [battleConfig] 创建新的 [BattleSession] 并启动主循环。
-     *
-     * 参战名单与配置都在这一刻定格 ([BattleSession] 持有副本)：上一局的炸弹/推箱/去重表/结算标志
-     * 全部随旧会话丢弃，重开一局不会把残留的泡带进新局。
      */
-    fun startGame(loadedMapId: Int = mapId): BattleSession {
+    fun startGame(
+        loadedMapId: Int = mapId,
+        spawnPixels: Map<Int, Pair<Int, Int>> = emptyMap(),
+    ): BattleSession {
         val newBattle = synchronized(battleLock) {
             battle?.destroy()
             activeMapId = loadedMapId
             val initialSlots = Array(MAX_SESSION_SLOTS) { idx ->
                 val s = slots[idx]
-                BattleSlotState(slotId = idx, isHuman = s.isHuman, isAI = s.isAI)
+                val actor = when (val occ = s.occupant) {
+                    SlotOccupant.Empty -> BattleActor.None
+                    is SlotOccupant.Human -> BattleActor.Human(occ.userId)
+                    is SlotOccupant.ServerBot -> BattleActor.ServerBot(occ.profile.userId, occ.brainId)
+                    is SlotOccupant.ClientAi -> BattleActor.ClientAi(occ.level)
+                }
+                BattleSlotState(
+                    slotId = idx,
+                    actor = actor,
+                    teamId = teamIdForSlot(idx),
+                )
             }
             val monsterStage = if (isMonsterMode) MapCatalog.monsterStageOf(loadedMapId) else null
             val sessionConfig = battleConfig.copy()
             if (monsterStage != null && sessionConfig.matchTimeoutMs == BattleConfig.DEFAULT_MATCH_TIMEOUT_MS) {
                 sessionConfig.matchTimeoutMs = monsterStage.playTimeMs
+            }
+            val hasServerBots = initialSlots.any { it.actor is BattleActor.ServerBot }
+            if (hasServerBots) {
+                BattleUdpBridge.resetBattleLogFlags()
             }
             BattleSession(
                 executor = executor,
@@ -259,13 +491,12 @@ class Room {
                 // 客户端 sub_55596B 实证: sessionType == 14 时全关卡（无论普通小关还是 Boss 关）
                 // CGameContext 槽号恒为 BATTLE_CONTEXT_MONSTER (2)，普通对局恒为 0。
                 contextSlot = if (isMonsterMode) BATTLE_CONTEXT_MONSTER else BATTLE_CONTEXT_NORMAL,
+                mapId = loadedMapId,
                 initialSlots = initialSlots,
                 broadcastAll = { packets -> BC(*packets) },
                 clientsProvider = { uniqueClients },
                 resultSlotsProvider = { resultSlotSnapshots() },
-                onMatchFinished = { outcome, expGained, lucciGained ->
-                    settleMatch(outcome, expGained, lucciGained)
-                },
+                onMatchFinished = { outcome -> settleMatch(outcome) },
                 onReturnToRoom = { session -> backToRoomFromBattle(session) },
             ).also { session ->
                 if (monsterStage != null) {
@@ -278,12 +509,28 @@ class Room {
                         onBoardChanged = { nextRef -> activeMapId = nextRef.mapId },
                     )
                 }
+                if (hasServerBots) {
+                    session.botRunner = BotBattleRunner(
+                        battle = session,
+                        mapId = loadedMapId,
+                        spawnPixels = spawnPixels,
+                        sendProbe = { botSlot -> BattleUdpBridge.sendProbe(botSlot) },
+                        sendMove = { botSlot, userId, posX, posY, action, seq ->
+                            BattleUdpBridge.sendBotMove(
+                                slotId = botSlot,
+                                userId = userId,
+                                posX = posX,
+                                posY = posY,
+                                action = action,
+                                seq = seq,
+                                sessionKey = 0,
+                            )
+                        },
+                    )
+                }
                 battle = session
             }
         }
-        // EN: 对局推进完全由客户端本地 AI (CAIPlayer / CAIGoal*) 与本地时钟驱动,
-        // 服务端只在 C→S op 106 时回 S→C op 139、2.5s 后回 op 138 引爆, 无需任何周期广播。
-        // (曾误加每 400ms 的 op 172 "ItemThrow" 广播, 实为地图事件时间轴同步, 见 MapEventSync.kt)
         newBattle.start()
         return newBattle
     }
@@ -331,6 +578,23 @@ class Room {
             }
         }
 
+        // 回房前由每个服务端 Bot 的房间大脑刷新准备态（默认自动重新准备）
+        slots.forEachIndexed { idx, slot ->
+            val bot = slot.botOccupant ?: return@forEachIndexed
+            val brain = runCatching { BotBrainRegistry.create(bot.brainId) }.getOrNull()
+            val intent = brain?.decideRoom(
+                BotRoomObservation(
+                    selfSlotId = idx,
+                    selfReady = false,
+                    selfColor = slot.color.toInt() and SLOT_COLOR_MASK,
+                    selfBomber = slot.bomber.toInt() and SLOT_BOMBER_MASK,
+                    mapId = mapId,
+                )
+            )
+            val ready = intent?.ready ?: true
+            slot.state = if (ready) FLAG_READY else 0
+        }
+
         val states = slotStates ?: (0 until 3).map { slots.getOrNull(it)?.state?.toInt() ?: 0 }
         BC(BackToRoom(chState = chState, slotStates = states))
         // op 155 让客户端切回 stage 12; 同步服务端舞台状态, 之后从房间进商城才能正确返回房间
@@ -368,9 +632,9 @@ class Room {
 
     fun encodeSlots(c: ClientSocket) {
         slots.forEachIndexed { index, slot ->
-            val player = slot.player
-            if (player != null) {
-                c send SetPlayer(index, slot, player)
+            val profile = slot.protocolProfile
+            if (profile != null) {
+                c send SetPlayer(index, slot, profile)
             } else {
                 c send SetSlotState(index, slot)
             }
@@ -378,70 +642,105 @@ class Room {
     }
 
     /**
-     * 对局结束写回所有参战人类玩家的战绩、金币、经验与等级，并返回主玩家的进度前后快照。
+     * 对局结束写回所有参战**真实人类玩家**的战绩、金币、经验与等级（跳过 [SlotOccupant.ServerBot]），
+     * 并按每个槽位所属阵营计算独立奖励快照。
      */
-    internal fun settleMatch(
-        outcome: BattleSession.MatchOutcome,
-        expGained: Int,
-        lucciGained: Int,
-    ): BattleSession.MatchSettlement {
-        val won = outcome == BattleSession.MatchOutcome.HUMAN_WIN
-        val draw = outcome == BattleSession.MatchOutcome.DRAW
-        val distinctPlayers = slots.mapNotNull { it.player }.distinctBy { it.userId }
-        if (distinctPlayers.isEmpty()) {
-            return BattleSession.MatchSettlement(expBefore = 0, expAfter = expGained, lucciGained = lucciGained)
-        }
-        val primaryId = slots[0].playerId ?: distinctPlayers.first().userId
-        var primaryExpBefore = 0
-        var primaryExpAfter = expGained
-        for (liveProfile in distinctPlayers) {
-            val expBefore = liveProfile.exp.coerceIn(0, 999)
-            val settled = PlayerService.settleMatch(
-                profile = liveProfile,
-                won = won,
-                draw = draw,
-                expGained = expGained,
-                lucciGained = lucciGained,
-            )
-            if (settled.userId == primaryId) {
-                primaryExpBefore = expBefore
-                primaryExpAfter = settled.exp.coerceIn(0, 999)
+    internal fun settleMatch(outcome: BattleSession.MatchOutcome): BattleSession.MatchSettlement {
+        val draw = outcome == BattleSession.MatchOutcome.Draw
+        val config = battle?.config ?: battleConfig
+        val slotRewards = linkedMapOf<Int, BattleSession.SlotReward>()
+        val settledUserIds = mutableSetOf<Int>()
+
+        slots.forEachIndexed { idx, slot ->
+            val occ = slot.occupant as? SlotOccupant.Human ?: return@forEachIndexed
+            val teamId = battle?.slotState(idx)?.teamId ?: teamIdForSlot(idx)
+            val won = outcome is BattleSession.MatchOutcome.TeamWin && outcome.teamId == teamId
+            val expGain = when {
+                draw -> config.drawExpAfter
+                won -> config.winExpAfter
+                else -> config.loseExpAfter
+            }
+            val lucciGain = when {
+                draw -> config.drawLucci
+                won -> config.winLucci
+                else -> config.loseLucci
+            }
+
+            val liveProfile = slot.humanProfile
+            if (liveProfile != null) {
+                val expBefore = liveProfile.exp.coerceIn(0, 999)
+                val settled = if (settledUserIds.add(occ.userId)) {
+                    PlayerService.settleMatch(
+                        profile = liveProfile,
+                        won = won,
+                        draw = draw,
+                        expGained = expGain,
+                        lucciGained = lucciGain,
+                    )
+                } else {
+                    liveProfile
+                }
+                val expAfter = settled.exp.coerceIn(0, 999)
+                slotRewards[idx] = BattleSession.SlotReward(expBefore, expAfter, lucciGain)
+            } else {
+                slotRewards[idx] = BattleSession.SlotReward(0, expGain.coerceIn(0, 999), lucciGain)
             }
         }
-        return BattleSession.MatchSettlement(
-            expBefore = primaryExpBefore,
-            expAfter = primaryExpAfter,
-            lucciGained = lucciGained,
-        )
+
+        return BattleSession.MatchSettlement(slotRewards = slotRewards)
     }
 
-    fun resultSlotSnapshots(): List<GameResultSlotSnapshot> = slots.map { slot ->
-        val p = slot.player
-        when {
-            p != null -> GameResultSlotSnapshot.Human(
-                level = p.level,
-                win = p.win,
-                lose = p.lose,
-                draw = p.draw,
+    fun resultSlotSnapshots(): List<GameResultSlotSnapshot> = slots.mapIndexed { idx, slot ->
+        val teamId = battle?.slotState(idx)?.teamId ?: teamIdForSlot(idx)
+        when (val occ = slot.occupant) {
+            is SlotOccupant.Human -> {
+                val p = slot.humanProfile
+                GameResultSlotSnapshot.Human(
+                    level = p?.level ?: 5,
+                    win = p?.win ?: 0,
+                    lose = p?.lose ?: 0,
+                    draw = p?.draw ?: 0,
+                    teamId = teamId,
+                )
+            }
+            // 纯显示结果表格那一行用的
+            is SlotOccupant.ServerBot -> {
+                val botExp = occ.profile.exp.coerceIn(0, 999)
+                GameResultSlotSnapshot.Human(
+                    level = occ.profile.level,
+                    win = occ.profile.win,
+                    lose = occ.profile.lose,
+                    draw = occ.profile.draw,
+                    teamId = teamId,
+                    expBefore = botExp,
+                    expAfter = botExp,
+                    lucciGained = 0,
+                )
+            }
+            is SlotOccupant.ClientAi -> GameResultSlotSnapshot.Ai(
+                aiLevel = occ.level,
+                teamId = teamId,
             )
-            slot.isAI -> GameResultSlotSnapshot.Ai(aiLevel = slot.aILevel)
-            else -> GameResultSlotSnapshot.Empty
+            SlotOccupant.Empty -> GameResultSlotSnapshot.Empty
         }
     }
 
-    private fun Slot.hasSeat(): Boolean = isHuman || isAI
-
-    /** 销毁当前房间：终止活跃战斗会话并清空槽位客户端/玩家引用。 */
+    /** 销毁当前房间：终止活跃战斗会话并清空全部槽位引用。 */
     fun destroy() {
         synchronized(battleLock) {
             battle?.destroy()
             battle = null
         }
-        slots.forEach { it.clearHuman() }
+        slots.forEach { it.clear() }
     }
 
     companion object {
         const val DEFAULT_SESSION_ID = 75
+
+        /** S→C op 111 StartGameResult 拒绝码（CA.exe sub_5285BD）。 */
+        const val START_ERR_NOT_ALL_READY = 2
+        const val START_ERR_NEED_MORE_PLAYERS = 3
+        const val START_ERR_NEED_OPPONENT_TEAM = 4
 
         private val executor: EventLoop = workerGroup.next()
         private val lifecycleLock = Any()
@@ -473,8 +772,8 @@ class Room {
         fun leaveIfMember(client: ClientSocket, allowUnbound: Boolean = false): Boolean =
             synchronized(lifecycleLock) {
                 val room = current ?: return false
-                val matchesClient = room.slots.any { it.client === client }
-                val unboundRoom = allowUnbound && room.slots.none { it.client != null }
+                val matchesClient = room.slots.any { it.humanClient === client }
+                val unboundRoom = allowUnbound && room.slots.none { it.humanClient != null }
                 if (!matchesClient && !unboundRoom) return false
                 room.destroy()
                 current = null
@@ -486,9 +785,39 @@ class Room {
         /* 激战模式的特殊NPC */
         fun isBattleNpcBomber(bomber: Int): Boolean = bomber in 20..25
 
+        fun defaultOpponentColor(chiefColor: Int): Int = if (chiefColor == 0) 3 else 0
+
         /** 怪物模式默认首关（优先 `MonPen01`，确保落在正式怪物分组且具备 `<StageClearScript>`）。 */
         fun defaultMonsterMap(): MapRef? =
             MapCatalog.refByName("MonPen01")?.takeIf { MapCatalog.monsterStageOf(it.mapId) != null }
                 ?: MapCatalog.refs.firstOrNull { MapCatalog.monsterStageOf(it.mapId) != null }
+    }
+}
+
+/**
+ * 房间玩法模式枚举：取代散落的 `isAIBattle` / `isMonsterMode` / `sessionMode` 布尔组合，
+ * 让建房布局、进房链、槽位开关、开局队标与结算在编译期强制穷尽检查。
+ */
+enum class RoomMode {
+    /** 练习房（sessionType = 15，1 真人 + 客户端本地 AI） */
+    PRACTICE,
+
+    /** 激战模式（sessionType = 16，0..3 真人队 vs 4..7 客户端 NPC 队） */
+    AI_BATTLE,
+
+    /** 怪物/通关模式（sessionType = 14，0..3 真人合作打怪） */
+    MONSTER,
+
+    /** 普通 PvP 房（sessionType = 0 且 sessionMode != 0，真人与服务端 Bot 均按普通玩家参战） */
+    NORMAL_PVP,
+    ;
+
+    companion object {
+        fun fromSession(sessionMode: Int, sessionType: Int): RoomMode = when {
+            sessionType == SESSION_TYPE_MONSTER -> MONSTER
+            sessionType == SESSION_TYPE_BATTLE -> AI_BATTLE
+            sessionType == SESSION_TYPE_NORMAL && sessionMode != 0 -> NORMAL_PVP
+            else -> PRACTICE
+        }
     }
 }

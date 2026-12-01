@@ -36,6 +36,7 @@ JoinFreeSessionResult: 84
 RoomDetailInfo: 85
 CreatePracticeSessionResult: 89
 SetPlayer: 100
+RemovePlayer: 101
 SetPlayerReadyResult: 102
 SetSlotState: 107
 # C->S op 86 SelectColorReq 的应答 = S->C op 104 (CA.exe CSlotStage 0x4F480C / CPrepareStage 0x52A949 的 case 104,

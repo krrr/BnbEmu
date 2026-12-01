@@ -2,7 +2,6 @@ package bnbemu.service
 
 import bnbemu.data.ShopCurrency
 import bnbemu.data.ShopItemEntry
-import bnbemu.domain.CharacterRules
 import bnbemu.domain.DEFAULT_LUCCI
 import bnbemu.domain.EquipChangeEntry
 import bnbemu.domain.EquipChangeResult
@@ -17,6 +16,7 @@ import bnbemu.netty.ClientSocket
 import bnbemu.repository.InMemoryPlayerRepository
 import bnbemu.repository.PlayerRepository
 import bnbemu.server.Slot
+import bnbemu.server.SlotOccupant
 import org.tinylog.kotlin.Logger
 
 enum class PurchaseStatus {
@@ -331,8 +331,17 @@ object PlayerService {
 val ClientSocket.player: PlayerProfile?
     get() = PlayerService.currentPlayer(this)
 
-val Slot.player: PlayerProfile?
-    get() = playerId?.let { PlayerService.findByUserId(it) }
+/** 解析槽位对应的协议玩家档案（远端真人查仓储，服务端 Bot 返回内存虚拟档案，空槽/客户端 AI 为 null）。 */
+val Slot.protocolProfile: PlayerProfile?
+    get() = when (val occ = occupant) {
+        is SlotOccupant.Human -> PlayerService.findByUserId(occ.userId)
+        is SlotOccupant.ServerBot -> occ.profile
+        is SlotOccupant.ClientAi, SlotOccupant.Empty -> null
+    }
+
+/** 仅当槽位为真实人类玩家时返回持久化档案（用于写回战绩/存档，绝不把 Bot 落盘）。 */
+val Slot.humanProfile: PlayerProfile?
+    get() = (occupant as? SlotOccupant.Human)?.let { PlayerService.findByUserId(it.userId) }
 
 /**
  * 当前连线的金币余额。

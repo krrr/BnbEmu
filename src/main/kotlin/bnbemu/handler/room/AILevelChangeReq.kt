@@ -5,6 +5,7 @@ import bnbemu.netty.PKTHandler
 import bnbemu.packet.room.PracticeSetSlotAI
 import bnbemu.packet.room.SlotBomber
 import bnbemu.server.Room
+import bnbemu.server.SlotOccupant
 import bnbemu.server.bomber
 import org.tinylog.kotlin.Logger
 
@@ -41,11 +42,9 @@ val AILevelChangeReq = PKTHandler { c ->
             Logger.warn("[AILevelChangeReq] 激战模式忽略越界/真人槽 slot=$slotIdx")
             return@PKTHandler
         }
-        val refSlot = chiefSlot.takeIf { it in 0..3 && room.slots[it].isHuman }
+        val refSlot = chiefSlot.takeIf { it in 0..3 && room.slots[it].occupant is SlotOccupant.Human }
             ?: room.chiefSlotIndex()
-        slot.isAI = true
-        slot.clearHuman()
-        slot.aILevel = level
+        slot.assignClientAi(level)
         if (Room.isBattleNpcBomber(charId) || charId in 0..15) {
             slot.bomber = charId
         }
@@ -63,8 +62,7 @@ val AILevelChangeReq = PKTHandler { c ->
     }
 
     if (slot != null) {
-        slot.isAI = true
-        slot.aILevel = level
+        slot.assignClientAi(level)
     }
     Logger.info("设置AI槽位${slotIdx}等级到${level}")
 

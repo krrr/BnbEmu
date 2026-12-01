@@ -10,9 +10,11 @@ class Bomb(
     var state: Int = -1,
     var gridX: Int = 0,
     var gridY: Int = 0,
-    var expireAt: Long = System.currentTimeMillis() + 2500,
+    var expireAt: Long = System.currentTimeMillis() + 2800,
     /** 飞行/滑行落地后的续命引信 (ms)；常规踢/抛泡 2000ms，海豹系冲击即爆泡置 0ms（落地即同 tick 引爆）。 */
     var landingFuseMs: Long = 2000L,
+    /** 水泡爆炸威力（格数，默认 1，供服务端 Bot 危险区与命中判定使用）。 */
+    var power: Int = 1,
 ) {
     fun updateState(now: Long): Boolean {
         if (now < expireAt) return false

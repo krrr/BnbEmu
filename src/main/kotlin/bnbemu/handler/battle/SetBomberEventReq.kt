@@ -94,7 +94,8 @@ val SetBomberEventReq = PKTHandler { c ->
         gridY = landingGridY,
         isSpecial = isLaunchedBomb,
         bombId = bombToken,
-        broadcastInitialState = false
+        broadcastInitialState = false,
+        power = (bombFlags and 0x0F).coerceAtLeast(1),
     )
 
     val pkt = SetBomberEvent(

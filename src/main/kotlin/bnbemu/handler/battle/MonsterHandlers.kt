@@ -169,7 +169,7 @@ val MonsterCreateReq = PKTHandler { c ->
     val encodedInit = ByteArray(24)
     readBytes(encodedInit)
     val room = Room.current ?: return@PKTHandler
-    val ownerSlot = room.slots.indexOfFirst { it.isHuman && it.client === c }
+    val ownerSlot = room.slots.indexOfFirst { it.humanClient === c }
     if (ownerSlot < 0) return@PKTHandler
     room.battle?.monster?.onCreate(type, encodedInit, ownerSlot)
 }

@@ -1,5 +1,6 @@
 package bnbemu.server
 
+import bnbemu.server.bot.BotBrainRegistry
 import bnbemu.data.MapCatalog
 import bnbemu.domain.CharacterType
 import bnbemu.domain.MAX_BOMBER_ID
@@ -184,6 +185,10 @@ object ChatDebugCommands {
             spawnRideItem()
         }
 
+        register("bot", "<add|team|ready|trap|kill|brains> ...", "manage server bots") {
+            handleBotCommand()
+        }
+
         register("help", "", "list all debug commands") {
             reply("Debug commands:")
             commands.values.forEach { reply("!${it.name} ${it.usage}".trim() + " - " + it.desc) }
@@ -274,7 +279,7 @@ object ChatDebugCommands {
         // 2) 服务端房间槽位：只有真占着槽位才改，大厅期 Room.current 为 null
         val room = Room.current
         val slotIdx = room?.slots?.indexOfFirst {
-            it.client === c || it.playerId == player.userId
+            it.humanClient === c || it.humanUserId == player.userId
         } ?: -1
         if (room != null && slotIdx != -1) room.slots[slotIdx].bomber = bomber
 
@@ -341,7 +346,7 @@ object ChatDebugCommands {
     private fun CommandContext.spawnRideItem() {
         val b = battleOrFail()
         val room = Room.current ?: throw IllegalStateException("not in a room")
-        val slotIdx = room.slots.indexOfFirst { it.client === client }
+        val slotIdx = room.slots.indexOfFirst { it.humanClient === client }
         require(slotIdx >= 0) { "you are not seated in a room slot" }
         requireSeat(b, slotIdx)
 
@@ -379,6 +384,66 @@ object ChatDebugCommands {
         reply("!ride: $key itemType=$itemType -> ground item seq=$itemSeq at ($row,$col)")
         if (!hasRow && row == 0 && col == 0) {
             reply("!ride: no position seen yet, assumed (0,0); pass row col to aim, e.g. !ride $spec 7 7")
+        }
+    }
+
+    private fun CommandContext.handleBotCommand() {
+        val sub = args.str(0)?.lowercase()
+            ?: throw IllegalStateException("usage: !bot <add|team|ready|trap|kill|brains>")
+
+        when (sub) {
+            "brains" -> {
+                reply("!bot brains: ${BotBrainRegistry.registeredIds().sorted().joinToString(", ")}")
+            }
+            "add" -> {
+                val room = Room.current ?: throw IllegalStateException("not in a room")
+                require(room.isNormalPvp) { "room is ${room.mode}, !bot add requires NORMAL_PVP room" }
+                require(room.battle == null) { "cannot add bot during battle" }
+                val count = args.int(1, 1).coerceIn(1, 7)
+                val brainId = args.str(2)?.lowercase() ?: BotBrainRegistry.DEFAULT_BRAIN_ID
+                require(BotBrainRegistry.exists(brainId)) {
+                    "unknown brain '$brainId', available: ${BotBrainRegistry.registeredIds().sorted().joinToString(", ")}"
+                }
+                val added = mutableListOf<Int>()
+                repeat(count) {
+                    room.addServerBot(brainId = brainId)?.let { added += it }
+                }
+                require(added.isNotEmpty()) { "no free slot available" }
+                reply("!bot add: seated ${added.size} bot(s) at slots=$added brain=$brainId")
+            }
+            "team" -> {
+                val room = Room.current ?: throw IllegalStateException("not in a room")
+                val slot = args.int(1)
+                val color = args.int(2)
+                require(room.slots.getOrNull(slot)?.botOccupant != null) { "slot $slot is not a server bot" }
+                room.setSlotColor(slot, color)
+                reply("!bot team: slot $slot color=$color")
+            }
+            "ready" -> {
+                val room = Room.current ?: throw IllegalStateException("not in a room")
+                val slot = args.int(1)
+                val ready = args.int(2, 1) != 0
+                require(room.slots.getOrNull(slot)?.botOccupant != null) { "slot $slot is not a server bot" }
+                room.setSlotReady(slot, ready)
+                reply("!bot ready: slot $slot ready=$ready")
+            }
+            "trap" -> {
+                val b = battleOrFail()
+                val slot = args.int(1)
+                val state = b.slotState(slot) ?: throw IllegalStateException("invalid slot $slot")
+                require(state.actor is BattleActor.ServerBot) { "slot $slot is not a server bot" }
+                require(b.trapBotSlot(slot, state.posX, state.posY)) { "bot slot $slot cannot be trapped now" }
+                reply("!bot trap: slot $slot trapped at (${state.posX},${state.posY})")
+            }
+            "kill" -> {
+                val b = battleOrFail()
+                val slot = args.int(1)
+                val state = b.slotState(slot) ?: throw IllegalStateException("invalid slot $slot")
+                require(state.actor is BattleActor.ServerBot) { "slot $slot is not a server bot" }
+                b.onBomberDie(slot)
+                reply("!bot kill: slot $slot eliminated")
+            }
+            else -> throw IllegalStateException("unknown subcommand '$sub' (add|team|ready|trap|kill|brains)")
         }
     }
 

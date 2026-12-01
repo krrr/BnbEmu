@@ -76,7 +76,7 @@ class RoomLifecycleTest {
             assertNotNull(firstRoom, "进房后 Room.current 必须被创建")
             firstRoom!!
             assertEquals("FirstRoom", firstRoom.name)
-            assertSame(cs, firstRoom.slots[0].client)
+            assertSame(cs, firstRoom.slots[0].humanClient)
 
             val firstBattle = firstRoom.startGame()
             assertFalse(firstBattle.isDestroyed)
@@ -88,7 +88,7 @@ class RoomLifecycleTest {
             assertNotSame(firstRoom, secondRoom)
             assertTrue(firstBattle.isDestroyed, "切新房间时旧房间的 BattleSession 必须被销毁")
             assertNull(firstRoom.battle)
-            assertNull(firstRoom.slots[0].client, "旧房间槽位客户端引用必须被清空")
+            assertNull(firstRoom.slots[0].humanClient, "旧房间槽位客户端引用必须被清空")
             assertEquals("SecondRoom", secondRoom!!.name)
         } finally {
             ch.finishAndReleaseAll()
@@ -113,7 +113,7 @@ class RoomLifecycleTest {
             with(StageInitReq) { Unpooled.buffer().handle(cs) }
             assertNull(Room.current, "返回大厅后 Room.current 必须置空")
             assertTrue(battle.isDestroyed, "返回大厅后 BattleSession 必须被销毁")
-            assertNull(room.slots[0].client)
+            assertNull(room.slots[0].humanClient)
             assertEquals(ClientStage.Lobby.value, cs.stage)
         } finally {
             otherCh.finishAndReleaseAll()
@@ -139,7 +139,7 @@ class RoomLifecycleTest {
             ch.finishAndReleaseAll()
             assertNull(Room.current, "成员断开连接后 Room.current 必须置空")
             assertTrue(battle.isDestroyed, "成员断开连接后 BattleSession 必须被销毁")
-            assertNull(room.slots[0].client)
+            assertNull(room.slots[0].humanClient)
         } finally {
             if (loginCh.isOpen) loginCh.finishAndReleaseAll()
             if (ch.isOpen) ch.finishAndReleaseAll()
@@ -152,7 +152,7 @@ class RoomLifecycleTest {
         try {
             with(CreateSessionReq) { Unpooled.wrappedBuffer(createSessionPayload("ShopRoom")).handle(cs) }
             val room = Room.current!!
-            room.slots[2].aILevel = 4
+            room.slots[2].assignClientAi(4)
             room.mapId = 176
             ch.outboundMessages().clear()
 
@@ -173,7 +173,7 @@ class RoomLifecycleTest {
             with(ShopToRoomReq) { shopReturnBuf.handle(cs) }
 
             assertSame(room, Room.current, "退出商城回房必须复用原 Room 实例")
-            assertEquals(4, room.slots[2].aILevel, "房间槽位设置必须保留")
+            assertEquals(4, room.slots[2].clientAiOccupant?.level, "房间槽位设置必须保留")
             assertEquals(176, room.mapId, "房间选图必须保留")
             assertEquals(ClientStage.Room.value, cs.stage)
         } finally {

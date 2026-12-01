@@ -60,7 +60,7 @@ val MapScriptBombReq = PKTHandler { c ->
     val battle = room.battle ?: return@PKTHandler
 
     // 双重门控: 客户端已按 bit1 门控, 服务端再兜一层, 防止伪造包在非炮台图上造泡。
-    val slotIdx = room.slots.indexOfFirst { it.client === c }
+    val slotIdx = room.slots.indexOfFirst { it.humanClient === c }
     if (slotIdx < 0) return@PKTHandler
     if ((room.slots[slotIdx].state.toInt() and FLAG_CHIEF) == 0) {
         Logger.warn("[MapScriptBombReq] 非地图脚本控制权的槽位 $slotIdx 尝试开炮, 忽略")

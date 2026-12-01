@@ -197,7 +197,7 @@ val ChangeEquipReq = PKTHandler { c ->
         // 重新按 CSlotAccessoryPacket 三段清单 (背景/边框/特效/纸娃娃) 刷新槽位 UI 并清理脱下的装扮。
         val room = Room.current
         val roomSlotIdx = room?.slots?.indexOfFirst {
-            it.client === c || it.playerId == player.userId
+            it.humanClient === c || it.humanUserId == player.userId
         } ?: -1
         if (room != null && roomSlotIdx != -1) {
             room.BC(SetPlayer(roomSlotIdx, room.slots[roomSlotIdx], player))

@@ -395,11 +395,11 @@ class PlayerServiceTest {
         val profile = PlayerService.loginOrRegister("slot_holder")
         val slot = Slot()
         slot.assignHuman(profile.userId)
-        assertTrue(slot.isHuman)
-        assertEquals(profile.userId, slot.playerId)
-        assertEquals(profile.lucci, slot.player?.lucci)
+        assertTrue(slot.occupant is bnbemu.server.SlotOccupant.Human)
+        assertEquals(profile.userId, slot.humanUserId)
+        assertEquals(profile.lucci, slot.humanProfile?.lucci)
 
-        // 即使仓储中该 userId 替换为新实例，Slot.player 也能读到最新档案
+        // 即使仓储中该 userId 替换为新实例，Slot.humanProfile 也能读到最新档案
         val updated = PlayerProfile(
             userId = profile.userId,
             username = profile.username,
@@ -407,12 +407,12 @@ class PlayerServiceTest {
             lucci = 999_999,
         )
         PlayerService.registerProfile(updated)
-        assertEquals("updated_name", slot.player?.charName)
-        assertEquals(999_999, slot.player?.lucci)
+        assertEquals("updated_name", slot.humanProfile?.charName)
+        assertEquals(999_999, slot.humanProfile?.lucci)
 
-        slot.clearHuman()
-        assertFalse(slot.isHuman)
-        assertNull(slot.playerId)
-        assertNull(slot.player)
+        slot.clear()
+        assertEquals(bnbemu.server.SlotOccupant.Empty, slot.occupant)
+        assertNull(slot.humanUserId)
+        assertNull(slot.humanProfile)
     }
 }

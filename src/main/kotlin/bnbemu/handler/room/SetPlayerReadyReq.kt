@@ -29,7 +29,7 @@ val SetPlayerReadyReq = PKTHandler { c ->
     val room = Room.current ?: return@PKTHandler
     val player = c.player
     val slotIdx = if (player != null) {
-        room.slots.indexOfFirst { it.client === c || it.playerId == player.userId }
+        room.slots.indexOfFirst { it.humanClient === c || it.humanUserId == player.userId }
             .takeIf { it >= 0 } ?: 0
     } else {
         0

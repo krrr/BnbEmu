@@ -19,6 +19,7 @@ import bnbemu.server.Room
 import bnbemu.server.bomber
 import bnbemu.service.PlayerService
 import bnbemu.service.player
+import bnbemu.service.protocolProfile
 import org.tinylog.kotlin.Logger
 
 private val LAST_USER_INFO_SEND_TIME = AttributeKey.valueOf<Long>("LAST_USER_INFO_SEND_TIME")
@@ -114,8 +115,8 @@ fun sendUserInfo(c: ClientSocket, slotIndex: Int = 0) {
  */
 fun sendOtherUserInfo(c: ClientSocket, targetCharName: String) {
     // 优先从房间槽位玩家或档案仓储中查找
-    val targetSlot = Room.current?.slots?.find { it.player?.charName.equals(targetCharName, ignoreCase = true) }
-    val targetPlayer = targetSlot?.player ?: PlayerService.findByCharName(targetCharName)
+    val targetSlot = Room.current?.slots?.find { it.protocolProfile?.charName.equals(targetCharName, ignoreCase = true) }
+    val targetPlayer = targetSlot?.protocolProfile ?: PlayerService.findByCharName(targetCharName)
 
     val equips = buildEquipEntries(targetPlayer?.inventory ?: StarterKit.defaultInventory())
 
@@ -190,7 +191,7 @@ val UserInfoReq = PKTHandler { c ->
     //    表现就是「商城换角色 → 返回大厅变回默认角色」(反过来大厅用的是 op 87, 所以正常)。
     val player = c.player
     val userSlot = Room.current?.slots?.find {
-        it.client === c || (player != null && it.playerId == player.userId)
+        it.humanClient === c || (player != null && it.humanUserId == player.userId)
     }
     // ⚠️ 上限 31 与「值没变就不写」都依赖客户端 0x006E50F0 的掩码：
     //    原版是 `CUDI_bomber & 7`（3 bit），25 会被读成 1 —— 打开名片上报 1，服务端就把 25 洗成 1，

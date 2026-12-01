@@ -48,7 +48,7 @@ class BackToRoomTest {
         val tester = PlayerService.registerProfile(PlayerProfile(userId = 1, username = "tester", charName = "tester"))
         room.slots[0].assignHuman(tester.userId, cs)
         room.slots[0].state = FLAG_CHIEF
-        for (i in 1..7) room.slots[i].isAI = true
+        for (i in 1..7) room.slots[i].assignClientAi()
     }
 
     @AfterEach

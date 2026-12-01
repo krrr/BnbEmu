@@ -72,7 +72,7 @@ val LucciTileHitReq = PKTHandler { c ->
 
     val room = Room.current ?: return@PKTHandler
     val battle = room.battle ?: return@PKTHandler
-    val slotIdx = room.slots.indexOfFirst { it.client === c }
+    val slotIdx = room.slots.indexOfFirst { it.humanClient === c }
     if (slotIdx < 0) return@PKTHandler
     if ((room.slots[slotIdx].state.toInt() and FLAG_CHIEF) == 0) {
         Logger.warn("[LucciTileHitReq] 非地图脚本控制权的槽位 $slotIdx 上报金币, 忽略")

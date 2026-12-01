@@ -331,7 +331,7 @@ class GameStartMapInfoTest {
     @Test
     fun testStartGameReqUsesRoomSlotsAsRoster() {
         // op 92 開局時的名冊要跟著 room.slots 走, 不能寫死 8 槽。
-        room.slots.forEachIndexed { i, slot -> slot.isAI = i <= 5 }
+        room.slots.forEachIndexed { i, slot -> if (i <= 5) slot.assignClientAi() else slot.clear() }
         val ch = EmbeddedChannel()
         val client = ClientSocket()
         ch.pipeline().addLast(client)
@@ -410,7 +410,7 @@ class GameStartMapInfoTest {
         val savedRandom = spawnRandom
         try {
             spawnRandom = Random(112)
-            room.slots.forEach { it.isAI = true } // 固定 8 槽參戰, 方便逐槽比對
+            room.slots.forEach { it.assignClientAi() } // 固定 8 槽參戰, 方便逐槽比對
 
             val draws = List(6) { startGameSpawnPositions() }
             draws.forEach { spawns ->

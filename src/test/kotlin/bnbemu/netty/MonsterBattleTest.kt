@@ -286,9 +286,9 @@ class MonsterBattleTest {
         assertEquals(SESSION_TYPE_MONSTER, createdRoom.sessionType)
         assertEquals("MonPen01", MapCatalog.ref(createdRoom.mapId)?.name)
         assertEquals(318, createdRoom.themeId)
-        assertTrue(createdRoom.slots[0].isHuman)
+        assertTrue(createdRoom.slots[0].occupant is bnbemu.server.SlotOccupant.Human)
         for (i in 1..3) {
-            assertFalse(createdRoom.slots[i].isAI, "Monster mode must never spawn AI bots")
+            assertNull(createdRoom.slots[i].clientAiOccupant, "Monster mode must never spawn AI bots")
             assertEquals(FLAG_CLOSED, createdRoom.slots[i].state.toInt())
         }
         val createOps = drain().map(::opcodeOf)
@@ -298,7 +298,7 @@ class MonsterBattleTest {
         // OpenCloseSlotReq in monster mode opens/closes slot without spawning AI
         ch.outboundMessages().clear()
         handleBuf(encodeReq { Encode1((2 shl 4) or 0) }, OpenCloseSlotReq)
-        assertFalse(createdRoom.slots[2].isAI)
+        assertNull(createdRoom.slots[2].clientAiOccupant)
         assertEquals(0, createdRoom.slots[2].state.toInt())
         assertEquals(listOf(106), drain().map(::opcodeOf))
 

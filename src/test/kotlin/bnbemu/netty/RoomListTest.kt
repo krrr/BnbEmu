@@ -170,9 +170,9 @@ class RoomListTest {
         room.password = "secret"
         room.sessionType = SESSION_TYPE_NORMAL
         room.mapId = 176
-        room.slots[0].apply { assignHuman(user.userId, cs); isAI = false; state = FLAG_CHIEF }
-        for (i in 1..5) room.slots[i].apply { clearHuman(); isAI = true; state = 0 }
-        for (i in 6..7) room.slots[i].apply { clearHuman(); isAI = false; state = FLAG_CLOSED }
+        room.slots[0].apply { assignHuman(user.userId, cs); state = FLAG_CHIEF }
+        for (i in 1..5) room.slots[i].apply { assignClientAi(); state = 0 }
+        for (i in 6..7) room.slots[i].apply { clear(); state = FLAG_CLOSED }
 
         try {
             sendRoomEntryChain(cs, room, init = false)

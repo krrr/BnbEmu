@@ -10,7 +10,6 @@ import bnbemu.server.color
 // ⚠️ 客户端发包成功后立即把等待锁置为 6 (CSlotStage [esi+0x2f64] / CPrepareStage [esi+0x2f78]),
 //    只有收到 S→C op 104 才会清零并重新启用队伍按钮。旧实现回 op 108 (实为 SelectMap),
 //    客户端不会解锁 → 表现为"点颜色没反应且之后一直点不动"。
-// EN 客户端的 op 98 (0x4F0634) 是一个带记录列表的上报包, 与颜色无关。
 val SelectColorReq = PKTHandler { c ->
     val data = Decode1
     val slotIdx = (data shr 4) and 0x0F
@@ -18,10 +17,8 @@ val SelectColorReq = PKTHandler { c ->
 
     val room = Room.current ?: return@PKTHandler
     if (slotIdx in room.slots.indices) {
-        room.slots[slotIdx].color = colorIdx
-        // 广播给房内所有人 (含请求者, 请求者的等待锁靠本包解除)。
-        // 练习房/AI 房走 CSlotStage, 1B 包体与 cap/practice_s2c_op104_3B_*.bin 一致;
-        // 若日后接入 CPrepareStage 普通房, 改为 SelectColor(slotIdx, colorIdx, extended = true)。
-        room BC SelectColor(slot = slotIdx, color = colorIdx)
+        room.setSlotColor(slotIdx, colorIdx, broadcast = false)
+        val pkt = SelectColor(slot = slotIdx, color = colorIdx, extended = room.isNormalPvp)
+        if (room.uniqueClients.any()) room BC pkt else c send pkt
     }
 }

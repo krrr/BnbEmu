@@ -147,7 +147,7 @@ class GameStartTest {
     @Test
     fun testStartGameReqSendsGameStartRoster() {
         // 走一次真的 op 92: 回覆鏈第 4 包必須是 op 136, 且名冊與 op 112 的參戰槽一致
-        room.slots.forEachIndexed { i, slot -> slot.isAI = i <= 5 }
+        room.slots.forEachIndexed { i, slot -> if (i <= 5) slot.assignClientAi() else slot.clear() }
         val active = listOf(0, 1, 2, 3, 4, 5)
         val mapId = 176
 

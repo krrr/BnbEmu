@@ -11,6 +11,7 @@ import bnbemu.server.Room
 import bnbemu.server.state
 import bnbemu.service.PlayerService
 import bnbemu.service.player
+import bnbemu.service.protocolProfile
 import org.tinylog.kotlin.Logger
 
 // ============================================================================
@@ -50,9 +51,9 @@ val RoomDetailInfoReq = PKTHandler { c ->
     // 房內名單以 Room.current?.slots 為準: 只列真人, AI/空槽發 E1(0) 讓客戶端留白
     // (真端 CGameSession::m_rgPlayer 也只放真人; 練習房的 AI 屬 slotState, 不在名單裡)。
     val slots: MutableList<RoomDetailSlot?> = Room.current?.slots?.map { slot ->
-        val player = slot.player ?: return@map null
+        val player = slot.protocolProfile ?: return@map null
         RoomDetailSlot(
-            name = if (slot.client === c) selfName.ifEmpty { player.charName } else player.charName,
+            name = if (slot.humanClient === c) selfName.ifEmpty { player.charName } else player.charName,
             level = player.level,
             playState = 0,                 // 未開局
             chief = if ((slot.state.toInt() and FLAG_CHIEF) != 0) 1 else 0,

@@ -45,7 +45,7 @@ class BattleSessionLifecycleTest {
         room.battleConfig.reenterRoomAfterBack = false
         val tester = PlayerService.registerProfile(PlayerProfile(userId = 1, username = "tester", charName = "tester"))
         room.slots[0].assignHuman(tester.userId, cs)
-        room.slots[1].isAI = true
+        room.slots[1].assignClientAi()
     }
 
     @AfterEach

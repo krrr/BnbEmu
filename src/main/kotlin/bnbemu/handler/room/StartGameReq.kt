@@ -1,25 +1,32 @@
 package bnbemu.handler.room
 
-import bnbemu.domain.CharacterType
 import bnbemu.data.MapCatalog
+import bnbemu.domain.CharacterType
+import bnbemu.netty.BattleUdpBridge
 import bnbemu.netty.Decode1
 import bnbemu.netty.Decode2
 import bnbemu.netty.Decode4
+import bnbemu.netty.PKT
 import bnbemu.netty.PKTHandler
-import bnbemu.packet.room.StartGameResult
 import bnbemu.packet.battle.GameStart
-import bnbemu.packet.battle.GameStartPeer
-import bnbemu.packet.room.SetPlayer
-import bnbemu.packet.lobby.SESSION_TYPE_BATTLE
-import bnbemu.packet.lobby.SESSION_TYPE_MONSTER
-import bnbemu.packet.lobby.SESSION_TYPE_PRACTICE
 import bnbemu.packet.battle.GameStartMapInfo
+import bnbemu.packet.battle.GameStartPeer
 import bnbemu.packet.battle.GameStartSlotConfig
 import bnbemu.packet.battle.RANDOM_CHARACTER_ID
+import bnbemu.packet.battle.UdpEndpoint
 import bnbemu.packet.battle.assignSpawnPositions
+import bnbemu.packet.lobby.SESSION_TYPE_BATTLE
+import bnbemu.packet.lobby.SESSION_TYPE_MONSTER
+import bnbemu.packet.lobby.SESSION_TYPE_NORMAL
+import bnbemu.packet.lobby.SESSION_TYPE_PRACTICE
+import bnbemu.packet.room.SetPlayer
+import bnbemu.packet.room.StartGameResult
 import bnbemu.server.Room
+import bnbemu.server.RoomMode
+import bnbemu.server.SlotOccupant
 import bnbemu.server.bomber
 import bnbemu.service.player
+import bnbemu.service.protocolProfile
 import org.tinylog.kotlin.Logger
 import kotlin.random.Random
 
@@ -55,11 +62,6 @@ private const val FALLBACK_MAP_NAME = "Cemetery03"
 //   並附帶局次密鑰與 UDP 對端表 (真端 DoStartGame + OnUDPPeerInfo 兩包合一,
 //   逐字段見 packet/battle/GameStart.kt)。它不含棋盤資料。
 // 之後客戶端完成加載發送 149 Ready Ack, 伺服器啟動對局主循環 (Room.startGame).
-//
-// 本鏈的抓包基準 (tst.pcap stream 4) 提取工具: tools/extract_op75.py;
-// 其餘回放 blob 由 tools/gen_practice_kotlin.py 生成。
-// ⚠️ 真实服务器另会按地图事件时间轴发 S→C op 172 (MapEventSync), 既非 ItemThrow
-//    也与 AI 行动无关, 见 packet/room/MapEventSync.kt。
 val StartGameReq = PKTHandler { c ->
     val mapId = Decode4
     val themeId = Decode2
@@ -73,6 +75,13 @@ val StartGameReq = PKTHandler { c ->
     if (readableBytes() > 0) skipBytes(readableBytes())
 
     val room = Room.current ?: return@PKTHandler
+
+    // 普通 PvP 房开局前置校验，实际上用不到，客户端也有校验
+    val pvpRejectCode = room.validateNormalPvpStart()
+    if (pvpRejectCode != null) {
+        c.send(StartGameResult(code = pvpRejectCode))
+        return@PKTHandler
+    }
 
     // 怪物模式每次从房间开局都归位到所属 3 关组的第 1 小关（防止房间残留第 2/3 小关）
     var effectiveMapId = mapId
@@ -94,7 +103,7 @@ val StartGameReq = PKTHandler { c ->
     }
 
     val mapName = MapCatalog.ref(effectiveMapId)?.name ?: FALLBACK_MAP_NAME
-    Logger.info("StartGame. mapId: $effectiveMapId, mapName: $mapName")
+    Logger.info("StartGame. mapId: $effectiveMapId, mapName: $mapName, mode=${room.mode}")
 
     val mapLimit = MapCatalog.maxPlayerOf(effectiveMapId)
     if (room.activeSlotCount > mapLimit) {
@@ -102,15 +111,17 @@ val StartGameReq = PKTHandler { c ->
         Logger.warn("[StartGame] mapId=$effectiveMapId 人数上限 $mapLimit, 房间人数超限")
     }
 
-    // 開局名冊 = 房間裡真正參戰的槽位 (op 89 / 选图上限 踢掉的 AI 已被清成 user=null / isAI=false)。
-    // 與 BattleSession.start() 按 hasSeat() 定格的參戰名單判據必須完全一致, 否則會出現
-    // 「服務端按 6 個 AI 判勝負、客戶端卻照 op112 的 8 槽名冊生成 7 個 AI」的錯位。
-    // 異常防護: 若房間槽位尚未初始化 (例如非練習房流程), 退回舊的 8 槽名冊,
-    // 避免給客戶端發 slotCount=0 導致對局載入失敗。
     val activeSlots = room.slots.indices.filter { i ->
-        if (room.isMonsterMode) room.slots[i].isHuman else (room.slots[i].isHuman || room.slots[i].isAI)
+        when (room.mode) {
+            RoomMode.MONSTER -> room.slots[i].occupant is SlotOccupant.Human
+            RoomMode.NORMAL_PVP -> room.slots[i].isProtocolHuman
+            RoomMode.PRACTICE, RoomMode.AI_BATTLE -> room.slots[i].isOccupied
+        }
     }.ifEmpty { if (room.isMonsterMode) listOf(room.chiefSlotIndex()) else (0..7).toList() }
-    Logger.info("StartGame. activeSlots=$activeSlots (AI=${activeSlots.count { room.slots[it].isAI }})")
+
+    val botCount = activeSlots.count { room.slots[it].occupant is SlotOccupant.ServerBot }
+    val clientAiCount = activeSlots.count { room.slots[it].occupant is SlotOccupant.ClientAi }
+    Logger.info("StartGame. activeSlots=$activeSlots (ServerBot=$botCount, ClientAI=$clientAiCount)")
 
     val spawnPositions = assignSpawnPositions(effectiveMapId, activeSlots)
     val slotConfigs = activeSlots.map { i ->
@@ -122,22 +133,50 @@ val StartGameReq = PKTHandler { c ->
             i == 0 -> CharacterType.Dao.value
             else -> CharacterType.Boz.value
         }
-        val team = if (i == 0 || slot?.isHuman == true) 0 else 8
+        val team = when (room.mode) {
+            RoomMode.NORMAL_PVP -> room.teamIdForSlot(i)
+            RoomMode.PRACTICE, RoomMode.AI_BATTLE, RoomMode.MONSTER ->
+                if (i == 0 || slot?.occupant is SlotOccupant.Human) 0 else 8
+        }
         val spawn = if (i < spawnPositions.size) spawnPositions[i] else i
         GameStartSlotConfig(slotIdx = i, spawnPos = spawn, bomber = bomberId, team = team)
     }
 
-    val gameOptions = when {
-        room.isMonsterMode -> SESSION_TYPE_MONSTER
-        room.isAIBattle -> SESSION_TYPE_BATTLE
-        else -> SESSION_TYPE_PRACTICE
+    val gameOptions = when (room.mode) {
+        RoomMode.MONSTER -> SESSION_TYPE_MONSTER
+        RoomMode.AI_BATTLE -> SESSION_TYPE_BATTLE
+        RoomMode.NORMAL_PVP -> SESSION_TYPE_NORMAL
+        RoomMode.PRACTICE -> SESSION_TYPE_PRACTICE
     }
     val monsterStage = if (room.isMonsterMode) MapCatalog.monsterStageOf(effectiveMapId) else null
     val timerASec = monsterStage?.let { (it.playTimeMs / 1000L).toInt() } ?: 180
 
-    val player = c.player
-    c.send(
-        StartGameResult(),  // op 111 开局结果码 = 0 (成功)。
+    val hasServerBots = botCount > 0
+    // 注意：CA.exe sub_553AA0 (L288551) 会对 localEndpoint.ip 额外做 htonl，而对 peers[] 不做；
+    // 单机版直连本地端口无需中继，localEndpoint 保持 NONE，避免客户端把 127.0.0.1 反转成 1.0.0.127。
+    // 每个 Bot 槽位使用独立本地端口 (3840 + slotIdx)，避免多 Bot 在 sub_6E403E 同址合并丢包。
+    val localUdpEndpoint = UdpEndpoint.NONE
+    val peerTimeoutSec = if (hasServerBots) 10 else 1
+    val peers = activeSlots.map { slotIdx ->
+        val endpoints = if (room.slots[slotIdx].occupant is SlotOccupant.ServerBot) {
+            val botEndpoint = UdpEndpoint.of(127, 0, 0, 1, BattleUdpBridge.portForSlot(slotIdx))
+            listOf(botEndpoint, botEndpoint, botEndpoint)
+        } else {
+            emptyList()
+        }
+        GameStartPeer(slotId = slotIdx, endpoints = endpoints)
+    }
+
+    val mapTemplate = MapCatalog.of(effectiveMapId)
+    val spawnPixels = buildMap {
+        for (cfg in slotConfigs) {
+            val pixel = mapTemplate?.spawnPixel(cfg.spawnPos)
+            if (pixel != null) put(cfg.slotIdx, pixel)
+        }
+    }
+
+    val startPackets = mutableListOf<PKT>(
+        StartGameResult(),
         GameStartMapInfo(
             randomSeed = Random.nextInt(0x7FFFFFFF),
             mapId = effectiveMapId,
@@ -148,26 +187,42 @@ val StartGameReq = PKTHandler { c ->
             // 出生點數量由地圖決定（4 人图只有 0..3），按参战槽顺序分配，见 assignSpawnPositions
             slotConfigs = slotConfigs,
         ),
+    )
+
+    if (room.isNormalPvp) {
+        // 普通 PvP 房为所有普通玩家槽（真人 + 服务端 Bot）下发开局版 SetPlayer(isStart=true)
+        activeSlots.forEach { slotIdx ->
+            val slot = room.slots[slotIdx]
+            val profile = slot.protocolProfile ?: if (slotIdx == 0) c.player else null
+            startPackets += SetPlayer(slotId = slotIdx, slot = slot, player = profile, isStart = true)
+        }
+    } else {
         // op 100 开局版 (77B): isStart=true 去掉 enterEffectId, 置 FLAG_READY。
         // slotId 恒 0 —— 真人恒在槽 0 (CreateSessionReq / Room.begin), 角色与颜色由上一发
         // op 112 的槽位名册决定。
         // ⚠️ 必须把 slot 传进去: meta[0] 的 bit1 局内是「地图脚本控制权」
         //    (客户端 sub_68848D 就读它决定谁发 C→S op 133 炮台炸弹), 不传 slot 就只剩
         //    FLAG_READY=0x04, 金银岛那 30 张图的炮台会全程哑火。见 docs/map-cannon-sprinkler.md。
-        SetPlayer(slotId = 0, slot = room.slots.getOrNull(0), player = player, isStart = true),
-        // op 136 開局令: 時鐘 + 局次密鑰 + UDP 對端表。名冊必須與上面 op 112 的 slotConfigs
-        // 同源 (客戶端會按 occupied 位反向校驗名冊: flag=0 就刪人, flag=1 卻沒人就回 op 149)。
-        // 本模擬器只有 TCP, 所有 UDP 端點填 0 —— 客戶端 0x00789FD0 對 ip/port 為 0 直接跳過,
-        // 不會去連抓包裡那台早已下線的 66.135.19.7。
-        GameStart(
-            timerASec = timerASec,
-            timerBSec = 0,
-            peers = activeSlots.map { GameStartPeer(it) },
-        ),
+        startPackets += SetPlayer(slotId = 0, slot = room.slots.getOrNull(0), player = c.player, isStart = true)
+    }
+
+    // op 136 開局令: 時鐘 + 局次密鑰 + UDP 對端表
+    startPackets += GameStart(
+        timerASec = timerASec,
+        timerBSec = 0,
+        localEndpoint = localUdpEndpoint,
+        peerTimeoutSec = peerTimeoutSec,
+        peers = peers,
     )
 
-    // 啟動對局主循環 (onTick: 水泡倒计时与 op 138 爆炸状态同步)
-    val battle = room.startGame(loadedMapId = effectiveMapId)
+    if (room.uniqueClients.any()) {
+        room.BC(*startPackets.toTypedArray())
+    } else {
+        c.send(*startPackets.toTypedArray())
+    }
+
+    // 啟動對局主循環
+    val battle = room.startGame(loadedMapId = effectiveMapId, spawnPixels = spawnPixels)
 
     // 怪物模式第 1 小关：GameStart (op 136) 已在 CGameStage 内完成建怪并注册进 CNetObjectMan，
     // 紧接着立即下发 S→C op 178 MonsterControl 授予房主初始怪控制权（绝不等待 C149 报错包）。

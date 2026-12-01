@@ -43,8 +43,14 @@ data class MapHeader(
     val spawnCount: Int get() = maxPlayer.coerceIn(1, MAX_SESSION_SLOTS)
 }
 
+/** 棋盘格坐标（显式区分行/列，避免 `(row, col)` 与 `(col, row)` 写反）。 */
+data class MapCell(val row: Int, val col: Int) {
+    /** 对应 CA.exe `CBomber` 格对齐像素坐标 `(40 * col, 40 * row + 39)`。 */
+    fun toBomberPixel(): Pair<Int, Int> = (col * 40) to (row * 40 + 39)
+}
+
 /**
- * 一张地图的完整模板：文件名 + 头字段。
+ * 一张地图的完整模板：文件名 + 头字段 + 出生点与初始障碍格网。
  *
  * [name] 是不带前缀和扩展名的图名（"Bula00"），与本项目 data/maps/Bula00.bin、
  * 以及 fxdynmapinfo.json 里的 name 字段完全同形。
@@ -67,6 +73,10 @@ data class MapTemplate(
      * 非怪物图返回 null。
      */
     val monsterStage: MonsterStageSpec? = null,
+    /** 地图内各出生点编号 `0 until maxPlayer` 对应的棋盘格 `(row, col)`。 */
+    val spawns: List<MapCell> = emptyList(),
+    /** 初始存在方块/墙体（`blockTileId != -1`）的格索引集合（`row * width + col`）。 */
+    val initialBlockedCells: Set<Int> = emptySet(),
 ) {
     /** 真端数据包里的条目名（无扩展名）："Map/Bula00"。 */
     val entry: String get() = "Map/$name"
@@ -85,6 +95,27 @@ data class MapTemplate(
 
     /** 格子是否落在本图棋盘内（注意参数顺序: 先列后行, 与协议 `(row, col)` 相反）。 */
     fun containsCell(col: Int, row: Int): Boolean = col in 0 until width && row in 0 until height
+
+    /** 按出生点编号取棋盘格（越界返回 null）。 */
+    fun spawnCell(spawnIndex: Int): MapCell? = spawns.getOrNull(spawnIndex)
+
+    /** 按出生点编号取 CA.exe 格对齐像素坐标 `(40 * col, 40 * row + 39)`。 */
+    fun spawnPixel(spawnIndex: Int): Pair<Int, Int>? = spawnCell(spawnIndex)?.toBomberPixel()
+
+    /** 该格开局时是否被方块/墙体占据。 */
+    fun isInitiallyBlocked(row: Int, col: Int): Boolean {
+        if (!containsCell(col, row)) return true
+        return (row * width + col) in initialBlockedCells
+    }
+
+    /** 复制一份可变的初始障碍格网（行主序 `row * width + col`），供单局战斗独立维护炸块状态。 */
+    fun copyInitialBlockedGrid(): BooleanArray {
+        val grid = BooleanArray(width * height)
+        for (idx in initialBlockedCells) {
+            if (idx in grid.indices) grid[idx] = true
+        }
+        return grid
+    }
 
     /** 与真端 GetRandomMapIdx 相同的初筛条件：人数与队伍数都得装得下。 */
     fun canHost(players: Int, teams: Int): Boolean = players in 1..maxPlayer && teams <= maxTeam
@@ -135,12 +166,47 @@ data class MapTemplate(
                 lapBonus = r.int(),
                 syncGameObjCount = r.int(),
             )
+            val safeWidth = header.width.coerceIn(1, 64)
+            val safeHeight = header.height.coerceIn(1, 64)
+            val rawSpawnCount = header.maxPlayer.coerceAtLeast(0)
+            val spawns = mutableListOf<MapCell>()
+            val blocked = linkedSetOf<Int>()
+
+            // v1000 布局（746/746 地图实测通过）：
+            //   +72: 1×int32 额外标志
+            //   +76: maxPlayer × (int32 col, int32 row) 出生点表
+            //   +76+maxPlayer*8: 1×int32 填充(0)
+            //   其后: width*height × (int32 groundTileId, int32 blockTileId)，行主序 row*width+col
+            if (version >= MAP_VERSION_MIN && r.remaining >= 4 + rawSpawnCount * 8) {
+                r.int() // extra/flag
+                repeat(rawSpawnCount) {
+                    val col = r.int()
+                    val row = r.int()
+                    spawns += MapCell(row = row, col = col)
+                }
+                val tileBytes = safeWidth * safeHeight * 8
+                if (r.remaining >= 4 + tileBytes) {
+                    r.int() // pad
+                    for (row in 0 until safeHeight) {
+                        for (col in 0 until safeWidth) {
+                            r.int() // groundTileId
+                            val blockTileId = r.int()
+                            if (blockTileId != -1) {
+                                blocked += row * safeWidth + col
+                            }
+                        }
+                    }
+                }
+            }
+
             return MapTemplate(
                 name = name,
                 themeName = themeNameOf(name),
                 header = header,
                 hasMapScriptBombs = containsMapScriptBomb(data),
                 monsterStage = MonsterStageSpec.parseFromMapBin(name, data),
+                spawns = spawns,
+                initialBlockedCells = blocked,
             )
         }
 

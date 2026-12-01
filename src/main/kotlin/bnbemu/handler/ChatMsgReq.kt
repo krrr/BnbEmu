@@ -75,11 +75,11 @@ private fun broadcastChat(c: ClientSocket, chatType: Int, text: String) {
 }
 
 private fun teamRecipients(room: Room, sender: ClientSocket): List<ClientSocket> {
-    val senderColor = room.slots.firstOrNull { it.isHuman && it.client === sender }?.color?.toInt()
+    val senderColor = room.slots.firstOrNull { it.humanClient === sender }?.color?.toInt()
         ?: return listOf(sender)
     val teammates = room.slots
-        .filter { it.isHuman && it.color.toInt() == senderColor }
-        .mapNotNull { it.client }
+        .filter { it.color.toInt() == senderColor }
+        .mapNotNull { it.humanClient }
         .distinct()
     return if (sender in teammates) teammates else teammates + sender
 }

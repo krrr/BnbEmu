@@ -31,7 +31,7 @@ val NpcEventReq = PKTHandler { c ->
     }
 
     val slot = room.slots.getOrNull(slotIdx)
-    if (slotIdx !in 4..7 || slot == null || !slot.isAI) {
+    if (slotIdx !in 4..7 || slot == null || slot.clientAiOccupant == null) {
         Logger.warn("[NpcEventReq] 非活跃 AI 槽位 slot=$slotIdx event=$event param=$parameter")
         return@PKTHandler
     }

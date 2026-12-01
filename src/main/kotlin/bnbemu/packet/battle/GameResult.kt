@@ -74,16 +74,20 @@ sealed class GameResultSlotSnapshot {
         val win: Int = 0,
         val lose: Int = 0,
         val draw: Int = 0,
+        val teamId: Int = WINNER_TEAM_HUMAN,
+        val expBefore: Int = 0,      // +124 战前等级进度，千分比（0..1000 = 00.0%..100.0%）
+        val expAfter: Int = 50,      // +128 战后等级进度，EXP% 列动画的终点（0 → 5.0%）
+        val lucciGained: Int = 100,  // +152 本局获得金币
     ) : GameResultSlotSnapshot()
-    data class Ai(val aiLevel: Int = 1) : GameResultSlotSnapshot()
+    data class Ai(
+        val aiLevel: Int = 1,
+        val teamId: Int = WINNER_TEAM_AI,
+    ) : GameResultSlotSnapshot()
 }
 
 fun GameResult(
     winnerTeam: Int = 1,
     delayMs: Int = 2500,
-    expBefore: Int = 0,      // +124 战前等级进度，千分比（0..1000 = 00.0%..100.0%）
-    expAfter: Int = 50,      // +128 战后等级进度，EXP% 列动画的终点（0 → 5.0%）
-    lucciGained: Int = 100,  // +152 本局获得金币
     /** 本局结算名册（必填）。抓包基准见测试侧 `CaptureFixtures.OP150_PRACTICE_SLOTS`。 */
     slots: List<GameResultSlotSnapshot>,
     /** 怪物模式最终 Boss 关胜利时置 true（header[0]=1，触发 "MISSION PERFECT!!" 印章）；其余场景恒 false。 */
@@ -105,19 +109,24 @@ fun GameResult(
     // 2. 8 Slots
     for (slotIndex in 0 until 8) {
         val slot = slots.getOrNull(slotIndex) ?: GameResultSlotSnapshot.Empty
-        val isHuman = slot is GameResultSlotSnapshot.Human
-        // 该槽是否属于胜利方（真人 = 蓝队/team 0，AI = 红队/team 1）；平局双方均写 RESULT_FRAME_DRAW
+        val slotTeam = when (slot) {
+            is GameResultSlotSnapshot.Human -> slot.teamId
+            is GameResultSlotSnapshot.Ai -> slot.teamId
+            GameResultSlotSnapshot.Empty -> -1
+        }
+        // 按槽位所属阵营独立计算胜负帧（兼容练习房 0 vs 1 与普通 PvP 多阵营/混战）；平局全员 DRAW
         val frame = when {
             isDraw -> RESULT_FRAME_DRAW
-            isHuman -> if (winnerTeam == 0) RESULT_FRAME_WIN else RESULT_FRAME_LOSE
-            else -> if (winnerTeam != 0) RESULT_FRAME_WIN else RESULT_FRAME_LOSE
+            slotTeam == winnerTeam -> RESULT_FRAME_WIN
+            else -> RESULT_FRAME_LOSE
         }
-        // EXP% 是千分比 0..1000，超界会被客户端当成"升级回卷"（+1000 取模），这里先钳住
-        val expFrom = expBefore.coerceIn(0, 1000)
-        val expTo = expAfter.coerceIn(0, 1000)
 
         when (slot) {
             is GameResultSlotSnapshot.Human -> {
+                // EXP% 是千分比 0..1000，超界会被客户端当成"升级回卷"（+1000 取模），这里先钳住
+                val expFrom = slot.expBefore.coerceIn(0, 1000)
+                val expTo = slot.expAfter.coerceIn(0, 1000)
+                val slotLucci = slot.lucciGained
                 val playerLevel = slot.level.coerceAtLeast(1)
                 Encode1(1) // slotType = 1 (Human)
                 Encode4(0) // score / unk（客户端读完即丢弃）
@@ -127,7 +136,7 @@ fun GameResult(
                 Encode1(0) // +80
                 Encode4(expTo) // +84 EXP（备用列布局，header unk4 != 0 时用；0x5599B4 写入 CLadderInfo / 房间槽 +0x3C）
                 Encode1(0) // +88 exp bonus % / CLadderInfo / 房间槽 +0x30
-                Encode4(lucciGained) // +92 LUCCI（备用列布局）
+                Encode4(slotLucci) // +92 LUCCI（备用列布局）
                 Encode1(0) // +96 lucci bonus %
                 Encode4(0) // +100 CLadderInfo / 房间槽 +0x54
                 Encode1(0) // +104 CLadderInfo / 房间槽 +0x48
@@ -145,7 +154,7 @@ fun GameResult(
                 Encode1(slot.draw) // +242 CUserDynamicInfo 平局/场次统计第三项 (0x6E4CA6)
                 Encode4(0) // +144
                 Encode2(0) // +148 带正负号的 EXP 变体（feature 36 分支才读）
-                Encode4(lucciGained) // +152 LUCCI 列 (同时 0x559965 写入房间槽 edi+0xB8)
+                Encode4(slotLucci) // +152 LUCCI 列 (同时 0x559965 写入房间槽 edi+0xB8)
                 // (feature 6 disabled, skipped)
                 Encode2(0) // +160
                 Encode4(0) // +164

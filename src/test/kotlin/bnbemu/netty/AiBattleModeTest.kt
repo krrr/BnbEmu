@@ -173,7 +173,7 @@ class AiBattleModeTest {
             assertEquals(4 + idx, slot)
             assertTrue(isAI)
             assertEquals(0, refSlot)
-            assertEquals(createdRoom.slots[slot].aILevel, aiLevel)
+            assertEquals(createdRoom.slots[slot].clientAiOccupant?.level, aiLevel)
         }
     }
 
@@ -200,7 +200,7 @@ class AiBattleModeTest {
         assertEquals(0, changed[1].second.Decode2) // refSlot = chief (0)
         assertEquals(4, changed[1].second.Decode2) // aiLevel = 4
         assertEquals(23, room.slots[5].bomber.toInt())
-        assertEquals(4, room.slots[5].aILevel)
+        assertEquals(4, room.slots[5].clientAiOccupant?.level)
 
         // Human slot 2 in mode 16 can be opened (waiting for human player, NO AI) and closed via op 89
         val humanOpen = encodePacket { Encode1((2 shl 4) or 0) }
@@ -208,7 +208,7 @@ class AiBattleModeTest {
         val openedHumanPkts = drainOutbound(ch)
         assertEquals(listOf(106), openedHumanPkts.map { it.first })
         assertEquals((2 shl 4) or 2, openedHumanPkts[0].second.Decode1)
-        assertFalse(room.slots[2].isAI)
+        assertNull(room.slots[2].clientAiOccupant)
         assertEquals(0, room.slots[2].state.toInt())
 
         val humanClose = encodePacket { Encode1((2 shl 4) or 1) }
@@ -216,7 +216,7 @@ class AiBattleModeTest {
         val closedHumanPkts = drainOutbound(ch)
         assertEquals(listOf(106), closedHumanPkts.map { it.first })
         assertEquals((2 shl 4) or 1, closedHumanPkts[0].second.Decode1)
-        assertFalse(room.slots[2].isAI)
+        assertNull(room.slots[2].clientAiOccupant)
         assertEquals(FLAG_CLOSED, room.slots[2].state.toInt())
 
         // Close NPC slot 5, then reopen it: keeps NPC bomber 23 and difficulty 4
@@ -224,16 +224,16 @@ class AiBattleModeTest {
         with(OpenCloseSlotReq) { closeSlot5.handle(client) }
         val closedPkts = drainOutbound(ch)
         assertEquals(listOf(106, 103), closedPkts.map { it.first })
-        assertFalse(room.slots[5].isAI)
+        assertNull(room.slots[5].clientAiOccupant)
         assertEquals(FLAG_CLOSED, room.slots[5].state.toInt())
 
         val reopenSlot5 = encodePacket { Encode1((5 shl 4) or 0) }
         with(OpenCloseSlotReq) { reopenSlot5.handle(client) }
         val reopenedPkts = drainOutbound(ch)
         assertEquals(listOf(106, 114, 104, 105, 103), reopenedPkts.map { it.first })
-        assertTrue(room.slots[5].isAI)
+        assertTrue(room.slots[5].clientAiOccupant != null)
         assertEquals(23, room.slots[5].bomber.toInt())
-        assertEquals(4, room.slots[5].aILevel)
+        assertEquals(4, room.slots[5].clientAiOccupant?.level)
         assertEquals(5, reopenedPkts[3].second.Decode1)
         assertEquals(23, reopenedPkts[3].second.Decode1)
     }
@@ -282,7 +282,7 @@ class AiBattleModeTest {
         room.sessionType = SESSION_TYPE_BATTLE
         room.setupAiBattleSlots(client.player, client)
         room.slots[4].bomber = 21
-        room.slots[4].aILevel = 3
+        room.slots[4].assignClientAi(3)
 
         // 激战模式 (sessionType=16) CA.exe sub_531A09 不写 fileCheckType，载荷为 16B:
         // mapId(4) + themeId(2) + subType(1) + roomSelectedMapId(4) + isCustomMap(1) + eventParam(4)
@@ -352,7 +352,7 @@ class AiBattleModeTest {
         val shopOps = drainOutbound(ch).map { it.first }
         assertTrue(271 in shopOps)
         assertEquals(21, room.slots[4].bomber.toInt())
-        assertEquals(3, room.slots[4].aILevel)
+        assertEquals(3, room.slots[4].clientAiOccupant?.level)
         assertEquals(FLAG_CLOSED, room.slots[1].state.toInt())
     }
 }

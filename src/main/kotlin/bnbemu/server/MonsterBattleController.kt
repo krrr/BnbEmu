@@ -10,7 +10,6 @@ import bnbemu.netty.PKT
 import bnbemu.packet.battle.BOMB_SHAPE_BEAM
 import bnbemu.packet.battle.BOMB_SHAPE_HOLLOW_RECT
 import bnbemu.packet.battle.BOMB_SHAPE_NORMAL
-import bnbemu.packet.battle.GameResult
 import bnbemu.packet.battle.GameStart
 import bnbemu.packet.battle.GameStartPeer
 import bnbemu.packet.battle.InitGameResult
@@ -130,7 +129,7 @@ class MonsterBattleController(
         resolveHumanSlotProvider(client, reportedSlot)
 
     private fun isHumanSlot(slotId: Int): Boolean =
-        slotId in battle.slotStates.indices && battle.slotStates[slotId].isHuman
+        slotId in battle.slotStates.indices && battle.slotStates[slotId].actor is BattleActor.Human
 
     private fun validCell(col: Int, row: Int): Boolean =
         MapCatalog.of(currentMapId)?.containsCell(col, row) ?: (col in 0..14 && row in 0..12)
@@ -812,7 +811,7 @@ class MonsterBattleController(
             stageSnapshot = currentStage
             nextBoardRef = MapCatalog.nextMonsterBoard(stageSnapshot.mapName)
             nextStageSpec = nextBoardRef?.let { MapCatalog.of(it.mapId)?.monsterStage }
-            winnerSlot = battle.slotStates.indices.firstOrNull { battle.slotStates[it].isHuman } ?: chiefSlotProvider()
+            winnerSlot = battle.slotStates.indices.firstOrNull { battle.slotStates[it].actor is BattleActor.Human } ?: chiefSlotProvider()
             if (nextBoardRef != null && nextStageSpec != null) {
                 transitionPending = true
                 // 客户端 S169 mode=2 换盘时会直接释放旧 CPlayMap，但 CNetSyncMan 不会清空 +0x3C/+0x54 活怪表；
@@ -852,19 +851,17 @@ class MonsterBattleController(
 
         Logger.info("[Monster] 中间关通关: ${stageSnapshot.mapName} -> 即将切换至 ${nextBoardRef.name} (nativeMapId=${nextBoardRef.themeId})")
         battle.pauseForStageTransition()
+        val intermediateOutcome = BattleSession.MatchOutcome.TeamWin(WINNER_TEAM_HUMAN)
         val settlement = battle.settleIntermediateStage()
         val transitionPackets = ArrayList<PKT>(despawnIds.size + 2)
         for (id in despawnIds) {
             transitionPackets += MonsterDespawn(id, 1)
         }
         transitionPackets += InitGameResult(mode = 0, mapId = 0)
-        transitionPackets += GameResult(
-            winnerTeam = WINNER_TEAM_HUMAN,
+        transitionPackets += battle.buildGameResultPacket(
+            outcome = intermediateOutcome,
+            settlement = settlement,
             delayMs = 500,
-            expBefore = settlement?.expBefore ?: 0,
-            expAfter = settlement?.expAfter ?: battle.config.winExpAfter,
-            lucciGained = settlement?.lucciGained ?: battle.config.winLucci,
-            slots = battle.resultSlots(),
             missionClear = false,
         )
         battle.broadcast(*transitionPackets.toTypedArray())

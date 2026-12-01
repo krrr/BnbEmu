@@ -52,8 +52,7 @@ class GameOverTest {
         val tester = PlayerService.registerProfile(PlayerProfile(userId = 1, username = "tester", charName = "tester"))
         room.slots[0].assignHuman(tester.userId, cs)
         for (i in 1..7) {
-            room.slots[i].isAI = true
-            room.slots[i].aILevel = 1 // 难度档回到抓包默认
+            room.slots[i].assignClientAi(1) // 难度档回到抓包默认
         }
     }
 
@@ -231,7 +230,7 @@ class GameOverTest {
     @Test
     fun testEmptySlotIsAlwaysOutOfMatch() {
         // slot 5 没座位
-        room.slots[5].isAI = false
+        room.slots[5].clear()
         val battle = room.startGame()
         assertEquals(SlotMatchState.OUT_OF_MATCH, battle.slotState(5)!!.matchState)
         assertEquals(SlotMatchState.ALIVE, battle.slotState(6)!!.matchState, "AI 槽必须是 ALIVE")
@@ -260,7 +259,7 @@ class GameOverTest {
     @Test
     fun testPureHumanRoomDoesNotEndOnFirstDeath() {
         // 将来若开纯人类 PvP 房 (无 AI), 死一个人不能被误判成"AI 全灭"而立刻结算
-        for (i in 1..7) room.slots[i].isAI = false
+        for (i in 1..7) room.slots[i].clear()
         val tester2 = PlayerService.registerProfile(PlayerProfile(userId = 2, username = "tester2", charName = "tester2"))
         room.slots[1].assignHuman(tester2.userId, cs)
         val battle = room.startGame()
@@ -356,7 +355,7 @@ class GameOverTest {
     @Test
     fun testAction60FromEmptySlotIsIgnored() {
         // slot 5 是空槽
-        room.slots[5].isAI = false
+        room.slots[5].clear()
         val battle = room.startGame()
         ch.outboundMessages().clear()
 
@@ -489,7 +488,7 @@ class GameOverTest {
     @Test
     fun testSimultaneousWipeoutHumanThenAiYieldsDraw() {
         // 1v1 练习房：缓冲期内人类先死、紧接着最后一名 AI 也死 → 升级为平局
-        for (i in 2..7) room.slots[i].isAI = false
+        for (i in 2..7) room.slots[i].clear()
         room.battleConfig.gameOverDelayMs = 80L
         val battle = room.startGame()
         ch.outboundMessages().clear()
@@ -512,7 +511,7 @@ class GameOverTest {
     @Test
     fun testSimultaneousWipeoutAiThenHumanYieldsDraw() {
         // 1v1 练习房：缓冲期内最后一名 AI 先死、紧接着人类也死 → 升级为平局
-        for (i in 2..7) room.slots[i].isAI = false
+        for (i in 2..7) room.slots[i].clear()
         room.battleConfig.gameOverDelayMs = 80L
         val battle = room.startGame()
         ch.outboundMessages().clear()
