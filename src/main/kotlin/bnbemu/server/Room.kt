@@ -39,6 +39,7 @@ import bnbemu.service.protocolProfile
 import bnbemu.utils.ServerConfig
 import io.netty.channel.EventLoop
 import org.tinylog.kotlin.Logger
+import kotlin.random.Random
 
 /* 单机版房间实例：支持练习房、激战模式、怪物模式与普通 PvP 房（真人 + 服务端 Bot）。 */
 class Room {
@@ -458,6 +459,8 @@ class Room {
     fun startGame(
         loadedMapId: Int = mapId,
         spawnPixels: Map<Int, Pair<Int, Int>> = emptyMap(),
+        randomSeed: Int = Random.nextInt(0x7FFFFFFF),
+        channelGrade: Int = 0,
     ): BattleSession {
         val newBattle = synchronized(battleLock) {
             battle?.destroy()
@@ -492,6 +495,9 @@ class Room {
                 // CGameContext 槽号恒为 BATTLE_CONTEXT_MONSTER (2)，普通对局恒为 0。
                 contextSlot = if (isMonsterMode) BATTLE_CONTEXT_MONSTER else BATTLE_CONTEXT_NORMAL,
                 mapId = loadedMapId,
+                randomSeed = randomSeed,
+                channelGrade = channelGrade,
+                isPracticeMode = (mode == RoomMode.PRACTICE),
                 initialSlots = initialSlots,
                 broadcastAll = { packets -> BC(*packets) },
                 clientsProvider = { uniqueClients },

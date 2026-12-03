@@ -182,10 +182,11 @@ val StartGameReq = PKTHandler { c ->
         }
     }
 
+    val randomSeed = Random.nextInt(0x7FFFFFFF)
     val startPackets = mutableListOf<PKT>(
         StartGameResult(),
         GameStartMapInfo(
-            randomSeed = Random.nextInt(0x7FFFFFFF),
+            randomSeed = randomSeed,
             mapId = effectiveMapId,
             themeId = effectiveThemeId,
             mapName = mapName,
@@ -229,7 +230,11 @@ val StartGameReq = PKTHandler { c ->
     }
 
     // 啟動對局主循環
-    val battle = room.startGame(loadedMapId = effectiveMapId, spawnPixels = spawnPixels)
+    val battle = room.startGame(
+        loadedMapId = effectiveMapId,
+        spawnPixels = spawnPixels,
+        randomSeed = randomSeed,
+    )
 
     // 怪物模式第 1 小关：GameStart (op 136) 已在 CGameStage 内完成建怪并注册进 CNetObjectMan，
     // 紧接着立即下发 S→C op 178 MonsterControl 授予房主初始怪控制权（绝不等待 C149 报错包）。

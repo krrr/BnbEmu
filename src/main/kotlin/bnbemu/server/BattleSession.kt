@@ -142,6 +142,9 @@ class BattleSession(
      */
     val contextSlot: Int = BATTLE_CONTEXT_NORMAL,
     val mapId: Int = 0,
+    val randomSeed: Int = 0,
+    val channelGrade: Int = 0,
+    val isPracticeMode: Boolean = false,
     initialSlots: Array<BattleSlotState> = Array(MAX_SESSION_SLOTS) { BattleSlotState(it) },
     private val broadcastAll: (Array<out PKT>) -> Unit = {},
     private val clientsProvider: () -> Sequence<ClientSocket> = { emptySequence() },
@@ -251,8 +254,18 @@ class BattleSession(
     private val matchLock = Any()
 
     private val mapTemplate = MapCatalog.of(mapId)
+    private val precomputedItems: PrecomputedMapItems = mapTemplate?.let { tpl ->
+        MapItemGenerator.generate(
+            template = tpl,
+            randomSeed = randomSeed,
+            channelGrade = channelGrade,
+            isPracticeMode = isPracticeMode,
+            activePlayerCount = initialSlots.count { it.actor != BattleActor.None }.coerceAtLeast(1),
+        )
+    } ?: PrecomputedMapItems.EMPTY
     val world: BattleWorldState = BattleWorldState.fromMapTemplate(
         template = mapTemplate,
+        precomputedItems = precomputedItems,
         defaultWidth = BotBattleRunner.BOARD_COLS,
         defaultHeight = BotBattleRunner.BOARD_ROWS,
     )
@@ -522,7 +535,7 @@ class BattleSession(
             return false
         }
 
-        world.onDrill(row = gridX, col = gridY)
+        world.onDrill(row = gridX, col = gridY, nowMs = System.currentTimeMillis())
         broadcast(DrillResult(gridX, gridY, slotId, action))
         if (debugMode) {
             Logger.debug(
@@ -1205,8 +1218,8 @@ class BattleSession(
         when (flag) {
             0 -> {
                 world.onBoxDestroyed(row, col)
-                if (itemSeq > 0) {
-                    world.addGroundItem(itemSeq = itemSeq, row = row, col = col, itemType = -1, nowMs = nowMs)
+                if (itemSeq in 0 until 0xFFFF) {
+                    world.onClientReportedGroundItem(itemSeq = itemSeq, row = row, col = col, nowMs = nowMs)
                 }
             }
             1 -> world.removeObstacle(row, col)
@@ -1228,7 +1241,11 @@ class BattleSession(
     ): Boolean {
         if (isDestroyed || slotId !in slotStates.indices) return false
         val removed = world.removeGroundItemAt(row, col, itemSeq = itemSeq)
-        val effectiveType = if (itemType >= 0) itemType else (removed?.itemType ?: -1)
+        val effectiveType = when {
+            itemType >= 0 -> itemType
+            removed != null && removed.itemType >= 0 -> removed.itemType
+            else -> world.resolveItemType(itemSeq) ?: -1
+        }
         if (effectiveType >= 0) {
             world.applyItemToSlot(slotId, effectiveType)
         }

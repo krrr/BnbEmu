@@ -64,6 +64,29 @@ data class InitialCellTile(
     }
 }
 
+/** 地图 `.bin` 尾部单图道具权重覆盖条目（对应 `CA.exe sub_65F184` 第一段）。 */
+data class MapItemWeightOverride(
+    val itemName: String,
+    val count: Int,
+)
+
+/** 地图 `.bin` 尾部定点道具条目（对应 `CA.exe sub_65F184` 第二段 `CFixedItemAttr`）。 */
+data class MapFixedItemSpawn(
+    val itemName: String,
+    val row: Int,
+    val col: Int,
+    /** 触发概率 `0..100`（`100` 为必定生成，`1..99` 消耗一次 LCG 判定）。 */
+    val probability: Int,
+)
+
+/** 地图 `.bin` 尾部道具生成配置。 */
+data class MapItemTable(
+    /** 全局道具掉落权重倍率百分比（对应 `CA.exe` `CItemMan+157204`；如 `100` / `60` / `70` / `150`）。 */
+    val itemSpawnProb: Int = 100,
+    val weightOverrides: List<MapItemWeightOverride> = emptyList(),
+    val fixedItems: List<MapFixedItemSpawn> = emptyList(),
+)
+
 /**
  * 一张地图的完整模板：文件名 + 头字段 + 出生点与初始地形格网。
  *
@@ -92,6 +115,8 @@ data class MapTemplate(
     val spawns: List<MapCell> = emptyList(),
     /** 行主序 `width * height` 精细地形表；已展开多格静态建筑并识别可穿行躲藏块（如草丛）。 */
     val initialTiles: List<InitialCellTile> = emptyList(),
+    /** 地图 `.bin` 尾部的道具生成权重覆盖、全局倍率与定点道具配置。 */
+    val itemTable: MapItemTable = MapItemTable(),
 ) {
     /** 真端数据包里的条目名（无扩展名）："Map/Bula00"。 */
     val entry: String get() = "Map/$name"
@@ -190,11 +215,12 @@ data class MapTemplate(
             val rawSpawnCount = header.maxPlayer.coerceAtLeast(0)
             val spawns = mutableListOf<MapCell>()
             val tiles = Array(safeWidth * safeHeight) { InitialCellTile.EMPTY }
+            var itemTable = MapItemTable()
 
             // v1000 布局（746/746 地图实测通过）：
             //   +72: 1×int32 额外标志
             //   +76: maxPlayer × (int32 col, int32 row) 出生点表
-            //   +76+maxPlayer*8: 1×int32 填充(0)
+            //   +76+maxPlayer*8: 1×int32 teleportLinkCount + N×16B
             //   其后: width*height × (int32 groundTileId, int32 blockTileId)，行主序 row*width+col
             if (version >= MAP_VERSION_MIN && r.remaining >= 4 + rawSpawnCount * 8) {
                 r.int() // extra/flag
@@ -204,52 +230,58 @@ data class MapTemplate(
                     spawns += MapCell(row = row, col = col)
                 }
                 val tileBytes = safeWidth * safeHeight * 8
-                if (r.remaining >= 4 + tileBytes) {
-                    r.int() // pad
-                    val rawBlockIds = IntArray(safeWidth * safeHeight) { -1 }
-                    for (row in 0 until safeHeight) {
-                        for (col in 0 until safeWidth) {
-                            r.int() // groundTileId
-                            rawBlockIds[row * safeWidth + col] = r.int()
-                        }
+                if (r.remaining >= 4) {
+                    val linkCount = r.int().coerceAtLeast(0)
+                    if (linkCount > 0 && r.remaining >= linkCount * 16) {
+                        r.bytes(linkCount * 16)
                     }
-                    // 结合 ObjectTable + TileInfoList 解析精细地形：
-                    // - type=1 多格静态建筑锚点在左下角 (row, col)，向 [row-(h-1)..row] × [col..col+w-1] 展开；
-                    // - type=3 可穿行躲藏块 (Herb00 / Tent / IceHouse 等) 标记为 PASSABLE_HIDE，可正常穿行。
-                    for (row in 0 until safeHeight) {
-                        for (col in 0 until safeWidth) {
-                            val blockTileId = rawBlockIds[row * safeWidth + col]
-                            if (blockTileId == -1) continue
-                            val spec = tileInfoResolver(blockTileId)
-                            if (spec == null) {
-                                tiles[row * safeWidth + col] = InitialCellTile(
-                                    kind = TileKind.WALL,
-                                    durability = 0,
-                                    blockTileId = blockTileId,
-                                )
-                                continue
-                            }
-                            if (spec.kind == TileKind.WALL && (spec.widthCells > 1 || spec.heightCells > 1)) {
-                                val minR = (row - spec.heightCells + 1).coerceAtLeast(0)
-                                val maxC = (col + spec.widthCells - 1).coerceAtMost(safeWidth - 1)
-                                val wallTile = InitialCellTile(
-                                    kind = TileKind.WALL,
-                                    durability = 0,
-                                    blockTileId = blockTileId,
-                                )
-                                for (er in minR..row) {
-                                    for (ec in col..maxC) {
-                                        tiles[er * safeWidth + ec] = wallTile
-                                    }
-                                }
-                            } else {
-                                tiles[row * safeWidth + col] = InitialCellTile(
-                                    kind = spec.kind,
-                                    durability = if (spec.kind.destructible) spec.durability else 0,
-                                    blockTileId = blockTileId,
-                                )
+                    if (r.remaining >= tileBytes) {
+                        val rawBlockIds = IntArray(safeWidth * safeHeight) { -1 }
+                        for (row in 0 until safeHeight) {
+                            for (col in 0 until safeWidth) {
+                                r.int() // groundTileId
+                                rawBlockIds[row * safeWidth + col] = r.int()
                             }
                         }
+                        // 结合 ObjectTable + TileInfoList 解析精细地形：
+                        // - type=1 多格静态建筑锚点在左下角 (row, col)，向 [row-(h-1)..row] × [col..col+w-1] 展开；
+                        // - type=3 可穿行躲藏块 (Herb00 / Tent / IceHouse 等) 标记为 PASSABLE_HIDE，可正常穿行。
+                        for (row in 0 until safeHeight) {
+                            for (col in 0 until safeWidth) {
+                                val blockTileId = rawBlockIds[row * safeWidth + col]
+                                if (blockTileId == -1) continue
+                                val spec = tileInfoResolver(blockTileId)
+                                if (spec == null) {
+                                    tiles[row * safeWidth + col] = InitialCellTile(
+                                        kind = TileKind.WALL,
+                                        durability = 0,
+                                        blockTileId = blockTileId,
+                                    )
+                                    continue
+                                }
+                                if (spec.kind == TileKind.WALL && (spec.widthCells > 1 || spec.heightCells > 1)) {
+                                    val minR = (row - spec.heightCells + 1).coerceAtLeast(0)
+                                    val maxC = (col + spec.widthCells - 1).coerceAtMost(safeWidth - 1)
+                                    val wallTile = InitialCellTile(
+                                        kind = TileKind.WALL,
+                                        durability = 0,
+                                        blockTileId = blockTileId,
+                                    )
+                                    for (er in minR..row) {
+                                        for (ec in col..maxC) {
+                                            tiles[er * safeWidth + ec] = wallTile
+                                        }
+                                    }
+                                } else {
+                                    tiles[row * safeWidth + col] = InitialCellTile(
+                                        kind = spec.kind,
+                                        durability = if (spec.kind.destructible) spec.durability else 0,
+                                        blockTileId = blockTileId,
+                                    )
+                                }
+                            }
+                        }
+                        itemTable = parseTrailingItemTable(r)
                     }
                 }
             }
@@ -262,6 +294,42 @@ data class MapTemplate(
                 monsterStage = MonsterStageSpec.parseFromMapBin(name, data),
                 spawns = spawns,
                 initialTiles = tiles.toList(),
+                itemTable = itemTable,
+            )
+        }
+
+        private fun parseTrailingItemTable(r: MapBinReader): MapItemTable {
+            if (r.remaining < 4) return MapItemTable()
+            val overrideCount = r.int()
+            if (overrideCount < 0 || overrideCount > 1000) return MapItemTable()
+            val overrides = ArrayList<MapItemWeightOverride>(overrideCount)
+            repeat(overrideCount) {
+                if (r.remaining < 8) return MapItemTable()
+                val name = r.cString() ?: return MapItemTable()
+                if (r.remaining < 4) return MapItemTable()
+                val count = r.int()
+                overrides += MapItemWeightOverride(itemName = name, count = count)
+            }
+            if (r.remaining < 8) return MapItemTable(weightOverrides = overrides)
+            val itemSpawnProb = r.int()
+            val fixedCount = r.int()
+            if (fixedCount <= 0 || fixedCount > 1000) {
+                return MapItemTable(itemSpawnProb = itemSpawnProb, weightOverrides = overrides)
+            }
+            val fixedItems = ArrayList<MapFixedItemSpawn>(fixedCount)
+            repeat(fixedCount) {
+                if (r.remaining < 4) return@repeat
+                val name = r.cString() ?: return@repeat
+                if (r.remaining < 3) return@repeat
+                val col = r.byte()
+                val row = r.byte()
+                val prob = r.byte()
+                fixedItems += MapFixedItemSpawn(itemName = name, row = row, col = col, probability = prob)
+            }
+            return MapItemTable(
+                itemSpawnProb = itemSpawnProb,
+                weightOverrides = overrides,
+                fixedItems = fixedItems,
             )
         }
 
@@ -305,10 +373,22 @@ internal class MapBinReader(private val data: ByteArray) {
         return v
     }
 
+    fun byte(): Int {
+        require(remaining >= 1) { "地图文件截断：偏移 $at 处不足 1 字节（总长 ${data.size}）" }
+        return data[at++].toInt() and 0xFF
+    }
+
     fun bytes(count: Int): ByteArray {
         require(count >= 0 && remaining >= count) { "二进制流截断：偏移 $at 处不足 $count 字节（剩余 $remaining）" }
         val slice = data.copyOfRange(at, at + count)
         at += count
         return slice
+    }
+
+    fun cString(): String? {
+        if (remaining < 4) return null
+        val len = int()
+        if (len <= 0 || len >= 256 || remaining < len) return null
+        return String(bytes(len), java.nio.charset.StandardCharsets.ISO_8859_1).substringBefore('\u0000')
     }
 }

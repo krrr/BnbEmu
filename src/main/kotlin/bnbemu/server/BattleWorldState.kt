@@ -13,6 +13,8 @@ data class CellTile(
     var kind: TileKind = TileKind.EMPTY,
     var hp: Int = 0,
     var blockTileId: Int = -1,
+    var hiddenItemSeq: Int = -1,
+    var hiddenItemType: Int = -1,
 ) {
     val walkable: Boolean get() = kind.walkable
     val destructible: Boolean get() = kind.destructible
@@ -101,12 +103,20 @@ class BattleWorldState(
     val width: Int,
     val height: Int,
     initialTiles: Array<InitialCellTile>,
+    precomputedItems: PrecomputedMapItems = PrecomputedMapItems.EMPTY,
 ) {
     private val lock = Any()
 
     private val tiles: Array<CellTile> = Array(width * height) { idx ->
         val src = initialTiles.getOrNull(idx) ?: InitialCellTile.EMPTY
-        CellTile(kind = src.kind, hp = src.durability, blockTileId = src.blockTileId)
+        val hidden = precomputedItems.cellHiddenItems.getOrNull(idx)
+        CellTile(
+            kind = src.kind,
+            hp = src.durability,
+            blockTileId = src.blockTileId,
+            hiddenItemSeq = hidden?.itemSeq ?: -1,
+            hiddenItemType = hidden?.itemType ?: -1,
+        )
     }
 
     /** `cellIndex -> flameExpiresAtMs`（单格级精确火焰窗口，已做墙体与方块截断）。 */
@@ -115,11 +125,33 @@ class BattleWorldState(
     /** `itemSeq -> GroundItem`（炸箱或 op 295 掉落的地面道具池）。 */
     private val groundItems = LinkedHashMap<Int, GroundItem>()
 
+    /** 已在地面揭示/生成过的 `itemSeq` 集合，防止服务端自行爆箱与客户端 `op 154` 重复生成或复活已被吃掉的道具。 */
+    private val revealedItemSeqs = HashSet<Int>()
+
+    /** 预计算阶段的 `itemSeq -> itemType` 权威查找表（不可变）。 */
+    private val itemTypeBySeq: Map<Int, Int> = precomputedItems.itemTypeBySeq
+
     /** `cellIndex -> GroundObstacle`（地面障碍物/陷阱池）。 */
     private val groundObstacles = LinkedHashMap<Int, GroundObstacle>()
 
     /** 槽位 `0..7` 的实时成长属性。 */
     private val slotStats = Array(MAX_SESSION_SLOTS) { ActorBattleStats.fromBase() }
+
+    init {
+        for (entry in precomputedItems.initialGroundItems) {
+            if (entry.itemSeq >= 0 && inBounds(entry.row, entry.col)) {
+                groundItems[entry.itemSeq] = GroundItem(
+                    itemSeq = entry.itemSeq,
+                    row = entry.row,
+                    col = entry.col,
+                    itemType = entry.itemType,
+                    category = BattleAttrCatalog.itemCategory(entry.itemType),
+                    spawnedAtMs = 0L,
+                )
+                revealedItemSeqs += entry.itemSeq
+            }
+        }
+    }
 
     fun inBounds(row: Int, col: Int): Boolean = row in 0 until height && col in 0 until width
 
@@ -147,6 +179,8 @@ class BattleWorldState(
                 tile.kind = TileKind.EMPTY
                 tile.hp = 0
                 tile.blockTileId = -1
+                tile.hiddenItemSeq = -1
+                tile.hiddenItemType = -1
             }
         }
     }
@@ -158,24 +192,28 @@ class BattleWorldState(
             val dst = tiles[cellIndex(toRow, toCol)]
             val movedHp = if (src.hp > 0) src.hp else 1
             val movedBlockId = src.blockTileId
+            val movedItemSeq = src.hiddenItemSeq
+            val movedItemType = src.hiddenItemType
             src.kind = TileKind.EMPTY
             src.hp = 0
             src.blockTileId = -1
+            src.hiddenItemSeq = -1
+            src.hiddenItemType = -1
             dst.kind = TileKind.MOVABLE_BOX
             dst.hp = movedHp
             dst.blockTileId = movedBlockId
+            dst.hiddenItemSeq = movedItemSeq
+            dst.hiddenItemType = movedItemType
         }
     }
 
-    fun onDrill(row: Int, col: Int) {
+    fun onDrill(row: Int, col: Int, nowMs: Long = System.currentTimeMillis()) {
         if (!inBounds(row, col)) return
         synchronized(lock) {
             val idx = cellIndex(row, col)
             val tile = tiles[idx]
             if (tile.kind.destructible) {
-                tile.kind = TileKind.EMPTY
-                tile.hp = 0
-                tile.blockTileId = -1
+                destroyBoxAndRevealLocked(row, col, tile, nowMs)
             }
             groundObstacles.remove(idx)
         }
@@ -225,7 +263,8 @@ class BattleWorldState(
     /**
      * 水泡引爆登记：
      * 1. 按当前地形计算精确水柱格并写入 [activeFlames] 过期窗口；
-     * 2. 烧毁已存在于火焰格上的地面道具（`spawnedAtMs < nowMs`，不误烧本次新炸出的隐藏道具）。
+     * 2. 烧毁已存在于火焰格上的地面道具（`spawnedAtMs < nowMs`，不误烧本次新炸出的隐藏道具）；
+     * 3. 扣减被水柱末端命中的可破坏方块耐久，耐久归零时清为空地并立刻揭晓其预计算的隐藏道具（支持无真人客户端的无头模拟）。
      */
     fun onBombExploded(
         centerRow: Int,
@@ -251,7 +290,49 @@ class BattleWorldState(
                 }
             }
         }
+        if (inBounds(centerRow, centerCol)) {
+            val effPower = power.coerceAtLeast(1)
+            for (d in CARDINAL_DIRS) {
+                val dr = d[0]
+                val dc = d[1]
+                for (step in 1..effPower) {
+                    val r = centerRow + dr * step
+                    val c = centerCol + dc * step
+                    if (!inBounds(r, c)) break
+                    val tile = tiles[cellIndex(r, c)]
+                    if (!tile.blocksFlame) continue
+                    if (tile.kind == TileKind.BOX || tile.kind == TileKind.MOVABLE_BOX) {
+                        if (tile.hp > 1) {
+                            tile.hp -= 1
+                        } else {
+                            destroyBoxAndRevealLocked(r, c, tile, nowMs)
+                        }
+                    }
+                    break
+                }
+            }
+        }
         cells
+    }
+
+    private fun destroyBoxAndRevealLocked(row: Int, col: Int, tile: CellTile, nowMs: Long) {
+        val seq = tile.hiddenItemSeq
+        val type = tile.hiddenItemType
+        tile.kind = TileKind.EMPTY
+        tile.hp = 0
+        tile.blockTileId = -1
+        tile.hiddenItemSeq = -1
+        tile.hiddenItemType = -1
+        if (seq >= 0 && type >= 0 && revealedItemSeqs.add(seq)) {
+            groundItems[seq] = GroundItem(
+                itemSeq = seq,
+                row = row,
+                col = col,
+                itemType = type,
+                category = BattleAttrCatalog.itemCategory(type),
+                spawnedAtMs = nowMs,
+            )
+        }
     }
 
     fun pruneExpiredFlames(nowMs: Long) {
@@ -358,8 +439,49 @@ class BattleWorldState(
         )
         synchronized(lock) {
             groundItems[itemSeq] = item
+            revealedItemSeqs += itemSeq
         }
         return item
+    }
+
+    /**
+     * 处理客户端 `C→S op 154 action=4` 上报的炸箱掉落（仅含 `itemSeq` 无 `itemType`）：
+     * - 若该 `itemSeq` 已由服务端爆箱/钻头或之前上报过（已在 [revealedItemSeqs] 中），幂等跳过，防止已被 Bot 吃掉或烧毁的道具复活；
+     * - 否则优先从预计算表 [itemTypeBySeq] 还原真实 `itemType`，再落入地面道具池。
+     */
+    fun onClientReportedGroundItem(
+        itemSeq: Int,
+        row: Int,
+        col: Int,
+        nowMs: Long,
+    ): GroundItem? {
+        if (itemSeq !in 0 until 0xFFFF || !inBounds(row, col)) return null
+        synchronized(lock) {
+            if (!revealedItemSeqs.add(itemSeq)) return null
+            val resolvedType = itemTypeBySeq[itemSeq] ?: -1
+            val item = GroundItem(
+                itemSeq = itemSeq,
+                row = row,
+                col = col,
+                itemType = resolvedType,
+                category = BattleAttrCatalog.itemCategory(resolvedType),
+                spawnedAtMs = nowMs,
+            )
+            groundItems[itemSeq] = item
+            return item
+        }
+    }
+
+    fun resolveItemType(itemSeq: Int): Int? = synchronized(lock) {
+        itemTypeBySeq[itemSeq] ?: groundItems[itemSeq]?.itemType
+    }
+
+    fun hiddenItemAt(row: Int, col: Int): Pair<Int, Int>? {
+        if (!inBounds(row, col)) return null
+        return synchronized(lock) {
+            val t = tiles[cellIndex(row, col)]
+            if (t.hiddenItemSeq >= 0 && t.hiddenItemType >= 0) t.hiddenItemSeq to t.hiddenItemType else null
+        }
     }
 
     fun removeGroundItem(itemSeq: Int): GroundItem? = synchronized(lock) {
@@ -434,6 +556,7 @@ class BattleWorldState(
             activeFlames.clear()
             groundItems.clear()
             groundObstacles.clear()
+            revealedItemSeqs.clear()
         }
     }
 
@@ -452,13 +575,19 @@ class BattleWorldState(
 
         fun fromMapTemplate(
             template: MapTemplate?,
+            precomputedItems: PrecomputedMapItems = PrecomputedMapItems.EMPTY,
             defaultWidth: Int = 15,
             defaultHeight: Int = 13,
         ): BattleWorldState {
             val w = template?.width ?: defaultWidth
             val h = template?.height ?: defaultHeight
             val tiles = template?.copyInitialTileGrid() ?: Array(w * h) { InitialCellTile.EMPTY }
-            return BattleWorldState(width = w, height = h, initialTiles = tiles)
+            return BattleWorldState(
+                width = w,
+                height = h,
+                initialTiles = tiles,
+                precomputedItems = precomputedItems,
+            )
         }
     }
 }

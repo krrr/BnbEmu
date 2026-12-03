@@ -51,6 +51,7 @@ data class BattleItemSpec(
     val itemType: Int,
     val name: String,
     val resource: String,
+    val weight: Int,
     val action: Int,
     val param0: Int,
     val category: BattleItemCategory,
@@ -86,6 +87,29 @@ object BattleAttrCatalog {
 
     fun itemCategory(itemType: Int): BattleItemCategory =
         itemSpec(itemType)?.category ?: BattleItemCategory.OTHER
+
+    /**
+     * 按 `CA.exe sub_65E897` 规则将地图 `.bin` 中的道具名解析为 `ItemAttr` 下标（`-1` 表示未命中）：
+     * 1. 截断末尾 `\0`；
+     * 2. 先按完整 `name` 大小写无关匹配；
+     * 3. 再将查询名与表项 `name` 各自剥离 `"Item/Item"`（9 字节）或 `"Item/"`（5 字节）前缀后大小写无关匹配。
+     */
+    fun findItemType(query: String): Int {
+        val clean = query.substringBefore('\u0000')
+        if (clean.isEmpty()) return -1
+        val strippedQuery = stripItemNamePrefix(clean)
+        for (spec in itemSpecs) {
+            if (spec.name.equals(clean, ignoreCase = true)) return spec.itemType
+            if (stripItemNamePrefix(spec.name).equals(strippedQuery, ignoreCase = true)) return spec.itemType
+        }
+        return -1
+    }
+
+    private fun stripItemNamePrefix(name: String): String = when {
+        name.startsWith("Item/Item", ignoreCase = true) -> name.substring(9)
+        name.startsWith("Item/", ignoreCase = true) -> name.substring(5)
+        else -> name
+    }
 
     internal fun parseBomberAttrs(data: ByteArray): List<BomberBaseStats> {
         val r = MapBinReader(data)
@@ -142,7 +166,7 @@ object BattleAttrCatalog {
             val l2 = r.int()
             if (l2 !in 1..64 || r.remaining < l2 + 32) break
             val res = String(r.bytes(l2), StandardCharsets.ISO_8859_1)
-            r.int() // weight
+            val weight = r.int()
             r.int() // d2
             val action = r.int()
             val p0 = r.int()
@@ -151,6 +175,7 @@ object BattleAttrCatalog {
                 itemType = idx,
                 name = name,
                 resource = res,
+                weight = weight,
                 action = action,
                 param0 = p0,
                 category = classifyItem(action, p0, name),
