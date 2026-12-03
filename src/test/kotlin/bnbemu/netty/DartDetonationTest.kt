@@ -120,7 +120,7 @@ class DartDetonationTest {
         assertEquals(6, state.gridX)
         assertEquals(5, state.gridY)
         assertEquals(96, state.delayMs)
-        assertFalse(battle.bombs.any { it.id == 540 }, "引爆后立刻移出 bombs, 防 onTick 2.5s 二次引爆")
+        assertFalse(battle.bombs.any { it.id == 540 }, "引爆后立刻移出 bombs, 防 onTick 2.8s 二次引爆")
     }
 
     @Test
@@ -137,7 +137,7 @@ class DartDetonationTest {
     fun missDoesNotDetonate() {
         addBomb(542, 6, 5)
         assertFalse(battle.onBombHit(540, 6, 4, 96, broadcast = false), "命中格无水泡时不应引爆")
-        assertTrue(battle.bombs.any { it.id == 542 }, "未命中的水泡必须留在 bombs 里等 2.5s 定时")
+        assertTrue(battle.bombs.any { it.id == 542 }, "未命中的水泡必须留在 bombs 里等 2.8s 定时")
     }
 
     @Test

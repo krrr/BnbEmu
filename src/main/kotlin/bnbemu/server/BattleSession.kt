@@ -613,7 +613,7 @@ class BattleSession(
     //   1) targetObjectId != 0xFFFF 时先按 id == targetObjectId 精确匹配活跃水泡；
     //   2) 未命中时 (例如 op 139 尚未回填前的 0xFFFF 未确认泡本地早爆), 再按 (gridX, gridY) 兜底。
     // · 找到后立刻从 bombs 移除并取消未到点的落地激活排程 (launchedBombActivations)，
-    //   既对重复上报去重，也防止 onTick 2.5s 到期再广播一次或补发 state=1。
+    //   既对重复上报去重，也防止 onTick 2.8s 到期再广播一次或补发 state=1。
     // 延时上限见 [BattleConfig.dartDetonationMaxDelayMs]。
     /**
      * @return 是否真的引爆了一颗水泡 (重复上报 / 命中格无泡都返回 false)。
@@ -1313,7 +1313,7 @@ class BattleSession(
 
     /**
      * 服务端 Bot 放泡：直接登记进 [bombs] 并向房间全体客户端广播 S→C op 139 [SetBomberEvent]。
-     * 2.5s 后由 [onTick] 自动广播 op 138 state=0 引爆，与真人水泡共用同一状态机。
+     * 2.8s 后由 [onTick] 自动广播 op 138 state=0 引爆，与真人水泡共用同一状态机。
      */
     fun placeBotBomb(slotId: Int, gridRow: Int, gridCol: Int, power: Int = 1): Int {
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return -1
@@ -1400,7 +1400,7 @@ class BattleSession(
      *
      * 每格注册一颗 slot=[MAP_SCRIPT_SLOT] 的泡，并广播一条 S→C op 139（带炮口像素），
      * 让所有客户端（含发起者，它本地不预建泡）看到「从炮口飞进该格」；
-     * 2.5s 引信后由 [onTick] 广播 op 138 引爆，与玩家泡同一条路径。
+     * 2.8s 引信后由 [onTick] 广播 op 138 引爆，与玩家泡同一条路径。
      *
      * ⚠️ 不发 op 138 state=1：那会截断起飞动画（同发射型水泡的坑，见
      * `SetBomberEventReq` 注释）。炮台泡走的是 op139 的 `+68 → sub_578AC1 → sub_4597B2`

@@ -47,7 +47,7 @@ data class MapScriptBombRequest(
 //       见 SetPlayer.mapScriptController: 开局 op 100 必须给 0 号槽保留这一位, 否则没人发包。
 //
 // 回应: 对每一格广播一条 S→C op 139 (MapScriptBomb), slotId=8 + 炮口像素 + 落点格;
-//       发起者本地不预建泡, 必须一并广播给它。2.5s 后由 BattleSession 的 tick 发 op 138 引爆。
+//       发起者本地不预建泡, 必须一并广播给它。2.8s 后由 BattleSession 的 tick 发 op 138 引爆。
 // server = CGameSession::OnMapActionBomb (原始名未定)
 val MapScriptBombReq = PKTHandler { c ->
     val request = decodeMapScriptBombRequest()

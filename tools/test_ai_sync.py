@@ -6,7 +6,7 @@
      时间轴同步, 与 AI/道具抛掷无关; 客户端 AI 完全本地运行, 不需要服务端喂包）;
   2) 第一轮发出 C→S op 106 (SetBomberEventReq, slot=4, bombToken=4) 后,
      收到 S→C op 139 (SetBomberEvent) 回显, 且载荷与 tst.pcap stream4 抓包逐位元组一致;
-  3) 2.5s 倒计时到期后, 收到 S→C op 138 (SetBombState, bombId=4, state=0),
+  3) 2.8s 倒计时到期后, 收到 S→C op 138 (SetBombState, bombId=4, state=0),
      且不会误发 S→C op 148 (DropObstacleResult, 避免在地面错误生成香蕉皮/图钉);
   4) 第二轮发出 C→S op 106 (slot=4, bombToken=12=4+8) 后,
      收到 S→C op 139 回显且第 3 栏 bombToken=12、第 10 栏 bombId=12。
@@ -74,9 +74,9 @@ def main():
     # 累积整段 S→C 流 (dec_s2c 只能从 seq=40/43 起对齐, 故必须一次解码整条流)
     data = collect(s, 1.0)
 
-    # 1) 第一轮发 C→S op 106 (seq=49, slot=4, bombToken=4), 期望回 S→C op 139 + 2.5s 后 op 138
+    # 1) 第一轮发 C→S op 106 (seq=49, slot=4, bombToken=4), 期望回 S→C op 139 + 2.8s 后 op 138
     s.sendall(build_c2s_frame(49, OP106_SLOT4_R1))
-    data += collect(s, 2.8)
+    data += collect(s, 3.1)
 
     # 2) 第二轮发 C→S op 106 (seq=52, slot=4, bombToken=12), 期望回 S→C op 139 (bombToken=12, bombId=12)
     s.sendall(build_c2s_frame(52, OP106_SLOT4_R2))
@@ -93,9 +93,9 @@ def main():
         f'第一轮 op 139 载荷与抓包不一致:\n  got {op139_list[0].hex(" ")}\n  exp {OP139_SLOT4_R1.hex(" ")}'
     print(f'[AiSync] 第一轮 op 106 → op 139 回显逐位元组与抓包一致 ✓ ({len(op139_list[0])}B)')
 
-    assert 138 in ops, f'未收到 2.5s 到期引爆包 op 138 (SetBombState), ops={ops}'
+    assert 138 in ops, f'未收到 2.8s 到期引爆包 op 138 (SetBombState), ops={ops}'
     assert 148 not in ops, f'不应发送 op 148 (DropObstacleResult), ops={ops}'
-    print('[AiSync] 收到 2.5s 到期引爆包 op 138 (SetBombState) 且未误发 op 148 ✓')
+    print('[AiSync] 收到 2.8s 到期引爆包 op 138 (SetBombState) 且未误发 op 148 ✓')
 
     assert op139_list[1] == OP139_SLOT4_R2, \
         f'第二轮 op 139 (bombToken=12, bombId=12) 载荷不一致:\n  got {op139_list[1].hex(" ")}\n  exp {OP139_SLOT4_R2.hex(" ")}'

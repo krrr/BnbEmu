@@ -98,7 +98,7 @@
   推进到房间阶段后发 C→S op 87（`E2(87) E1(slot) E1(bomber)`），断言换回 S→C op 105 且载荷为
   `E1(slot) E1(bomber)`（两个不同槽位各验一次，确认非硬编码）
 - `tools/test_bomb_explosion.py`：水泡状态机回归（启动模拟器后跑）。C→S op 140 放泡 → S→C op 352
-  (BombIgnite) → ~2.5s → S→C op 353 (SetBombState, state=0 爆炸消除)
+  (BombIgnite) → ~2.8s → S→C op 353 (SetBombState, state=0 爆炸消除)
 - `tools/test_chat.py`：大厅聊天**发送方向**回归（启动模拟器后跑）。回放 replay_practice_cs.bin 进大厅，
   发 C→S op 18（文字 "asf"，令牌化 `D6 08 3C`），断言服务端能正确解码出明文 "asf"
   且不误判队伍聊天（chatType=1）。⚠️ 不校验 S→C 显示，该 opcode 尚未确定（见上文）。

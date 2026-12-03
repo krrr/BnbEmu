@@ -32,7 +32,7 @@
           `0x565E9F` 收到 op138 同帧调 `0x46CE44`（`0x566221` 中心 / `0x56632A` 四向）写水柱记录 `(动画id, 帧计数=0, owner, slot)`，初值 0（`0x566267`），**无逐格扩散延迟**；tile 帧更新 `0x46D030`（虚表 `0x893150`）每帧 +1，到 `0x47BF14 = GetAnimCount(id)` 删记录（反汇编 = `(end-start)>>3`）。
           `resource/fx/ObjectTable/ObjectTable.bin` 的 `Bomb/Fire00` 模板 76 个动画、帧项 `(贴图帧,1)`：中心 `FireC01` **9 帧**、四向 `FireL/U/R/D01` **19 帧**（其余 9~20 帧）→ 按 `1000*a3/30`（`0x45CBB8`）= 30ms/帧，即 **≈270ms / ≈570ms**。
           判定在角色帧更新 `0x4757D5 → 0x4751E6`：`0x46CF29` 读同一帧计数 v17 与 `GetAnimCount-1`，窗口 `v17>=2 || v17<=animCount-3`（`0x4752EA/0x4752F3/0x4752F6`）对 9/19 帧恒真 → **帧 0 起生效，危险期 = 动画期**。命中后 `0x65E4E3` case `'0'` → `0x4611C3 → 0x45E8AF(bomber,500)` 本地起泡泡并置 `+0x2AC4=500`（`0x44B9B4` 每帧 -1，归零走 `0x46DAE4` 发 op154 action=5 / op112 0x60），**"命中 → 死亡上报"另有 500 帧 ≈15s**，与动画无关（ms 值依赖 30ms/帧基准）。
-          ⚠️ 服务端含义：`BattleSession.onTick` 只在 2.5s 引信到期广播 op138、伤害全本地判，别在 T0 结算；若改服务端权威判定，窗口应为 op138 到达后 **0~19 帧（0~570ms）按十字格逐帧判**；最长动画 570ms < `gameOverDelayMs`(1000ms)，结算延迟已覆盖。
+          ⚠️ 服务端含义：`BattleSession.onTick` 只在 2.8s 引信到期广播 op138、伤害全本地判，别在 T0 结算；若改服务端权威判定，窗口应为 op138 到达后 **0~19 帧（0~570ms）按十字格逐帧判**；最长动画 570ms < `gameOverDelayMs`(1000ms)，结算延迟已覆盖。
     3. **客户端事件与状态同步上报机制（C→S op 149 EventItemReq）**：
         - **开局就绪通知（Ready Ack）**：当客户端收到 `GameStart (op 136)` 完成本地棋盘与槽位初始化后，于 `CA.exe 0x00553E5F` 自动发送 **C→S op 149**（`slotId = -1 (0xFF)`, `token = userId (7215)`, `action = 0`, `param = -1`，混淆字节 `A5 96 CA 4F BA 5A 69 35 AC 6A`）。此包为对局加载就绪同步包，**绝非放置炸弹**。
         - **局内异常回退与状态上报**：客户端在 `0x0044BD9B -> 0x0044BE31` (收到 op 139 时未找到匹配待确认水泡)、`0x0054A58A` (Action 1: 炸弹计数不一致)、`0x0054A678` (Action 2: 放置炸弹失败回退)、`0x0054BFF7` (Action 3: 碰撞校验不一致)、`0x0054A6E7` (Action 4: 引爆炸弹失败回退)、`0x00549DDF` (Action 10: 特殊道具/事件) 等处发送 **C→S op 149**，作为状态同步/异常回退通知。
@@ -53,11 +53,11 @@
        - ⚠️ **`bombFlags & 0x20`（发射型水泡 / 坦克炮泡）时追加 5B → 共 16B**：`E1(landingGridX) E1(landingGridY) E1(launchDirection) E2(flightRange)`。前 3 个 E1 是落点格与方向，客户端 `sub_54A3EA → sub_534C3D → sub_4598AB` 把它们写入水泡 `+156/+168/+304`（`sub_459A0B` 按 40px/格换算像素）。实测样本 `A5 69 5A 96 CA 53 BD 50 5B 5A 7D 50 56 58 A2 B9` → session=0 slot=0 token=40 炮口=(10,1) reserved=0 flags=0x27(power 7 + 0x20) 落点=(10,12) 方向=2 射程=2000。
        - 服务端 `handler/room/SetBomberEventReq.kt` 按 `0x20` 续读 5B，用**落点**注册 `BattleSession.addBomb`（`isSpecial` 也由此位判定，不是旧的 `flag0 != 0`），角色槽位仍记炮口；`flightRange` 只上报、op139 不读故无需回显。残包（标志置位但扩展字节不足）退回炮口，不得越界读断线。回归测试 `src/test/kotlin/bnbemu/netty/SetBomberEventTest.kt`。
     2. **服务端确认与倒计时注册（S→C op 139，同样变长）**：服务端在 `SetBomberEventReq.kt` 收到 op 106 后，必须：
-        - 调用 `BattleSession.addBomb(slotId, landingGridX, landingGridY, bombId = bombToken, isSpecial = bombFlags & 0x20)` 将水泡加入 `BattleSession.bombs` 并启动 2.5s 倒计时；
+        - 调用 `BattleSession.addBomb(slotId, landingGridX, landingGridY, bombId = bombToken, isSpecial = bombFlags & 0x20)` 将水泡加入 `BattleSession.bombs` 并启动 2.8s 倒计时；
         - 回显 **S→C op 139 SetBomberEvent**：定长 24B = `E2(sessionId) E1(slotId) E4(bombToken) E4(0) E4(0) E1(originGridX) E1(originGridY) E1(reservedField) E1(bombFlags) E2(bombId) E2(0) E1(0)`；**当 `bombFlags & 0x20` 时必须在 `bombFlags` 之后、`bombId` 之前补写 3B `E1(landingGridX) E1(landingGridY) E1(launchDirection)`（→ 27B）**。客户端 `0x0054A3EA` 读到 `v6 & 0x20` 会多解码 `v18/v19/v20` 三个字节，漏写就会把 `bombId` 的字节当成落点格（实测变成 (165,65) → 40px/格 → 水泡画到屏幕外），且 `bombId` 错乱导致后续 op138 引爆按 id 找不到泡。2026-11-14 根因定案并修复，常量 `bombFlagLaunched` 定义在 `packet/room/SetBomberEvent.kt`。
-        - ⚠️ **发射型水泡必须延时补一包 S→C op 138 `SetBombState(bombId, state=1)`「落地激活」**（2026-11-14 23:24 实测「停在障碍前永不爆炸」根因）：普通泡由 `sub_45AB56` 写入 `+192=1`（已激活）、`+292=0`；发射泡被 op139 的 `sub_534C3D -> sub_4598AB` 改成 `+192=0`（未激活）、`+292=1`（飞行中），且只 `sub_5606C6` 清旧格、不 `sub_560693` 占新格。`sub_565E9F` 引爆要求水泡已激活，而服务端 `state=0` 路径 `sub_534B18` 没有激活补偿，单发 `state=0` 会静默失败，这就是水泡永远不炸的原因。客户端本地撞到图钉（`obstacleType=4`）时有一段补偿 `if (+192 == 0) sub_45976E(this,-1)` 再 `sub_565E9F`（`CA.exe.c:79375`），所以「只有射到钉子才立即爆炸」。`sub_534B18` 的 `state=1` 分支正好调 `sub_45976E(v7,-1)` 设 `+192=1`、清 `+292`、`sub_560693` 占格，且 `a2 == -1` 时不覆盖 `+0x90`，后续 `state=0` 仍按同一 id 找到泡。**顺序必须 op139 在前**（先创建/匹配水泡）；但不能紧跟着发，否则 `sub_45976E` 会清掉 `+292` 截断发射动画。现由 `BattleSession.scheduleLaunchedBombActivation` 延时 `BattleConfig.launchedBombActivationDelayMs`（默认 **500ms**，可调）下发，**刻意不改 `expireAt`**，2.5s 引信仍从收到 op106 起算；到点由 `BattleSession.activateLaunchedBomb` 检查 `bombs` 里该 id 是否还活着，已被飞镖/钉子 `onObjectHit` 或 `onTick` 提前引爆移除则直接跳过，不给死泡发激活包。排程用 `ScheduledFuture` 记录，幂等且 `BattleSession.destroy()` / `Room.reset()` 会统一 cancel；普通泡不需要这包。回归测试 `SetBomberEventTest` 7 项。
+        - ⚠️ **发射型水泡必须延时补一包 S→C op 138 `SetBombState(bombId, state=1)`「落地激活」**（2026-11-14 23:24 实测「停在障碍前永不爆炸」根因）：普通泡由 `sub_45AB56` 写入 `+192=1`（已激活）、`+292=0`；发射泡被 op139 的 `sub_534C3D -> sub_4598AB` 改成 `+192=0`（未激活）、`+292=1`（飞行中），且只 `sub_5606C6` 清旧格、不 `sub_560693` 占新格。`sub_565E9F` 引爆要求水泡已激活，而服务端 `state=0` 路径 `sub_534B18` 没有激活补偿，单发 `state=0` 会静默失败，这就是水泡永远不炸的原因。客户端本地撞到图钉（`obstacleType=4`）时有一段补偿 `if (+192 == 0) sub_45976E(this,-1)` 再 `sub_565E9F`（`CA.exe.c:79375`），所以「只有射到钉子才立即爆炸」。`sub_534B18` 的 `state=1` 分支正好调 `sub_45976E(v7,-1)` 设 `+192=1`、清 `+292`、`sub_560693` 占格，且 `a2 == -1` 时不覆盖 `+0x90`，后续 `state=0` 仍按同一 id 找到泡。**顺序必须 op139 在前**（先创建/匹配水泡）；但不能紧跟着发，否则 `sub_45976E` 会清掉 `+292` 截断发射动画。现由 `BattleSession.scheduleLaunchedBombActivation` 延时 `BattleConfig.launchedBombActivationDelayMs`（默认 **500ms**，可调）下发，**刻意不改 `expireAt`**，2.8s 引信仍从收到 op106 起算；到点由 `BattleSession.activateLaunchedBomb` 检查 `bombs` 里该 id 是否还活着，已被飞镖/钉子 `onObjectHit` 或 `onTick` 提前引爆移除则直接跳过，不给死泡发激活包。排程用 `ScheduledFuture` 记录，幂等且 `BattleSession.destroy()` / `Room.reset()` 会统一 cancel；普通泡不需要这包。回归测试 `SetBomberEventTest` 7 项。
         - 客户端 `0x0054A3EA -> 0x00534C3D -> 0x0044BD9B` 用第 3 栏 `bombToken` 匹配待确认水泡（`0x0044BE05`），匹配成功后调用 `0x0045976E` 将 `bombId` 写入 `bomb->m_nBombId (+0x90)` 并扣减 `pendingBombs[slotId]`。
-    3. **2.5s 到期引爆（仅 S→C op 138 state=0）**：`BattleSession.onTick` 到期后仅广播 `SetBombState(bombId, state=0)`（不发 op 148）；客户端 `0x00534B18 -> 0x00534338` 按 `bombId` 查找到 `bomb+0x90` 匹配的水泡并调用 `0x00565E9F` 引爆、清除棋盘格与危险区、调用 `vtable[+0x0c](0)` 释放槽位水泡容量，AI 随即恢复移动与下一轮放泡。实现见 `handler/room/SetBomberEventReq.kt` + `packet/room/SetBomberEvent.kt` + `server/BattleSession.kt`；回归测试 `tools/test_ai_sync.py`。
+    3. **2.8s 到期引爆（仅 S→C op 138 state=0）**：`BattleSession.onTick` 到期后仅广播 `SetBombState(bombId, state=0)`（不发 op 148）；客户端 `0x00534B18 -> 0x00534338` 按 `bombId` 查找到 `bomb+0x90` 匹配的水泡并调用 `0x00565E9F` 引爆、清除棋盘格与危险区、调用 `vtable[+0x0c](0)` 释放槽位水泡容量，AI 随即恢复移动与下一轮放泡。实现见 `handler/room/SetBomberEventReq.kt` + `packet/room/SetBomberEvent.kt` + `server/BattleSession.kt`；回归测试 `tools/test_ai_sync.py`。
     4. **飞镖引爆水泡（C→S op 121 + op 108 → S→C op 138）**：
        - `op 121` (`0x00539CC2`，入队点 `0x00465EC8`) 8B = `E1(0) E2(起点Xpx) E2(起点Ypx) E1(方向) E2(射程px)`；
          `op 108` 6B = `E2(targetObjectId) E1(gridX) E1(gridY) E2(delayMs)`，`delayMs` = `1200*射程px/1000 - 2*ping`（贴脸飞镖可能钳位为 0；水泡本地早爆亦发 `delayMs=0`）。
@@ -70,7 +70,7 @@
          1. `targetObjectId != 0xFFFF` 时**先按 `id == targetObjectId` 精确匹配**活跃水泡；
             若未命中（例如 `op 139` 尚未回填的 `0xFFFF` 本地早爆泡），再按 `(gridX, gridY)` 兜底；仍未命中或越界则跳过。
          2. 找到即**立刻从 `bombs` 移除**并取消 `launchedBombActivations` 尚未触发的落地激活排程
-            （既对连发重复上报去重，也防止 `onTick` 2.5s 二次引爆或补发 `state=1`）。
+            （既对连发重复上报去重，也防止 `onTick` 2.8s 二次引爆或补发 `state=1`）。
          3. 按 `delayMs` 延时向**包含发射者在内的全体客户端**广播 `S→C op138 SetBombState(bombId, state=0)`：
             - `CGOBomb::Update` (`sub_45A633`) 命中图钉/连锁火焰/发射泡落地邻火发 `op108(delayMs=0)` 后会本地引爆并把 `bomb+240` 置 `1` 锁住 `CBombBag::AllocBomb` 槽位，**唯一正常解锁路径就是收到服务端回发的 `S→C op138 state=0`**（`sub_534B18` 先清 `bomb+240`，再因 `bomb+8==0` 直接返回、不重复引爆）；
             - 贴脸飞镖同样会钳位出 `delayMs == 0` 且客户端本地并未引爆，也必须包含发射者。
@@ -132,7 +132,7 @@
     4. **action 28 遥控水泡**（`RemoteBomb` / `RemoteBombG`）→ `0x46649B` 走 `CGameMsgCache::0x005391AB` 队列发
        **C→S op 106**，第 9 参数传 1 → `0x00539A4B` 把它写进 `bombFlags` 的 **0x40** 位
        （队列项 +28 = 0x40 / +24 = 0x80 / +32 = 0x20 即发射泡扩展）。⚠️ 服务端 `SetBomberEventReq`
-       只认 0x20，0x40 也照常挂 2.5s 引信 → **遥控泡会自己提前炸**，要做到"手动引爆"必须按 flag 挂起倒计时。
+       只认 0x20，0x40 也照常挂 2.8s 引信 → **遥控泡会自己提前炸**，要做到"手动引爆"必须按 flag 挂起倒计时。
     5. 另外每条道具**用成功后**都会补一包 C→S op 112 `action=0x00`（`0x00461479` 尾部：
        `E1(slot) E2(x) E2(y) E1(用掉数量) E1(itemId) E1(剩余)`）—— 这是"背包扣减"的唯一上报点，目前忽略。
     6. 剩下两个发包的 action 都**没有接线**（多人同步会失效）：
@@ -306,7 +306,7 @@
   `<time ms><bomb x y power count state targetrow targetcol extendscope/></time>` 到点后，
   **客户端**自己挑空格子（`sub_5364F3` 扫矩形/全图 + `sub_5345B3` 过滤 + 洗牌）发 op 133 上报；
   服务端逐格广播 S→C op 139（**slot=8** = CGOBombSprinkler + **炮口像素 sourceX/Y** + 落点格），
-  2.5s 后照常用 op 138 引爆。⚠️ **落点两栏是 `(row, col)`，不许转置**（op 139 第 6 栏 = 行 →
+  2.8s 后照常用 op 138 引爆。⚠️ **落点两栏是 `(row, col)`，不许转置**（op 139 第 6 栏 = 行 →
   泡 +156 → `SetPos y = 40*row+39`；第 7 栏 = 列 → +168 → `x = 40*col`，与 op 133 线序相同；
   写反了泡会落到对角翻转的格子=客户端没筛过的墙/箱子上，踩格写坏占用记录后引爆必崩）。
   ⚠️ **op 100 的 meta[0] bit1 一位两用**：准备阶段叫「房主」(FLAG_CHIEF=0x2)，

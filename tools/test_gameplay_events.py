@@ -3,7 +3,7 @@
 
 验证:
   1) 发出 C->S op 106 (SetBomberEventReq 放水泡) 后, 收到 S->C op 139 (SetBomberEvent),
-     2.5s 倒计时结束后收到 S->C op 138 (SetBombState state=0 引爆), 且不误发 op 148;
+     2.8s 倒计时结束后收到 S->C op 138 (SetBombState state=0 引爆), 且不误发 op 148;
   2) 发出 C->S op 126 (DestroyBoxReq 炸箱子) 与 C->S op 154 (箱子爆出道具上报 action=4), 服务端正常消费;
   3) 发出 C->S op 110 (EatItemReq 拾取道具, 20B), 收到 S->C op 143 (EatItemResult);
   4) 发出 C->S op 111 (EatObstacleReq 踩障碍物, 3B), 收到 S->C op 144 (EatObstacleResult)。
@@ -70,8 +70,8 @@ def main():
     s.sendall(build_c2s_frame(49, op106))
     print('[GameplayTest] 发送槽位 4 放置水泡请求 (op 106)...')
 
-    # 收集 2.8 秒的数据，覆盖 2.5s 爆炸周期
-    data += collect(s, 2.8)
+    # 收集 3.1 秒的数据，覆盖 2.8s 爆炸周期
+    data += collect(s, 3.1)
 
     # 2. 模拟炸毁方块 (C->S op 126 DestroyBoxReq, seq=52) 与爆出道具上报 (C->S op 154, seq=55)
     op126 = enc2(126) + enc1(1) + enc1(11) + enc1(0) + enc2(0xFFFF)

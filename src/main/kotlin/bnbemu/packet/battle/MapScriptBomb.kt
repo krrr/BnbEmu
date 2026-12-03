@@ -5,7 +5,7 @@ package bnbemu.packet.battle
  *
  * 地图 `.bin` 尾部 `<mapscript>` 的 `<time ms><bomb .../></time>` 到点后，由**客户端**
  * 挑好空格子（`sub_5364F3` 扫描 + 洗牌 + 过滤）并发 C→S op 133 上报；服务端把它翻成
- * S→C op 139 广播给所有客户端（含发起者，发起者本地不预建泡），2.5s 后照常用 op 138 引爆。
+ * S→C op 139 广播给所有客户端（含发起者，发起者本地不预建泡），2.8s 后照常用 op 138 引爆。
  *
  * 与玩家放泡 (C→S op 106) 的三点不同：
  *  1. `slotId = [MAP_SCRIPT_SLOT]`（=8）—— 客户端会话里这个槽位放的是 `CGOBombSprinkler`

@@ -34,7 +34,7 @@ def main():
 
     s.settimeout(0.5)
     data_all = b''
-    # 持续接收 3.5 秒 (包含放置广播 + 2.5秒倒计时 + 爆炸广播)
+    # 持续接收 3.5 秒 (包含放置广播 + 2.8秒倒计时 + 爆炸广播)
     t_end = time.time() + 3.5
     while time.time() < t_end:
         try:
