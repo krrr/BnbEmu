@@ -531,7 +531,6 @@ class GameOverTest {
     fun testMatchTimeoutEndsWithDraw() {
         assertEquals(180_000L, room.battleConfig.matchTimeoutMs, "默认对局时限必须是 3 分钟 (180,000ms)")
         room.battleConfig.matchTimeoutMs = 60L
-        room.battleConfig.tickIntervalMs = 20L
         val battle = room.startGame()
         ch.outboundMessages().clear()
 
@@ -590,7 +589,6 @@ class GameOverTest {
 
         // 3. 平局
         room.battleConfig.matchTimeoutMs = 40L
-        room.battleConfig.tickIntervalMs = 15L
         room.startGame()
         ch.outboundMessages().clear()
         collectSent()

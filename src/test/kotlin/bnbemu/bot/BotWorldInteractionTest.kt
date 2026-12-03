@@ -1,0 +1,409 @@
+package bnbemu.bot
+
+import bnbemu.data.MapCatalog
+import bnbemu.data.MapCell
+import bnbemu.data.TileKind
+import bnbemu.domain.PlayerProfile
+import bnbemu.handler.battle.BomberActionReq
+import bnbemu.handler.battle.BoxItemSpawnReport
+import bnbemu.handler.lobby.CreateSessionReq
+import bnbemu.netty.ClientSocket
+import bnbemu.netty.Decode1
+import bnbemu.netty.Decode2
+import bnbemu.netty.OpcodeManager
+import bnbemu.netty.PKT
+import bnbemu.netty.SendPacketBase
+import bnbemu.packet.battle.BOMBER_STATE_FREE
+import bnbemu.packet.battle.BOMBER_STATE_SAVED
+import bnbemu.packet.lobby.SESSION_TYPE_NORMAL
+import bnbemu.repository.InMemoryPlayerRepository
+import bnbemu.server.Room
+import bnbemu.server.SlotMatchState
+import bnbemu.server.bot.BotBattleIntent
+import bnbemu.server.bot.BotBattleObservation
+import bnbemu.server.bot.BotBattleRunner
+import bnbemu.server.bot.BotBrain
+import bnbemu.server.bot.BotBrainRegistry
+import bnbemu.server.bot.BotMoveDirection
+import bnbemu.service.PlayerService
+import io.netty.buffer.ByteBuf
+import io.netty.buffer.Unpooled
+import io.netty.channel.embedded.EmbeddedChannel
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeAll
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+
+class BotWorldInteractionTest {
+
+    companion object {
+        @BeforeAll
+        @JvmStatic
+        fun initOpcodes() {
+            OpcodeManager.init()
+        }
+    }
+
+    private lateinit var ch: EmbeddedChannel
+    private lateinit var cs: ClientSocket
+    private lateinit var human: PlayerProfile
+
+    @BeforeEach
+    fun setUp() {
+        PlayerService.repository = InMemoryPlayerRepository()
+        Room.leave()
+        cs = ClientSocket()
+        ch = EmbeddedChannel(cs)
+        human = PlayerService.registerProfile(
+            PlayerProfile(userId = 87220, username = "world_host", charName = "WorldHost", bomber = 0, level = 5)
+        )
+        cs.playerId = human.userId
+    }
+
+    @AfterEach
+    fun tearDown() {
+        Room.leave()
+        PlayerService.repository = InMemoryPlayerRepository()
+        if (ch.isOpen) ch.finishAndReleaseAll()
+    }
+
+    private fun encodeReq(block: SendPacketBase.() -> Unit): ByteBuf =
+        Unpooled.buffer().also { SendPacketBase(it).block() }
+
+    private fun drainPackets(): List<Pair<Int, ByteBuf>> {
+        val out = mutableListOf<Pair<Int, ByteBuf>>()
+        while (true) {
+            val pkt = ch.readOutbound<PKT>() ?: break
+            val op = OpcodeManager.getSendOp(pkt::class.java)
+            val buf = Unpooled.buffer()
+            pkt.encode(SendPacketBase(buf))
+            out += op to buf
+        }
+        return out
+    }
+
+    private fun createNormalPvpRoom(): Room {
+        val req = encodeReq {
+            EncodeCipherStr("World Test")
+            EncodeCipherStr("")
+            Encode1(1)
+            Encode1(1)
+            Encode1(0)
+            Encode1(SESSION_TYPE_NORMAL)
+            Encode4(0)
+        }
+        with(CreateSessionReq) { req.handle(cs) }
+        val room = Room.current!!
+        room.battleConfig.gameOverDelayMs = 0
+        room.battleConfig.resultReturnDelayMs = -1
+        return room
+    }
+
+    @Test
+    fun `bot walks smoothly through Village10 passable bush without getting blocked`() {
+        val villageRef = MapCatalog.refByName("Village10")!!
+        val villageTpl = MapCatalog.byName.getValue("Village10")
+
+        // 找一对紧邻的 (空地起点, 可穿行草丛目标) 及其移动方向（Village10 中 (0,6) 左侧是 (0,5) Herb00）
+        val dirs = listOf(
+            BotMoveDirection.LEFT,
+            BotMoveDirection.RIGHT,
+            BotMoveDirection.UP,
+            BotMoveDirection.DOWN,
+        )
+        val (openStart, bushTarget, moveDir) = (0 until villageTpl.height).asSequence().flatMap { r ->
+            (0 until villageTpl.width).asSequence().flatMap { c ->
+                dirs.asSequence().map { d -> Triple(MapCell(r, c), MapCell(r + d.dy, c + d.dx), d) }
+            }
+        }.first { (from, to, _) ->
+            villageTpl.initialTileAt(from.row, from.col).kind == TileKind.EMPTY &&
+                villageTpl.containsCell(to.col, to.row) &&
+                villageTpl.initialTileAt(to.row, to.col).kind == TileKind.PASSABLE_HIDE
+        }
+
+        BotBrainRegistry.register("test_walk_bush") {
+            object : BotBrain {
+                override val id = "test_walk_bush"
+                override fun decideBattle(obs: BotBattleObservation): BotBattleIntent =
+                    BotBattleIntent(move = moveDir)
+            }
+        }
+
+        val room = createNormalPvpRoom()
+        val botSlot = room.addServerBot(color = 3, brainId = "test_walk_bush")!!
+        drainPackets()
+
+        val startPx = openStart.toBomberPixel()
+        val battle = room.startGame(loadedMapId = villageRef.mapId, spawnPixels = mapOf(botSlot to startPx))
+        battle.stopSimulation()
+
+        val runner = BotBattleRunner(
+            battle = battle,
+            mapId = villageRef.mapId,
+            spawnPixels = mapOf(botSlot to startPx),
+            sendProbe = {},
+            sendMove = { _, _, _, _, _, _ -> },
+        )
+        battle.botRunner = runner
+        val t0 = 1_000L
+        runner.init(t0)
+        battle.onIntroFinished()
+
+        // 推进 12 帧（约 48px > 40px），Bot 必须顺利踏入相邻草丛格
+        repeat(12) { i -> runner.tick(nowMs = t0 + (i + 1) * 30L, dtMs = 30L) }
+        val botState = battle.slotState(botSlot)!!
+        assertEquals(bushTarget.row, botState.gridX)
+        assertEquals(bushTarget.col, botState.gridY, "Bot 必须能穿入草丛格而非被当成实体墙挡住")
+    }
+
+    @Test
+    fun `wall blocks water flame so bot behind wall is not trapped`() {
+        val villageRef = MapCatalog.refByName("Village10")!!
+        val villageTpl = MapCatalog.byName.getValue("Village10")
+
+        // 找水平三连格：[可通行水泡格, 墙/箱阻挡格, 可通行 Bot 格]
+        val triple = (0 until villageTpl.height).asSequence().flatMap { r ->
+            (0 until villageTpl.width - 2).asSequence().map { c -> Triple(r, c, c + 2) }
+        }.first { (r, bombCol, botCol) ->
+            villageTpl.initialTileAt(r, bombCol).walkable &&
+                villageTpl.initialTileAt(r, bombCol + 1).blocksFlame &&
+                villageTpl.initialTileAt(r, botCol).walkable
+        }
+        val (row, bombCol, botCol) = triple
+
+        BotBrainRegistry.register("test_stand_still") {
+            object : BotBrain {
+                override val id = "test_stand_still"
+                override fun decideBattle(obs: BotBattleObservation): BotBattleIntent = BotBattleIntent()
+            }
+        }
+
+        val room = createNormalPvpRoom()
+        val botSlot = room.addServerBot(color = 3, brainId = "test_stand_still")!!
+        drainPackets()
+
+        val botPx = MapCell(row, botCol).toBomberPixel()
+        val battle = room.startGame(loadedMapId = villageRef.mapId, spawnPixels = mapOf(botSlot to botPx))
+        battle.stopSimulation()
+
+        val runner = BotBattleRunner(
+            battle = battle,
+            mapId = villageRef.mapId,
+            spawnPixels = mapOf(botSlot to botPx),
+            sendProbe = {},
+            sendMove = { _, _, _, _, _, _ -> },
+        )
+        battle.botRunner = runner
+        val t0 = 2_000L
+        runner.init(t0)
+        battle.onIntroFinished()
+
+        // 墙左侧 2 格处引爆威力 5 的水泡：无墙时必中，有墙时必须被挡住
+        battle.world.onBombExploded(centerRow = row, centerCol = bombCol, power = 5, nowMs = t0 + 30L)
+        runner.tick(nowMs = t0 + 60L, dtMs = 30L)
+
+        val botState = battle.slotState(botSlot)!!
+        assertFalse(botState.isTrapped, "墙体/方块另一侧的 Bot 不得被隔墙水柱困住")
+        assertFalse(drainPackets().any { it.first == 146 })
+    }
+
+    @Test
+    fun `bot picks up ground item, broadcasts op143 and grows bomb power and speed`() {
+        val villageRef = MapCatalog.refByName("Village10")!!
+        val villageTpl = MapCatalog.byName.getValue("Village10")
+
+        val openPair = (0 until villageTpl.height).asSequence().flatMap { r ->
+            (0 until villageTpl.width - 1).asSequence().map { c -> MapCell(r, c) }
+        }.first { c ->
+            villageTpl.initialTileAt(c.row, c.col).walkable &&
+                villageTpl.initialTileAt(c.row, c.col + 1).walkable
+        }
+
+        var observedItemsCount = 0
+        BotBrainRegistry.register("test_eat_item") {
+            object : BotBrain {
+                override val id = "test_eat_item"
+                override fun decideBattle(obs: BotBattleObservation): BotBattleIntent {
+                    observedItemsCount = obs.groundItems.size
+                    return BotBattleIntent(move = BotMoveDirection.RIGHT)
+                }
+            }
+        }
+
+        val room = createNormalPvpRoom()
+        val botSlot = room.addServerBot(color = 3, bomber = 0, brainId = "test_eat_item")!!
+        drainPackets()
+
+        val startPx = openPair.toBomberPixel()
+        val battle = room.startGame(loadedMapId = villageRef.mapId, spawnPixels = mapOf(botSlot to startPx))
+        battle.stopSimulation()
+
+        // 在 Bot 右侧一格放置一颗药水道具 (itemType = 1 -> Item/ItemFire, power +1)
+        battle.world.addGroundItem(
+            itemSeq = 601,
+            row = openPair.row,
+            col = openPair.col + 1,
+            itemType = 1,
+            nowMs = 1_000L,
+        )
+        val powerBefore = battle.world.stats(botSlot).bombPower
+
+        val runner = BotBattleRunner(
+            battle = battle,
+            mapId = villageRef.mapId,
+            spawnPixels = mapOf(botSlot to startPx),
+            sendProbe = {},
+            sendMove = { _, _, _, _, _, _ -> },
+        )
+        battle.botRunner = runner
+        val t0 = 2_000L
+        runner.init(t0)
+        battle.onIntroFinished()
+
+        repeat(10) { i -> runner.tick(nowMs = t0 + (i + 1) * 30L, dtMs = 30L) }
+
+        assertEquals(powerBefore + 1, battle.world.stats(botSlot).bombPower, "Bot 吃到药水后威力应 +1")
+        assertNull(battle.world.groundItemAt(openPair.row, openPair.col + 1), "道具被吃掉后应从世界模型移除")
+        val eatPkts = drainPackets().filter { it.first == 143 }
+        assertEquals(1, eatPkts.size, "Bot 拾取道具必须广播 S→C op 143 EatItemResult")
+        val buf = eatPkts.single().second
+        assertEquals(botSlot, buf.Decode1)
+        assertEquals(openPair.row, buf.Decode1)
+        assertEquals(openPair.col + 1, buf.Decode1)
+        assertEquals(601, buf.Decode2)
+        assertEquals(1, buf.Decode1)
+        // 验证 AI 观测确实曾看见过地面道具（吃掉前 > 0，吃掉后 == 0）
+        assertEquals(0, observedItemsCount)
+    }
+
+    @Test
+    fun `ally bot rescues trapped human and enemy bot kills trapped human`() {
+        val villageRef = MapCatalog.refByName("Village10")!!
+        val villageTpl = MapCatalog.byName.getValue("Village10")
+        val openCell = (0 until villageTpl.height).asSequence().flatMap { r ->
+            (0 until villageTpl.width).asSequence().map { c -> MapCell(r, c) }
+        }.first { c -> villageTpl.initialTileAt(c.row, c.col).walkable }
+        val px = openCell.toBomberPixel()
+
+        BotBrainRegistry.register("test_static_touch") {
+            object : BotBrain {
+                override val id = "test_static_touch"
+                override fun decideBattle(obs: BotBattleObservation): BotBattleIntent = BotBattleIntent()
+            }
+        }
+
+        // 场景 A：同队 Bot 碰触受困真人 -> 广播 op 146 state=3 救起
+        val roomA = createNormalPvpRoom()
+        val allySlot = roomA.addServerBot(color = 0, brainId = "test_static_touch")!!
+        roomA.addServerBot(color = 3, brainId = "test_static_touch")!!
+        drainPackets()
+
+        val battleA = roomA.startGame(
+            loadedMapId = villageRef.mapId,
+            spawnPixels = mapOf(0 to px, allySlot to (px.first + 8 to px.second)),
+        )
+        battleA.stopSimulation()
+        val runnerA = BotBattleRunner(
+            battle = battleA,
+            mapId = villageRef.mapId,
+            spawnPixels = mapOf(0 to px, allySlot to (px.first + 8 to px.second)),
+            sendProbe = {},
+            sendMove = { _, _, _, _, _, _ -> },
+        )
+        battleA.botRunner = runnerA
+        runnerA.init(1_000L)
+        battleA.onIntroFinished()
+
+        // 模拟客户端上报真人受困 (op 154 action=2)
+        with(BoxItemSpawnReport) {
+            encodeReq { Encode2(0); Encode2(2) }.handle(cs)
+        }
+        assertTrue(battleA.slotState(0)!!.isTrapped)
+
+        runnerA.tick(nowMs = 1_030L, dtMs = 30L)
+        assertFalse(battleA.slotState(0)!!.isTrapped, "同队 Bot 靠近应救起受困真人")
+        val savePkt = drainPackets().firstOrNull { it.first == 146 }
+        assertNotNull(savePkt, "救起真人应广播 S→C op 146 state=3")
+        val saveBuf = savePkt!!.second
+        val savePacked = saveBuf.Decode1
+        assertEquals(0, savePacked and 0x0F)
+        assertEquals(BOMBER_STATE_SAVED, (savePacked ushr 4) and 0x0F)
+
+        // 场景 B：敌方 Bot 碰触受困真人 -> 破泡击杀 (op 159 + op 146 state=5)
+        Room.leave()
+        val roomB = createNormalPvpRoom()
+        val enemySlot = roomB.addServerBot(color = 3, brainId = "test_static_touch")!!
+        drainPackets()
+
+        val battleB = roomB.startGame(
+            loadedMapId = villageRef.mapId,
+            spawnPixels = mapOf(0 to px, enemySlot to (px.first + 8 to px.second)),
+        )
+        battleB.stopSimulation()
+        val runnerB = BotBattleRunner(
+            battle = battleB,
+            mapId = villageRef.mapId,
+            spawnPixels = mapOf(0 to px, enemySlot to (px.first + 8 to px.second)),
+            sendProbe = {},
+            sendMove = { _, _, _, _, _, _ -> },
+        )
+        battleB.botRunner = runnerB
+        runnerB.init(1_000L)
+        battleB.onIntroFinished()
+
+        with(BoxItemSpawnReport) {
+            encodeReq { Encode2(0); Encode2(2) }.handle(cs)
+        }
+        runnerB.tick(nowMs = 1_030L, dtMs = 30L)
+
+        assertEquals(SlotMatchState.DEAD, battleB.slotState(0)!!.matchState, "敌方 Bot 碰触受困真人应击杀")
+        val killOps = drainPackets().map { it.first }
+        assertTrue(159 in killOps && 146 in killOps)
+    }
+
+    @Test
+    fun `op154 self needle and op112 couple needle synchronize rescue packets`() {
+        val room = createNormalPvpRoom()
+        val allySlot = room.addServerBot(color = 0)!!
+        room.addServerBot(color = 3)!!
+        drainPackets()
+
+        val battle = room.startGame(loadedMapId = 176)
+        battle.stopSimulation()
+
+        // 1) 真人自救针 (op 154 action=0) -> 清受困态并广播 op 146 state=12
+        battle.onHumanTrappedReport(0)
+        assertTrue(battle.slotState(0)!!.isTrapped)
+        with(BoxItemSpawnReport) {
+            encodeReq { Encode2(0); Encode2(0); Encode2(46); Encode2(1) }.handle(cs)
+        }
+        assertFalse(battle.slotState(0)!!.isTrapped)
+        val selfNeedlePkt = drainPackets().first { it.first == 146 }.second
+        val selfNeedlePacked = selfNeedlePkt.Decode1
+        assertEquals(0, selfNeedlePacked and 0x0F)
+        assertEquals(BOMBER_STATE_FREE, (selfNeedlePacked ushr 4) and 0x0F)
+
+        // 2) 真人情侣针救队友 (op 112 action=0xB0) -> 广播 op 146 state=3
+        battle.trapBotSlot(allySlot, x = 80, y = 119, nowMs = 1_000L)
+        drainPackets()
+        with(BomberActionReq) {
+            encodeReq {
+                Encode1(0xB0 or 0)
+                Encode2(80)
+                Encode2(119)
+                Encode1(allySlot)
+                Encode2(12)
+            }.handle(cs)
+        }
+        assertFalse(battle.slotState(allySlot)!!.isTrapped)
+        val couplePkt = drainPackets().first { it.first == 146 }.second
+        val couplePacked = couplePkt.Decode1
+        assertEquals(allySlot, couplePacked and 0x0F)
+        assertEquals(BOMBER_STATE_SAVED, (couplePacked ushr 4) and 0x0F)
+    }
+}

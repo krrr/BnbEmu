@@ -3,6 +3,7 @@ package bnbemu.netty
 import bnbemu.codec.CRC8
 import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.server.Room
+import bnbemu.utils.ServerConfig
 import bnbemu.utils.debugMode
 import io.netty.buffer.ByteBuf
 import io.netty.buffer.Unpooled
@@ -195,10 +196,25 @@ object BattleUdpCodec {
 object BattleUdpBridge : SimpleChannelInboundHandler<DatagramPacket>() {
     const val DEFAULT_BATTLE_UDP_PORT = 3840
 
-    /** 所有局内 Bot 槽位监听的本地 UDP 端口（3840..3847）。 */
-    val BATTLE_UDP_PORTS: List<Int> = (0 until MAX_SESSION_SLOTS).map { DEFAULT_BATTLE_UDP_PORT + it }
+    val basePort: Int
+        get() = ServerConfig.current.network.battleUdpBasePort
 
-    fun portForSlot(slotId: Int): Int = DEFAULT_BATTLE_UDP_PORT + (slotId and 7)
+    /** 所有局内 Bot 槽位监听的本地 UDP 端口（默认 3840..3847，可由 Config.yaml network.battleUdpBasePort 配置）。 */
+    val BATTLE_UDP_PORTS: List<Int>
+        get() = (0 until MAX_SESSION_SLOTS).map { basePort + it }
+
+    fun portForSlot(slotId: Int): Int = basePort + (slotId and 7)
+
+    /** 局内 Bot UDP 宿主机 IPv4 四元组（默认 127.0.0.1，可由 Config.yaml network.battleUdpHost 配置）。 */
+    fun configuredHostOctets(): IntArray {
+        val raw = ServerConfig.current.network.battleUdpHost.trim()
+        val parts = raw.split('.')
+        if (parts.size == 4) {
+            val octets = parts.mapNotNull { it.toIntOrNull()?.takeIf { v -> v in 0..255 } }
+            if (octets.size == 4) return octets.toIntArray()
+        }
+        return intArrayOf(127, 0, 0, 1)
+    }
 
     private val channelsByPort = ConcurrentHashMap<Int, Channel>()
 

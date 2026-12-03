@@ -84,6 +84,17 @@ val BomberActionReq = PKTHandler { c ->
             val id2 = Decode4
             if (debugMode) Logger.debug("[op112] slot=$slotId action=0x20 id1=$id1 id2=$id2")
         }
+
+        // 情侣针（action 45 / CA.exe 0x46271B）：E1(slot|0xB0) E2(targetX) E2(targetY) E1(targetSlot) E2(itemSeq)
+        0xB0 -> if (readableBytes() >= 3) {
+            val targetSlot = Decode1
+            val itemSeq = Decode2
+            val battle = Room.current?.battle
+            if (battle != null) {
+                battle.rescueBotSlot(targetSlot, saverSlot = slotId, x = posX, y = posY)
+            }
+            if (debugMode) Logger.debug("[op112] slot=$slotId action=0xB0 couple-needle target=$targetSlot itemSeq=$itemSeq")
+        }
     }
     // 消费所有剩余字节，防止未预期的扩展导致越界
     if (readableBytes() > 0) {

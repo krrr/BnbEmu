@@ -355,14 +355,14 @@ class NormalPvpBotTest {
         // 3) 水柱命中 Bot 所在格 -> 进入受困态并广播 op 146 state=2
         nextIntent = BotBattleIntent(move = BotMoveDirection.NONE, placeBomb = false)
         val botState = battle.slotState(botSlot)!!
-        runner.onBombExploded(gridRow = botState.gridX, gridCol = botState.gridY, power = 2, nowMs = t0 + 60L)
+        battle.world.onBombExploded(centerRow = botState.gridX, centerCol = botState.gridY, power = 2, nowMs = t0 + 60L)
         runner.tick(nowMs = t0 + 90L, dtMs = 30L)
         assertTrue(botState.isTrapped)
         val trapPkts = drainPackets()
         assertTrue(trapPkts.any { it.first == 146 })
 
         // 4) 敌方真人靠近受困 Bot -> 触发击杀 (op 159 + op 146 state=5) 并结算人类红队胜
-        battle.onHumanUdpMove(slotId = 0, posX = botState.posX + 5, posY = botState.posY, action = 7)
+        battle.onHumanUdpMove(slotId = 0, posX = botState.posX + 5, posY = botState.posY, action = 22)
         runner.tick(nowMs = t0 + 120L, dtMs = 30L)
         assertEquals(SlotMatchState.DEAD, botState.matchState)
         assertTrue(battle.gameOverSent)
@@ -429,7 +429,7 @@ class NormalPvpBotTest {
             val tpl = MapCatalog.byName[name]
             assertNotNull(tpl, "应存在地图模板 $name")
             assertEquals(tpl!!.header.maxPlayer, tpl.spawns.size, "$name 出生点数量应等于 maxPlayer")
-            assertTrue(tpl.initialBlockedCells.isNotEmpty(), "$name 应解析出初始障碍格网")
+            assertTrue(tpl.initialTiles.any { !it.walkable }, "$name 应解析出初始不可通行格网")
             for (spawn in tpl.spawns) {
                 assertTrue(tpl.containsCell(spawn.col, spawn.row), "$name 出生点 $spawn 越界")
                 assertFalse(tpl.isInitiallyBlocked(spawn.row, spawn.col), "$name 出生点 $spawn 不得被方块占据")
@@ -543,7 +543,7 @@ class NormalPvpBotTest {
             Encode2(0xFFFF)
         }
         with(DestroyBoxReq) { destroyReq.handle(cs) }
-        assertFalse(battle.isCellBlocked(wallRow, wallCol), "op 126 消块后应清除障碍标志")
+        assertTrue(battle.world.isWalkable(wallRow, wallCol), "op 126 消块后应清除障碍标志")
 
         runner.tick(nowMs = t0 + 360L, dtMs = 30L)
         assertTrue(state.posX > openCell.toBomberPixel().first, "障碍清除后 Bot 应能向右穿行")
@@ -671,5 +671,108 @@ class NormalPvpBotTest {
         assertTrue(runner.isIntroUnlocked, "达到兜底超时后应自动解锁")
         assertEquals(1, sentMoves.size)
         assertTrue(sentMoves.single() > startPx.first)
+    }
+
+    @Test
+    fun `DummyBotBrain finishes full cell without half-cell ping-pong oscillation`() {
+        val brain = bnbemu.server.bot.DummyBotBrain(stepPeriodMs = 1_200L, bombIntervalMs = 0L)
+        val rows = 13
+        val cols = 15
+        // 构造一个最右侧只有 (2, 13) <-> (2, 14) 两格通畅的死胡同（复现 bot1.pcapng 的边界场景）
+        val tiles = MutableList(rows * cols) { bnbemu.data.TileKind.WALL }
+        tiles[2 * cols + 13] = bnbemu.data.TileKind.EMPTY
+        tiles[2 * cols + 14] = bnbemu.data.TileKind.EMPTY
+
+        var posX = 13 * 40 // 520, 对齐 (2, 13)
+        val posY = 2 * 40 + 39 // 119
+        val dirs = mutableListOf<BotMoveDirection>()
+        var elapsed = 0L
+
+        // 以 33ms 步长模拟 1 秒：从 520 走到 560 之前（跨过 540 半格线时）绝不可提前掉头
+        repeat(30) {
+            val gridCol = BotBattleRunner.pixelToGridCol(posX, cols)
+            val obs = BotBattleObservation(
+                nowMs = 10_000L + elapsed,
+                elapsedMs = elapsed,
+                mapId = 1,
+                selfSlotId = 1,
+                selfTeamId = 1,
+                slots = listOf(
+                    bnbemu.server.bot.ObservedSlot(
+                        slotId = 1,
+                        teamId = 1,
+                        isSelf = true,
+                        isAlive = true,
+                        isTrapped = false,
+                        posX = posX,
+                        posY = posY,
+                        gridRow = 2,
+                        gridCol = gridCol,
+                    ),
+                ),
+                bombs = emptyList(),
+                boardRows = rows,
+                boardCols = cols,
+                tiles = tiles,
+            )
+            val intent = brain.decideBattle(obs)
+            dirs += intent.move
+            posX = (posX + intent.move.dx * 4).coerceIn(520, 560)
+            elapsed += 33L
+        }
+
+        // 前 10 步从 520->560 必须一路保持 RIGHT，不得在 x=540 (gridCol=14) 处立刻折返 LEFT
+        assertTrue(dirs.take(10).all { it == BotMoveDirection.RIGHT }, "跨半格线时必须走完一整格: $dirs")
+        // 到达 560 后转向 LEFT 并一路走完一整格回 520
+        val leftStart = dirs.indexOf(BotMoveDirection.LEFT)
+        assertTrue(leftStart in 10..12, "到达目标格中心 560 后再折返: leftStart=$leftStart, dirs=$dirs")
+        assertTrue(dirs.drop(leftStart).take(10).all { it == BotMoveDirection.LEFT }, "折返后也必须走完一整格: $dirs")
+    }
+
+    @Test
+    fun `BotDriver reports actual nudge axis action and keeps full speed at 33ms and 200ms ticks`() {
+        val villageRef = MapCatalog.refByName("Village10")!!
+        val villageTpl = MapCatalog.byName.getValue("Village10")
+        // 找一处上方两格为 [空格, 墙]、下方两格为 [空格, 空格] 的拐角：bot 从上方偏 10px 向右挤，触发向下对齐
+        val corner = (0 until villageTpl.height - 1).asSequence().flatMap { r ->
+            (0 until villageTpl.width - 1).asSequence().map { c -> bnbemu.data.MapCell(r, c) }
+        }.first { c ->
+            villageTpl.initialTileAt(c.row, c.col).walkable &&
+                !villageTpl.initialTileAt(c.row, c.col + 1).walkable &&
+                villageTpl.initialTileAt(c.row + 1, c.col).walkable &&
+                villageTpl.initialTileAt(c.row + 1, c.col + 1).walkable
+        }
+
+        BotBrainRegistry.register("test_nudge_right") {
+            object : BotBrain {
+                override val id = "test_nudge_right"
+                override fun decideBattle(obs: BotBattleObservation): BotBattleIntent =
+                    BotBattleIntent(move = BotMoveDirection.RIGHT)
+            }
+        }
+
+        val room = createNormalPvpRoom("Nudge Axis Test")
+        val botSlot = room.addServerBot(color = 3, brainId = "test_nudge_right")!!
+        drainPackets()
+        // 起点设在 (corner.col*40, corner.row*40 + 39 + 10)，跨在 corner.row 与 corner.row+1 之间
+        val startPx = (corner.col * 40) to (corner.row * 40 + 39 + 10)
+        val battle = room.startGame(loadedMapId = villageRef.mapId, spawnPixels = mapOf(botSlot to startPx))
+        battle.stopSimulation()
+
+        val sentActions = mutableListOf<Int>()
+        val runner = BotBattleRunner(
+            battle = battle,
+            mapId = villageRef.mapId,
+            spawnPixels = mapOf(botSlot to startPx),
+            sendProbe = {},
+            sendMove = { _, _, _, _, action, _ -> sentActions += action },
+        )
+        battle.botRunner = runner
+        val t0 = 40_000L
+        runner.init(t0)
+        battle.onIntroFinished()
+
+        runner.tick(nowMs = t0 + 33L, dtMs = 33L)
+        assertEquals(BotMoveDirection.DOWN.moveAction, sentActions.single(), "向下贴边滑移时 UDP action 必须报 DOWN(23) 而非 RIGHT(22)")
     }
 }

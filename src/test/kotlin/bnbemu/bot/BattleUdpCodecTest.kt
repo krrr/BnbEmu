@@ -27,7 +27,7 @@ class BattleUdpCodecTest {
             userId = 900_003,
             posX = 345,
             posY = 412,
-            action = 7,
+            action = 22,
             seq = 129,
             sessionKey = 0x5A,
         )
@@ -45,13 +45,13 @@ class BattleUdpCodecTest {
         assertEquals(2, move.slotId)
         assertEquals(345, move.posX)
         assertEquals(412, move.posY)
-        assertEquals(7, move.action)
+        assertEquals(22, move.action)
         assertEquals(129, move.seq)
     }
 
     @Test
     fun `decodeDatagram handles type 3 velocity move packet and chained frames`() {
-        val packed = BattleUdpCodec.packPositionWord(slotId = 0, posX = 120, posY = 240, action = 4)
+        val packed = BattleUdpCodec.packPositionWord(slotId = 0, posX = 120, posY = 240, action = 20)
         val inner = ByteArray(BattleUdpCodec.MOVE_VEL_PACKET_LEN)
         inner[0] = 0
         inner[1] = BattleUdpCodec.INNER_TYPE_MOVE_VEL.toByte()
@@ -74,7 +74,7 @@ class BattleUdpCodecTest {
         assertEquals(0, move.slotId)
         assertEquals(120, move.posX)
         assertEquals(240, move.posY)
-        assertEquals(4, move.action)
+        assertEquals(20, move.action)
         assertEquals(42, move.seq)
     }
 

@@ -49,8 +49,23 @@ data class MapCell(val row: Int, val col: Int) {
     fun toBomberPixel(): Pair<Int, Int> = (col * 40) to (row * 40 + 39)
 }
 
+/** 地图开局静态单格语义（由地图 `.bin` + `ObjectTable` + `TileInfoList` 联合解析）。 */
+data class InitialCellTile(
+    val kind: TileKind = TileKind.EMPTY,
+    val durability: Int = 0,
+    val blockTileId: Int = -1,
+) {
+    val walkable: Boolean get() = kind.walkable
+    val destructible: Boolean get() = kind.destructible
+    val blocksFlame: Boolean get() = kind.blocksFlame
+
+    companion object {
+        val EMPTY = InitialCellTile(kind = TileKind.EMPTY, durability = 0, blockTileId = -1)
+    }
+}
+
 /**
- * 一张地图的完整模板：文件名 + 头字段 + 出生点与初始障碍格网。
+ * 一张地图的完整模板：文件名 + 头字段 + 出生点与初始地形格网。
  *
  * [name] 是不带前缀和扩展名的图名（"Bula00"），与本项目 data/maps/Bula00.bin、
  * 以及 fxdynmapinfo.json 里的 name 字段完全同形。
@@ -75,8 +90,8 @@ data class MapTemplate(
     val monsterStage: MonsterStageSpec? = null,
     /** 地图内各出生点编号 `0 until maxPlayer` 对应的棋盘格 `(row, col)`。 */
     val spawns: List<MapCell> = emptyList(),
-    /** 初始存在方块/墙体（`blockTileId != -1`）的格索引集合（`row * width + col`）。 */
-    val initialBlockedCells: Set<Int> = emptySet(),
+    /** 行主序 `width * height` 精细地形表；已展开多格静态建筑并识别可穿行躲藏块（如草丛）。 */
+    val initialTiles: List<InitialCellTile> = emptyList(),
 ) {
     /** 真端数据包里的条目名（无扩展名）："Map/Bula00"。 */
     val entry: String get() = "Map/$name"
@@ -102,19 +117,19 @@ data class MapTemplate(
     /** 按出生点编号取 CA.exe 格对齐像素坐标 `(40 * col, 40 * row + 39)`。 */
     fun spawnPixel(spawnIndex: Int): Pair<Int, Int>? = spawnCell(spawnIndex)?.toBomberPixel()
 
-    /** 该格开局时是否被方块/墙体占据。 */
-    fun isInitiallyBlocked(row: Int, col: Int): Boolean {
-        if (!containsCell(col, row)) return true
-        return (row * width + col) in initialBlockedCells
+    /** 查询指定格的开局静态地形（越界返回不可破坏墙）。 */
+    fun initialTileAt(row: Int, col: Int): InitialCellTile {
+        if (!containsCell(col, row)) return InitialCellTile(TileKind.WALL)
+        return initialTiles.getOrElse(row * width + col) { InitialCellTile.EMPTY }
     }
 
-    /** 复制一份可变的初始障碍格网（行主序 `row * width + col`），供单局战斗独立维护炸块状态。 */
-    fun copyInitialBlockedGrid(): BooleanArray {
-        val grid = BooleanArray(width * height)
-        for (idx in initialBlockedCells) {
-            if (idx in grid.indices) grid[idx] = true
-        }
-        return grid
+    /** 该格开局时是否不可通行（墙体 / 普通箱 / 可推箱；草丛等 [TileKind.PASSABLE_HIDE] 返回 false）。 */
+    fun isInitiallyBlocked(row: Int, col: Int): Boolean = !initialTileAt(row, col).walkable
+
+    /** 复制一份精细初始地形数组（行主序 `row * width + col`），供 [bnbemu.server.BattleWorldState] 初始化。 */
+    fun copyInitialTileGrid(): Array<InitialCellTile> {
+        val total = width * height
+        return if (initialTiles.size == total) initialTiles.toTypedArray() else Array(total) { InitialCellTile.EMPTY }
     }
 
     /** 与真端 GetRandomMapIdx 相同的初筛条件：人数与队伍数都得装得下。 */
@@ -129,7 +144,11 @@ data class MapTemplate(
             if (name.startsWith('_')) null else "Theme/" + name.dropLast(2)
 
         /** 解析一个 Map/ 下的 .bin。数据损坏时抛异常，由调用方补上文件名上下文。 */
-        fun parse(name: String, data: ByteArray): MapTemplate {
+        fun parse(
+            name: String,
+            data: ByteArray,
+            tileInfoResolver: (Int) -> TileInfoSpec? = TileInfoCatalog::ofObjectId,
+        ): MapTemplate {
             val r = MapBinReader(data)
             val version = r.int()
             val maxTeam: Int
@@ -170,7 +189,7 @@ data class MapTemplate(
             val safeHeight = header.height.coerceIn(1, 64)
             val rawSpawnCount = header.maxPlayer.coerceAtLeast(0)
             val spawns = mutableListOf<MapCell>()
-            val blocked = linkedSetOf<Int>()
+            val tiles = Array(safeWidth * safeHeight) { InitialCellTile.EMPTY }
 
             // v1000 布局（746/746 地图实测通过）：
             //   +72: 1×int32 额外标志
@@ -187,12 +206,48 @@ data class MapTemplate(
                 val tileBytes = safeWidth * safeHeight * 8
                 if (r.remaining >= 4 + tileBytes) {
                     r.int() // pad
+                    val rawBlockIds = IntArray(safeWidth * safeHeight) { -1 }
                     for (row in 0 until safeHeight) {
                         for (col in 0 until safeWidth) {
                             r.int() // groundTileId
-                            val blockTileId = r.int()
-                            if (blockTileId != -1) {
-                                blocked += row * safeWidth + col
+                            rawBlockIds[row * safeWidth + col] = r.int()
+                        }
+                    }
+                    // 结合 ObjectTable + TileInfoList 解析精细地形：
+                    // - type=1 多格静态建筑锚点在左下角 (row, col)，向 [row-(h-1)..row] × [col..col+w-1] 展开；
+                    // - type=3 可穿行躲藏块 (Herb00 / Tent / IceHouse 等) 标记为 PASSABLE_HIDE，可正常穿行。
+                    for (row in 0 until safeHeight) {
+                        for (col in 0 until safeWidth) {
+                            val blockTileId = rawBlockIds[row * safeWidth + col]
+                            if (blockTileId == -1) continue
+                            val spec = tileInfoResolver(blockTileId)
+                            if (spec == null) {
+                                tiles[row * safeWidth + col] = InitialCellTile(
+                                    kind = TileKind.WALL,
+                                    durability = 0,
+                                    blockTileId = blockTileId,
+                                )
+                                continue
+                            }
+                            if (spec.kind == TileKind.WALL && (spec.widthCells > 1 || spec.heightCells > 1)) {
+                                val minR = (row - spec.heightCells + 1).coerceAtLeast(0)
+                                val maxC = (col + spec.widthCells - 1).coerceAtMost(safeWidth - 1)
+                                val wallTile = InitialCellTile(
+                                    kind = TileKind.WALL,
+                                    durability = 0,
+                                    blockTileId = blockTileId,
+                                )
+                                for (er in minR..row) {
+                                    for (ec in col..maxC) {
+                                        tiles[er * safeWidth + ec] = wallTile
+                                    }
+                                }
+                            } else {
+                                tiles[row * safeWidth + col] = InitialCellTile(
+                                    kind = spec.kind,
+                                    durability = if (spec.kind.destructible) spec.durability else 0,
+                                    blockTileId = blockTileId,
+                                )
                             }
                         }
                     }
@@ -206,7 +261,7 @@ data class MapTemplate(
                 hasMapScriptBombs = containsMapScriptBomb(data),
                 monsterStage = MonsterStageSpec.parseFromMapBin(name, data),
                 spawns = spawns,
-                initialBlockedCells = blocked,
+                initialTiles = tiles.toList(),
             )
         }
 
@@ -248,5 +303,12 @@ internal class MapBinReader(private val data: ByteArray) {
                 ((data[at + 3].toInt() and 0xFF) shl 24)
         at += 4
         return v
+    }
+
+    fun bytes(count: Int): ByteArray {
+        require(count >= 0 && remaining >= count) { "二进制流截断：偏移 $at 处不足 $count 字节（剩余 $remaining）" }
+        val slice = data.copyOfRange(at, at + count)
+        at += count
+        return slice
     }
 }

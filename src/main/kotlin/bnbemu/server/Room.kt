@@ -499,6 +499,11 @@ class Room {
                 onMatchFinished = { outcome -> settleMatch(outcome) },
                 onReturnToRoom = { session -> backToRoomFromBattle(session) },
             ).also { session ->
+                for (idx in slots.indices) {
+                    if (slots[idx].isOccupied) {
+                        session.world.initSlotStats(idx, slots[idx].bomber.toInt())
+                    }
+                }
                 if (monsterStage != null) {
                     session.monster = MonsterBattleController(
                         battle = session,

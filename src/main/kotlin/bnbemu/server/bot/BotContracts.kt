@@ -1,5 +1,7 @@
 package bnbemu.server.bot
 
+import bnbemu.data.BattleItemCategory
+import bnbemu.data.TileKind
 import bnbemu.domain.CharacterType
 import bnbemu.domain.PlayerProfile
 import java.util.concurrent.ConcurrentHashMap
@@ -29,6 +31,10 @@ data class ObservedSlot(
     val posY: Int,
     val gridRow: Int,
     val gridCol: Int,
+    val bombCapacity: Int = 1,
+    val activeBombs: Int = 0,
+    val bombPower: Int = 1,
+    val speedPxPerSec: Long = 140L,
 )
 
 /** 局内只读水泡快照。 */
@@ -39,9 +45,19 @@ data class ObservedBomb(
     val gridCol: Int,
     val power: Int,
     val remainingMs: Long,
+    val isRemote: Boolean = false,
 )
 
-/** 局内单帧感知快照（不可变，可安全跨线程传递）。 */
+/** 局内只读地面道具快照。 */
+data class ObservedItem(
+    val itemSeq: Int,
+    val gridRow: Int,
+    val gridCol: Int,
+    val itemType: Int,
+    val category: BattleItemCategory,
+)
+
+/** 局内单帧感知快照（完全不可变、零协议依赖，可安全跨线程传递）。 */
 data class BotBattleObservation(
     val nowMs: Long,
     val elapsedMs: Long,
@@ -52,21 +68,56 @@ data class BotBattleObservation(
     val bombs: List<ObservedBomb>,
     val boardRows: Int = 13,
     val boardCols: Int = 15,
-    /** 当前被墙体/方块占据的格索引集合（`row * boardCols + col`）。 */
-    val blockedCells: Set<Int> = emptySet(),
+    /** 行主序 `boardRows * boardCols` 精细地形表。 */
+    val tiles: List<TileKind> = emptyList(),
+    /** 当前棋盘上的地面道具快照列表。 */
+    val groundItems: List<ObservedItem> = emptyList(),
+    /**
+     * 行主序 `boardRows * boardCols` 逐格危险时间图（毫秒）：
+     * - `-1`：当前安全；
+     * - `0`：当前正在燃烧或本帧即爆；
+     * - `> 0`：距最早水柱（含连锁引爆传导）到达该格的剩余毫秒数。
+     */
+    val dangerTimeMs: List<Int> = emptyList(),
 ) {
     val self: ObservedSlot? get() = slots.firstOrNull { it.slotId == selfSlotId }
 
     fun inBounds(row: Int, col: Int): Boolean = row in 0 until boardRows && col in 0 until boardCols
 
+    fun tileKindAt(row: Int, col: Int): TileKind {
+        if (!inBounds(row, col)) return TileKind.WALL
+        return tiles.getOrElse(row * boardCols + col) { TileKind.EMPTY }
+    }
+
     fun isCellBlocked(row: Int, col: Int): Boolean =
-        !inBounds(row, col) || (row * boardCols + col) in blockedCells
+        !inBounds(row, col) || !tileKindAt(row, col).walkable
+
+    fun isSolidWall(row: Int, col: Int): Boolean = tileKindAt(row, col) == TileKind.WALL
+
+    fun isDestructible(row: Int, col: Int): Boolean = tileKindAt(row, col).destructible
+
+    fun isMovableBox(row: Int, col: Int): Boolean = tileKindAt(row, col) == TileKind.MOVABLE_BOX
+
+    fun isPassableHide(row: Int, col: Int): Boolean = tileKindAt(row, col) == TileKind.PASSABLE_HIDE
 
     fun hasBombAt(row: Int, col: Int): Boolean =
         bombs.any { it.gridRow == row && it.gridCol == col }
 
     fun isWalkableCell(row: Int, col: Int): Boolean =
         !isCellBlocked(row, col) && !hasBombAt(row, col)
+
+    fun dangerAt(row: Int, col: Int): Int {
+        if (!inBounds(row, col)) return 0
+        val idx = row * boardCols + col
+        return dangerTimeMs.getOrElse(idx) { -1 }
+    }
+
+    fun isOnFlame(row: Int, col: Int): Boolean = dangerAt(row, col) == 0
+
+    fun isSafeNow(row: Int, col: Int): Boolean = dangerAt(row, col) < 0
+
+    fun itemAt(row: Int, col: Int): ObservedItem? =
+        groundItems.firstOrNull { it.gridRow == row && it.gridCol == col }
 }
 
 /** AI 局内单帧意图输出。 */

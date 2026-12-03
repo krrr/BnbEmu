@@ -41,12 +41,18 @@ data class PlayerDefaultsConfig(
     val defaultLevel: Int = DEFAULT_LEVEL,
 )
 
+data class NetworkConfig(
+    val battleUdpHost: String = "127.0.0.1",
+    val battleUdpBasePort: Int = 3840,
+)
+
 data class AppConfig(
     val debugMode: Boolean = true,
     val showDecValue: Boolean = false,
     val database: DatabaseConfig = DatabaseConfig(),
     val player: PlayerDefaultsConfig = PlayerDefaultsConfig(),
     val battle: BattleConfig = BattleConfig(),
+    val network: NetworkConfig = NetworkConfig(),
 )
 
 /**
@@ -118,6 +124,7 @@ object ServerConfig {
         val dbNode = root.childMap("database")
         val playerNode = root.childMap("player")
         val battleNode = root.childMap("battle")
+        val networkNode = root.childMap("network")
 
         return AppConfig(
             debugMode = root.bool("debugMode", defaults.debugMode, sourceName),
@@ -131,12 +138,16 @@ object ServerConfig {
                 defaultLevel = playerNode.int("defaultLevel", defaults.player.defaultLevel, sourceName),
             ),
             battle = parseBattleConfig(battleNode, defaults.battle, sourceName),
+            network = NetworkConfig(
+                battleUdpHost = networkNode.str("battleUdpHost", defaults.network.battleUdpHost, sourceName),
+                battleUdpBasePort = networkNode.int("battleUdpBasePort", defaults.network.battleUdpBasePort, sourceName)
+                    .coerceIn(1024, 65500),
+            ),
         )
     }
 
     private fun parseBattleConfig(map: YamlMap?, defaults: BattleConfig, sourceName: String): BattleConfig =
         BattleConfig(
-            tickIntervalMs = map.long("tickIntervalMs", defaults.tickIntervalMs, sourceName),
             matchTimeoutMs = map.long("matchTimeoutMs", defaults.matchTimeoutMs, sourceName),
             gameOverDelayMs = map.long("gameOverDelayMs", defaults.gameOverDelayMs, sourceName),
             resultReturnDelayMs = map.long("resultReturnDelayMs", defaults.resultReturnDelayMs, sourceName),

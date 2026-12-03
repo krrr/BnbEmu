@@ -6,8 +6,6 @@ package bnbemu.server
  * 避免对局中途参数被修改导致行为不一致。
  */
 data class BattleConfig(
-    /** onTick 调度周期 (ms) */
-    var tickIntervalMs: Long = 200L,
     /**
      * 水泡引信 (ms)：注册后到点由 `onTick` 广播 op 138 state=0 引爆。
      * 覆盖玩家泡 (op 106) 与地图脚本炮台泡 (op 133) 两条路径。
@@ -55,5 +53,7 @@ data class BattleConfig(
 ) {
     companion object {
         const val DEFAULT_MATCH_TIMEOUT_MS = 180_000L
+        /** onTick 调度周期 (ms)，对齐客户端 30 FPS (~33ms) */
+        const val TICK_INTERVAL_MS: Long = 33L
     }
 }

@@ -17,7 +17,6 @@ player:
 
 # 单局战斗与结算参数
 battle:
-  tickIntervalMs: 200
   matchTimeoutMs: 180000
   gameOverDelayMs: 1000
   resultReturnDelayMs: 7000

@@ -157,9 +157,16 @@ val StartGameReq = PKTHandler { c ->
     // 每个 Bot 槽位使用独立本地端口 (3840 + slotIdx)，避免多 Bot 在 sub_6E403E 同址合并丢包。
     val localUdpEndpoint = UdpEndpoint.NONE
     val peerTimeoutSec = if (hasServerBots) 10 else 1
+    val hostOctets = BattleUdpBridge.configuredHostOctets()
     val peers = activeSlots.map { slotIdx ->
         val endpoints = if (room.slots[slotIdx].occupant is SlotOccupant.ServerBot) {
-            val botEndpoint = UdpEndpoint.of(127, 0, 0, 1, BattleUdpBridge.portForSlot(slotIdx))
+            val botEndpoint = UdpEndpoint.of(
+                hostOctets[0],
+                hostOctets[1],
+                hostOctets[2],
+                hostOctets[3],
+                BattleUdpBridge.portForSlot(slotIdx),
+            )
             listOf(botEndpoint, botEndpoint, botEndpoint)
         } else {
             emptyList()

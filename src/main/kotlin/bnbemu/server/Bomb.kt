@@ -15,6 +15,8 @@ class Bomb(
     var landingFuseMs: Long = 2000L,
     /** 水泡爆炸威力（格数，默认 1，供服务端 Bot 危险区与命中判定使用）。 */
     var power: Int = 1,
+    /** 是否为遥控水泡（C→S op 106 `bombFlags & 0x40`），用于危险时间图识别。 */
+    var isRemote: Boolean = false,
 ) {
     fun updateState(now: Long): Boolean {
         if (now < expireAt) return false

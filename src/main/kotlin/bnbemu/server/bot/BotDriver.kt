@@ -9,7 +9,8 @@ import kotlin.math.abs
 
 /**
  * 服务端 PvP Bot 的局内运行时躯壳（Driver）：
- * - 负责将可替换的 [BotBrain] 决策意图转化为步进移动、UDP 位置同步、放泡、受困/救援/死亡等协议行为；
+ * - 负责将可替换的 [BotBrain] 决策意图转化为步进移动、UDP 位置同步、放泡、吃道具、受困/救援/死亡等协议行为；
+ * - 所有地形、火焰、道具、陷阱与成长能力统一以 [BattleSession.world] 为权威数据源；
  * - 自身不包含任何 AI 策略逻辑，所有决策完全委托给注入的 [BotBrain]。
  */
 class BotBattleRunner(
@@ -28,22 +29,13 @@ class BotBattleRunner(
         var posX: Int,
         var posY: Int,
         var lastMoveDir: BotMoveDirection = BotMoveDirection.DOWN,
+        var moveRemainderMilliPx: Long = 0L,
         var udpSeq: Int = 1,
         var lastProbeAtMs: Long = 0L,
         var lastBombAtMs: Long = 0L,
-        var bombPower: Int = DEFAULT_BOT_BOMB_POWER,
-        var bombCapacity: Int = DEFAULT_BOT_BOMB_CAPACITY,
-    )
-
-    private data class ActiveFlame(
-        val centerRow: Int,
-        val centerCol: Int,
-        val power: Int,
-        val expiresAtMs: Long,
     )
 
     private val bots = linkedMapOf<Int, BotRuntime>()
-    private val activeFlames = mutableListOf<ActiveFlame>()
     private var startedAtMs: Long = 0L
     private var activeStartedAtMs: Long = -1L
 
@@ -58,7 +50,6 @@ class BotBattleRunner(
         activeStartedAtMs = -1L
         isIntroUnlocked = false
         bots.clear()
-        activeFlames.clear()
         val rows = battle.boardHeight
         val cols = battle.boardWidth
 
@@ -118,21 +109,10 @@ class BotBattleRunner(
         }
     }
 
-    /** 记录一颗刚刚引爆的水泡火焰窗口（默认 570ms，对应客户端 19 帧水柱伤害期）。 */
-    fun onBombExploded(gridRow: Int, gridCol: Int, power: Int, nowMs: Long) {
-        if (bots.isEmpty()) return
-        activeFlames += ActiveFlame(
-            centerRow = gridRow,
-            centerCol = gridCol,
-            power = power.coerceAtLeast(1),
-            expiresAtMs = nowMs + FLAME_HAZARD_WINDOW_MS,
-        )
-    }
-
     /** 每帧（默认 30ms）推进所有服务端 Bot 的感知、决策、位移、放泡与受困/生死状态。 */
     fun tick(nowMs: Long, dtMs: Long) {
         if (bots.isEmpty()) return
-        activeFlames.removeIf { nowMs > it.expiresAtMs }
+        battle.world.pruneExpiredFlames(nowMs)
 
         if (!isIntroUnlocked) {
             // 开局出场动画期 (CA.exe action=24)：仅维持 UDP Probe 保活，
@@ -156,9 +136,9 @@ class BotBattleRunner(
             activeStartedAtMs = nowMs
         }
         val elapsedMs = (nowMs - activeStartedAtMs).coerceAtLeast(0L)
-        val stepPx = ((BOT_SPEED_PX_PER_SEC * dtMs.coerceIn(1L, 100L)) / 1000L).toInt().coerceAtLeast(1)
+        val clampedDt = dtMs.coerceIn(1L, 200L)
 
-        // 先检查受困态 Bot 的救援 / 补刀 / 超时死亡，以及水柱命中判定
+        // 先检查受困态 Bot 的救援 / 补刀 / 超时死亡，以及带墙体截断的精确水柱命中判定
         for (bot in bots.values) {
             val state = battle.slotState(bot.slotId) ?: continue
             if (state.matchState != SlotMatchState.ALIVE) continue
@@ -168,7 +148,7 @@ class BotBattleRunner(
                 continue
             }
 
-            if (isHitByFlame(state.gridX, state.gridY)) {
+            if (battle.world.isCellOnFlame(state.gridX, state.gridY, nowMs)) {
                 battle.trapBotSlot(bot.slotId, bot.posX, bot.posY, nowMs)
                 continue
             }
@@ -177,6 +157,7 @@ class BotBattleRunner(
         val sharedSlots = battle.slotStates
             .filter { it.hasSeat }
             .map { s ->
+                val stats = battle.world.stats(s.slotId)
                 ObservedSlot(
                     slotId = s.slotId,
                     teamId = s.teamId,
@@ -187,10 +168,16 @@ class BotBattleRunner(
                     posY = s.posY,
                     gridRow = s.gridX,
                     gridCol = s.gridY,
+                    bombCapacity = stats.bombCapacity,
+                    activeBombs = battle.activeBombCountForSlot(s.slotId),
+                    bombPower = stats.bombPower,
+                    speedPxPerSec = stats.speedPxPerSec,
                 )
             }
         val sharedBombs = battle.snapshotBombs(nowMs)
-        val sharedBlocked = battle.snapshotBlockedCells()
+        val sharedTiles = battle.snapshotTiles()
+        val sharedItems = battle.snapshotGroundItems()
+        val sharedDanger = battle.snapshotDangerMap(nowMs)
         val boardRows = battle.boardHeight
         val boardCols = battle.boardWidth
 
@@ -215,7 +202,9 @@ class BotBattleRunner(
                 bombs = sharedBombs,
                 boardRows = boardRows,
                 boardCols = boardCols,
-                blockedCells = sharedBlocked,
+                tiles = sharedTiles,
+                groundItems = sharedItems,
+                dangerTimeMs = sharedDanger,
             )
 
             val intent = runCatching { bot.brain.decideBattle(obs) }.getOrElse { e ->
@@ -223,7 +212,21 @@ class BotBattleRunner(
                 BotBattleIntent()
             }
 
+            val stats = battle.world.stats(bot.slotId)
+            val stepPx = if (intent.move == BotMoveDirection.NONE) {
+                bot.moveRemainderMilliPx = 0L
+                0
+            } else {
+                val totalMilliPx = bot.moveRemainderMilliPx + stats.speedPxPerSec * clampedDt
+                bot.moveRemainderMilliPx = totalMilliPx % 1000L
+                (totalMilliPx / 1000L).toInt()
+            }
             applyMovement(bot, state, intent.move, stepPx)
+
+            // 步进后执行服务端局部交互仿真：吃道具、踩陷阱、碰触受困目标（救队友/补刀敌人）
+            handleGroundInteractions(bot, state)
+            handleTouchTrappedTargets(bot, state)
+
             if (intent.placeBomb) {
                 tryPlaceBomb(bot, state, nowMs)
             }
@@ -242,29 +245,51 @@ class BotBattleRunner(
         val maxPosY = (boardRows - 1) * CELL_PX + (CELL_PX - 1)
 
         var moved = false
-        if (dir != BotMoveDirection.NONE) {
+        var actualDir = dir
+        if (dir != BotMoveDirection.NONE && stepPx > 0) {
             bot.lastMoveDir = dir
-            val curX = bot.posX
-            val curY = bot.posY
-            val candX = (curX + dir.dx * stepPx).coerceIn(MIN_POS_X, maxPosX)
-            val candY = (curY + dir.dy * stepPx).coerceIn(MIN_POS_Y, maxPosY)
+            var remaining = stepPx
+            while (remaining > 0) {
+                val chunk = remaining.coerceAtMost(MAX_SUBSTEP_PX)
+                remaining -= chunk
+                val curX = bot.posX
+                val curY = bot.posY
+                val candX = (curX + dir.dx * chunk).coerceIn(MIN_POS_X, maxPosX)
+                val candY = (curY + dir.dy * chunk).coerceIn(MIN_POS_Y, maxPosY)
 
-            if ((candX != curX || candY != curY) && canOccupy(curX, curY, candX, candY)) {
-                bot.posX = candX
-                bot.posY = candY
-                moved = true
-            } else {
-                // 贴边对齐与拐角辅助（类似客户端 CBomber 滑动避角，避免在 40px 格边轻微错位时卡死）
-                val nudged = tryAlignOrNudge(curX, curY, dir, stepPx, maxPosX, maxPosY)
-                if (nudged != null) {
-                    bot.posX = nudged.first
-                    bot.posY = nudged.second
+                if ((candX != curX || candY != curY) && canOccupy(curX, curY, candX, candY)) {
+                    bot.posX = candX
+                    bot.posY = candY
+                    actualDir = dir
                     moved = true
+                } else {
+                    // 贴边对齐与拐角辅助（类似客户端 CBomber 滑动避角，避免在 40px 格边轻微错位时卡死）
+                    val nudged = tryAlignOrNudge(curX, curY, dir, chunk, maxPosX, maxPosY)
+                    if (nudged != null) {
+                        val (nx, ny) = nudged
+                        bot.posX = nx
+                        bot.posY = ny
+                        actualDir = when {
+                            nx < curX -> BotMoveDirection.LEFT
+                            nx > curX -> BotMoveDirection.RIGHT
+                            ny < curY -> BotMoveDirection.UP
+                            ny > curY -> BotMoveDirection.DOWN
+                            else -> dir
+                        }
+                        moved = true
+                    } else {
+                        break
+                    }
                 }
+            }
+            if (moved) {
+                bot.lastMoveDir = actualDir
+            } else {
+                bot.moveRemainderMilliPx = 0L
             }
         }
 
-        val action = if (moved) dir.moveAction else bot.lastMoveDir.idleAction
+        val action = if (moved) actualDir.moveAction else bot.lastMoveDir.idleAction
         state.posX = bot.posX
         state.posY = bot.posY
         state.dir = action
@@ -276,7 +301,7 @@ class BotBattleRunner(
         sendMove(bot.slotId, bot.userId, bot.posX, bot.posY, action, seq)
     }
 
-    /** 检查目标包围盒 `[nextX..nextX+39] × [nextY-39..nextY]` 是否无障碍且未新踏入水泡格。 */
+    /** 检查目标包围盒 `[nextX..nextX+39] × [nextY-39..nextY]` 是否可通行（草丛允许）且未新踏入水泡格。 */
     private fun canOccupy(curX: Int, curY: Int, nextX: Int, nextY: Int): Boolean {
         val curMinCol = curX / CELL_PX
         val curMaxCol = (curX + CELL_PX - 1) / CELL_PX
@@ -290,7 +315,7 @@ class BotBattleRunner(
 
         for (r in nextMinRow..nextMaxRow) {
             for (c in nextMinCol..nextMaxCol) {
-                if (battle.isCellBlocked(r, c)) return false
+                if (!battle.world.isWalkable(r, c)) return false
                 val alreadyInCell = r in curMinRow..curMaxRow && c in curMinCol..curMaxCol
                 if (!alreadyInCell && battle.hasActiveBombAt(r, c)) return false
             }
@@ -323,8 +348,8 @@ class BotBattleRunner(
                 val r0 = topY / CELL_PX
                 val r1 = curY / CELL_PX
                 val targetCol = (curX / CELL_PX) + dir.dx
-                val r0Open = !battle.isCellBlocked(r0, targetCol) && !battle.hasActiveBombAt(r0, targetCol)
-                val r1Open = !battle.isCellBlocked(r1, targetCol) && !battle.hasActiveBombAt(r1, targetCol)
+                val r0Open = battle.world.isWalkable(r0, targetCol) && !battle.hasActiveBombAt(r0, targetCol)
+                val r1Open = battle.world.isWalkable(r1, targetCol) && !battle.hasActiveBombAt(r1, targetCol)
                 val targetY = when {
                     r0Open && !r1Open -> r0 * CELL_PX + (CELL_PX - 1)
                     r1Open && !r0Open -> r1 * CELL_PX + (CELL_PX - 1)
@@ -342,8 +367,8 @@ class BotBattleRunner(
                 val c0 = curX / CELL_PX
                 val c1 = (curX + CELL_PX - 1) / CELL_PX
                 val targetRow = ((curY - (CELL_PX - 1)) / CELL_PX) + dir.dy
-                val c0Open = !battle.isCellBlocked(targetRow, c0) && !battle.hasActiveBombAt(targetRow, c0)
-                val c1Open = !battle.isCellBlocked(targetRow, c1) && !battle.hasActiveBombAt(targetRow, c1)
+                val c0Open = battle.world.isWalkable(targetRow, c0) && !battle.hasActiveBombAt(targetRow, c0)
+                val c1Open = battle.world.isWalkable(targetRow, c1) && !battle.hasActiveBombAt(targetRow, c1)
                 val targetX = when {
                     c0Open && !c1Open -> c0 * CELL_PX
                     c1Open && !c0Open -> c1 * CELL_PX
@@ -359,20 +384,50 @@ class BotBattleRunner(
         return null
     }
 
-    private fun tryPlaceBomb(bot: BotRuntime, state: BattleSlotState, nowMs: Long) {
-        if (nowMs - bot.lastBombAtMs < MIN_BOMB_COOLDOWN_MS) return
-        val activeOwnBombs = battle.activeBombCountForSlot(bot.slotId)
-        if (activeOwnBombs >= bot.bombCapacity) return
-        if (battle.placeBotBomb(bot.slotId, state.gridX, state.gridY, bot.bombPower) >= 0) {
-            bot.lastBombAtMs = nowMs
+    /** Bot 踏入含地面道具或地面障碍物的格子时，执行拾取/触发并广播 S→C op 143 / op 144。 */
+    private fun handleGroundInteractions(bot: BotRuntime, state: BattleSlotState) {
+        val item = battle.world.groundItemAt(state.gridX, state.gridY)
+        if (item != null) {
+            battle.eatGroundItem(
+                slotId = bot.slotId,
+                row = item.row,
+                col = item.col,
+                itemSeq = item.itemSeq,
+                itemType = item.itemType,
+            )
+        }
+        val obstacle = battle.world.obstacleAt(state.gridX, state.gridY)
+        if (obstacle != null) {
+            battle.consumeObstacle(bot.slotId, obstacle.row, obstacle.col)
         }
     }
 
-    private fun isHitByFlame(row: Int, col: Int): Boolean =
-        activeFlames.any { f ->
-            (row == f.centerRow && abs(col - f.centerCol) <= f.power) ||
-                (col == f.centerCol && abs(row - f.centerRow) <= f.power)
+    /** 存活 Bot 碰触任何受困角色（真人或其他 Bot）：同队救起（op 146 state=3），敌队破泡击杀（op 159 + op 146 state=5）。 */
+    private fun handleTouchTrappedTargets(bot: BotRuntime, state: BattleSlotState) {
+        for (target in battle.slotStates) {
+            if (target.slotId == bot.slotId || !target.hasSeat || !target.isAlive || !target.isTrapped) continue
+            if (target.posX == 0 && target.posY == 0) continue
+            val distX = abs(target.posX - bot.posX)
+            val distY = abs(target.posY - bot.posY)
+            if (distX <= TOUCH_RADIUS_PX && distY <= TOUCH_RADIUS_PX) {
+                if (target.teamId == state.teamId) {
+                    battle.rescueBotSlot(target.slotId, saverSlot = bot.slotId, x = target.posX, y = target.posY)
+                } else {
+                    battle.onBomberDie(target.slotId)
+                }
+            }
         }
+    }
+
+    private fun tryPlaceBomb(bot: BotRuntime, state: BattleSlotState, nowMs: Long) {
+        if (nowMs - bot.lastBombAtMs < MIN_BOMB_COOLDOWN_MS) return
+        val stats = battle.world.stats(bot.slotId)
+        val activeOwnBombs = battle.activeBombCountForSlot(bot.slotId)
+        if (activeOwnBombs >= stats.bombCapacity) return
+        if (battle.placeBotBomb(bot.slotId, state.gridX, state.gridY, stats.bombPower) >= 0) {
+            bot.lastBombAtMs = nowMs
+        }
+    }
 
     private fun handleTrappedBot(
         bot: BotRuntime,
@@ -404,7 +459,6 @@ class BotBattleRunner(
         isIntroUnlocked = false
         activeStartedAtMs = -1L
         bots.clear()
-        activeFlames.clear()
     }
 
     companion object {
@@ -415,6 +469,7 @@ class BotBattleRunner(
         const val DEFAULT_INTRO_FALLBACK_TIMEOUT_MS = 5_000L
         private const val MIN_POS_X = 0
         private const val MIN_POS_Y = CELL_PX - 1
+        private const val MAX_SUBSTEP_PX = 16
 
         fun pixelToGridCol(posX: Int, cols: Int = BOARD_COLS): Int =
             ((posX + CELL_PX / 2) / CELL_PX).coerceIn(0, cols - 1)
@@ -422,20 +477,12 @@ class BotBattleRunner(
         fun pixelToGridRow(posY: Int, rows: Int = BOARD_ROWS): Int =
             ((posY - (CELL_PX / 2 - 1)) / CELL_PX).coerceIn(0, rows - 1)
 
-        /** 第一阶段默认 Bot 移速（px/s，约 3.5 格/秒，接近基础速度）。 */
-        private const val BOT_SPEED_PX_PER_SEC = 140L
-
-        /** 水柱伤害持续窗口（对应客户端 Fire00 19 帧 ≈ 570ms）。 */
-        const val FLAME_HAZARD_WINDOW_MS = 570L
-
         /** 被困超时自动阵亡时长（毫秒）。 */
         const val TRAPPED_TIMEOUT_MS = 5_000L
 
         private const val TOUCH_RADIUS_PX = 32
         private const val UDP_KEEPALIVE_INTERVAL_MS = 800L
         private const val MIN_BOMB_COOLDOWN_MS = 350L
-        private const val DEFAULT_BOT_BOMB_POWER = 1
-        private const val DEFAULT_BOT_BOMB_CAPACITY = 1
 
         /** 地图模板缺失时的兜底格对齐像素坐标（对应 CA.exe `(40 * col, 40 * row + 39)`）。 */
         fun defaultSpawnPixel(slotId: Int): Pair<Int, Int> {

@@ -42,23 +42,41 @@ val BoxItemSpawnReport = PKTHandler { c ->
         4 -> {
             val slotId = Decode2
             val count = Decode2
+            val battle = Room.current?.battle
+            val nowMs = System.currentTimeMillis()
             repeat(count.coerceIn(0, 64)) {
+                if (readableBytes() < 7) return@repeat
                 val itemSeq = Decode2
-                val gridY = Decode2
-                val gridX = Decode2
-                val flag = Decode1
+                val gridY = Decode2 // col
+                val gridX = Decode2 // row
+                val flag = Decode1  // 0 = box, 1 = obstacle
+                battle?.onBoxItemSpawnEntry(
+                    itemSeq = itemSeq,
+                    row = gridX,
+                    col = gridY,
+                    flag = flag,
+                    nowMs = nowMs,
+                )
             }
         }
         1 -> {
             val token = Decode4
         }
-        2, 3 -> {
-            // 角色受困 / 被救状态同步，仅 4 字节 payload，已读取完毕。
-            // 实测 EN 客户端从不为 AI 发这两个 action
+        2 -> {
+            // 真人受困状态同步，供服务端 Bot 感知（救队友 / 补刀敌人）
+            // 不会为AI发
+            Room.current?.battle?.onHumanTrappedReport(first)
+        }
+        3 -> {
+            // 真人脱困/被救状态同步
+            // 不会为AI发
+            Room.current?.battle?.onHumanRescuedReport(first)
         }
         0 -> {
             val arg1 = Decode2
             val arg2 = Decode2
+            // 真人使用自救针脱困：清状态并广播 S→C op 146 state=12
+            Room.current?.battle?.onHumanSelfNeedle(first)
         }
         else -> {
             // 防御式读取剩余字节，防止未预期的变体引发 IndexOutOfBoundsException 导致断线

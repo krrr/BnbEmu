@@ -2,9 +2,11 @@ package bnbemu.server
 
 import bnbemu.server.bot.BotBattleRunner
 import bnbemu.server.bot.ObservedBomb
+import bnbemu.server.bot.ObservedItem
+import bnbemu.data.MapCatalog
+import bnbemu.data.TileKind
 import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.utils.debugMode
-import bnbemu.data.MapCatalog
 import bnbemu.netty.ClientSocket
 import bnbemu.netty.PKT
 import bnbemu.packet.battle.Airplane
@@ -15,11 +17,13 @@ import bnbemu.packet.battle.BombKickThrow
 import bnbemu.packet.battle.BomberDeathList
 import bnbemu.packet.battle.BomberDie
 import bnbemu.packet.battle.DrillResult
+import bnbemu.packet.battle.DynamicItemDrop
+import bnbemu.packet.battle.EatItemResult
+import bnbemu.packet.battle.EatObstacleResult
 import bnbemu.packet.battle.GameResult
 import bnbemu.packet.battle.GameResultSlotSnapshot
 import bnbemu.packet.battle.InitGameResult
 import bnbemu.packet.battle.ItemDropEntry
-import bnbemu.packet.battle.DynamicItemDrop
 import bnbemu.packet.battle.MAP_SCRIPT_BOMB_ID_FIRST
 import bnbemu.packet.battle.MAP_SCRIPT_BOMB_ID_LAST
 import bnbemu.packet.battle.MAP_SCRIPT_SLOT
@@ -247,10 +251,13 @@ class BattleSession(
     private val matchLock = Any()
 
     private val mapTemplate = MapCatalog.of(mapId)
-    val boardWidth: Int = mapTemplate?.width ?: BotBattleRunner.BOARD_COLS
-    val boardHeight: Int = mapTemplate?.height ?: BotBattleRunner.BOARD_ROWS
-    private val blockedCells: BooleanArray =
-        mapTemplate?.copyInitialBlockedGrid() ?: BooleanArray(boardWidth * boardHeight)
+    val world: BattleWorldState = BattleWorldState.fromMapTemplate(
+        template = mapTemplate,
+        defaultWidth = BotBattleRunner.BOARD_COLS,
+        defaultHeight = BotBattleRunner.BOARD_ROWS,
+    )
+    val boardWidth: Int get() = world.width
+    val boardHeight: Int get() = world.height
 
     @Volatile
     var phase: Phase = Phase.CREATED
@@ -370,8 +377,7 @@ class BattleSession(
             matchStartTimeMs = now
             lastTickAtMs = now
             botRunner?.init(now)
-            val period = config.tickIntervalMs.coerceAtLeast(1L)
-            tickFuture = executor.scheduleAtFixedRate(::onTick, 0, period, TimeUnit.MILLISECONDS)
+            tickFuture = executor.scheduleAtFixedRate(::onTick, 0, BattleConfig.TICK_INTERVAL_MS, TimeUnit.MILLISECONDS)
         }
     }
 
@@ -420,7 +426,7 @@ class BattleSession(
             stateChanged
                 .filter { it.state == 0 }
                 .forEach { bomb ->
-                    botRunner?.onBombExploded(bomb.gridX, bomb.gridY, bomb.power, now)
+                    world.onBombExploded(bomb.gridX, bomb.gridY, bomb.power, now)
                 }
 
             // 怪物模式海豹系冲击即爆飞行泡（landingFuseMs == 0）：先发 state=1 结束飞行并占格，
@@ -434,8 +440,13 @@ class BattleSession(
                     bombs.removeAll(impactFused.toSet())
                 }
                 broadcast(SetBombStateBatch(impactFused.map { it.id }))
+                impactFused.forEach { bomb ->
+                    world.onBombExploded(bomb.gridX, bomb.gridY, bomb.power, now)
+                }
             }
         }
+
+        world.pruneExpiredFlames(now)
 
         if (!isDestroyed && !gameOverSent) {
             botRunner?.tick(now, dtMs)
@@ -485,8 +496,7 @@ class BattleSession(
         }
         movableBoxes[boxSeq] = next
         movableBoxSentAt[boxSeq] = now
-        setCellBlocked(gridX, gridY, blocked = false)
-        setCellBlocked(targetX, targetY, blocked = true)
+        world.onBoxMoved(fromRow = gridX, fromCol = gridY, toRow = targetX, toCol = targetY)
 
         // 广播给所有客户端(含推箱者本人): 推箱者自己也需要这一包才会看到箱子动
         broadcast(MovableBoxMove(boxSeq, gridX, gridY, targetX, targetY, slotId))
@@ -498,7 +508,6 @@ class BattleSession(
     // ---- C→S op 124 电钻 (Drill) → S→C op 156 DrillResult 回显 ----
     // 客户端用道具「电钻」时 服务端必须把这条请求**原样回放给所有人, 含使用者本人**, 否则谁也不会看到方块消失。
     //
-    // 服务端没有方块/地图状态模型 (消块在各客户端本地确定性重算), 这里只做坐标与槽位的健全性校验:
     //   · 槽位进 packet 的高 4 位, 越界 (>=8) 会让客户端 0x533D5C 取到野 bomber, 必须丢;
     //   · 坐标越界时客户端 0x55EAC3 会整包丢弃, 发了也是白发, 直接不发。
     // 不做去重: op 124 是按键一次发一次 (直发, 不走 CGameMsgCache 待确认队列), 不存在帧级重发。
@@ -508,12 +517,12 @@ class BattleSession(
             if (debugMode) Logger.debug("[BattleSession] op124 电钻: 非法槽位 slot=$slotId, 丢弃")
             return false
         }
-        if (gridX !in 0..12 || gridY !in 0..14) {
+        if (!world.inBounds(gridX, gridY)) {
             if (debugMode) Logger.debug("[BattleSession] op124 电钻: 坐标越界 ($gridX,$gridY), 丢弃")
             return false
         }
 
-        setCellBlocked(gridX, gridY, blocked = false)
+        world.onDrill(row = gridX, col = gridY)
         broadcast(DrillResult(gridX, gridY, slotId, action))
         if (debugMode) {
             Logger.debug(
@@ -651,13 +660,13 @@ class BattleSession(
             val packet = SetBombState(bomb.id, state = 0)
             if (delay == 0L) {
                 broadcast(packet)
-                botRunner?.onBombExploded(bomb.gridX, bomb.gridY, bomb.power, System.currentTimeMillis())
+                world.onBombExploded(bomb.gridX, bomb.gridY, bomb.power, System.currentTimeMillis())
             } else {
                 var scheduled: ScheduledFuture<*>? = null
                 scheduled = executor.schedule({
                     scheduled?.let { dartDetonationFutures.remove(it) }
                     broadcast(packet)
-                    botRunner?.onBombExploded(bomb.gridX, bomb.gridY, bomb.power, System.currentTimeMillis())
+                    world.onBombExploded(bomb.gridX, bomb.gridY, bomb.power, System.currentTimeMillis())
                 }, delay, TimeUnit.MILLISECONDS)
                 dartDetonationFutures.add(scheduled)
             }
@@ -1070,6 +1079,7 @@ class BattleSession(
         bombId: Int? = null,
         broadcastInitialState: Boolean = true,
         power: Int = 1,
+        isRemote: Boolean = false,
     ): Int {
         if (isDestroyed) return -1
         val allocatedId = synchronized(bombs) {
@@ -1079,7 +1089,7 @@ class BattleSession(
             }
             id
         }
-        registerBomb(allocatedId, slotId, gridX, gridY, isSpecial, broadcastInitialState, power)
+        registerBomb(allocatedId, slotId, gridX, gridY, isSpecial, broadcastInitialState, power, isRemote)
         return allocatedId
     }
 
@@ -1093,6 +1103,7 @@ class BattleSession(
         isSpecial: Boolean,
         broadcastInitialState: Boolean,
         power: Int = 1,
+        isRemote: Boolean = false,
     ) {
         executor.execute {
             if (isDestroyed) return@execute
@@ -1103,6 +1114,7 @@ class BattleSession(
                 bombAttr = 0,
                 isSpecial = isSpecial,
                 power = power.coerceAtLeast(1),
+                isRemote = isRemote,
             ).apply {
                 this.gridX = gridX
                 this.gridY = gridY
@@ -1151,31 +1163,113 @@ class BattleSession(
         state.gridY = ((posX + 20) / BotBattleRunner.CELL_PX).coerceIn(0, boardWidth - 1)
     }
 
-    /** 棋盘格 `(row, col)` 当前是否被墙体/方块占据（越界一律视为不可通行）。 */
-    fun isCellBlocked(row: Int, col: Int): Boolean {
-        if (row !in 0 until boardHeight || col !in 0 until boardWidth) return true
-        return synchronized(blockedCells) { blockedCells[row * boardWidth + col] }
-    }
-
     /** 客户端上报 op 126 炸毁方块时清除对应障碍格。 */
     fun onBoxDestroyed(row: Int, col: Int) {
         if (isDestroyed) return
-        setCellBlocked(row, col, blocked = false)
+        world.onBoxDestroyed(row, col)
     }
 
-    private fun setCellBlocked(row: Int, col: Int, blocked: Boolean) {
-        if (row !in 0 until boardHeight || col !in 0 until boardWidth) return
-        synchronized(blockedCells) {
-            blockedCells[row * boardWidth + col] = blocked
+    fun snapshotTiles(): List<TileKind> = world.snapshotTiles()
+
+    fun snapshotDangerMap(nowMs: Long): List<Int> {
+        val bombCopy = synchronized(bombs) { bombs.toList() }
+        val arr = world.computeDangerMap(bombCopy, nowMs)
+        return ArrayList<Int>(arr.size).apply {
+            for (v in arr) add(v)
         }
     }
 
-    fun snapshotBlockedCells(): Set<Int> = synchronized(blockedCells) {
-        val out = LinkedHashSet<Int>()
-        for (i in blockedCells.indices) {
-            if (blockedCells[i]) out += i
+    fun snapshotGroundItems(): List<ObservedItem> = world.snapshotGroundItems().map { item ->
+        ObservedItem(
+            itemSeq = item.itemSeq,
+            gridRow = item.row,
+            gridCol = item.col,
+            itemType = item.itemType,
+            category = item.category,
+        )
+    }
+
+    /**
+     * 处理 C→S op 154 `action = 4` 炸毁方块/障碍与隐藏道具序号上报：
+     * - `flag == 0`：方块被炸毁，同步清除地形格；若带有效 `itemSeq > 0` 则登记地面待拾取道具；
+     * - `flag == 1`：地面障碍被炸毁，同步清除障碍物。
+     */
+    fun onBoxItemSpawnEntry(
+        itemSeq: Int,
+        row: Int,
+        col: Int,
+        flag: Int,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (isDestroyed) return
+        when (flag) {
+            0 -> {
+                world.onBoxDestroyed(row, col)
+                if (itemSeq > 0) {
+                    world.addGroundItem(itemSeq = itemSeq, row = row, col = col, itemType = -1, nowMs = nowMs)
+                }
+            }
+            1 -> world.removeObstacle(row, col)
         }
-        out
+    }
+
+    /**
+     * 统一拾取地面道具入口（真人 C→S op 110 与服务端 Bot 共用）：
+     * 1. 从 [world] 地面道具池移除；
+     * 2. 更新该槽位 [ActorBattleStats]（若 `itemType >= 0`）；
+     * 3. 广播 S→C op 143 [EatItemResult]。
+     */
+    fun eatGroundItem(
+        slotId: Int,
+        row: Int,
+        col: Int,
+        itemSeq: Int,
+        itemType: Int,
+    ): Boolean {
+        if (isDestroyed || slotId !in slotStates.indices) return false
+        val removed = world.removeGroundItemAt(row, col, itemSeq = itemSeq)
+        val effectiveType = if (itemType >= 0) itemType else (removed?.itemType ?: -1)
+        if (effectiveType >= 0) {
+            world.applyItemToSlot(slotId, effectiveType)
+        }
+        val wireItemType = effectiveType.coerceIn(0, 255)
+        broadcast(EatItemResult(slotId, row, col, itemSeq, wireItemType))
+        return true
+    }
+
+    /** 统一踩地面障碍物入口（真人 C→S op 111 与服务端 Bot 共用）：清障碍并广播 S→C op 144。 */
+    fun consumeObstacle(slotId: Int, row: Int, col: Int): Boolean {
+        if (isDestroyed || slotId !in slotStates.indices) return false
+        world.removeObstacle(row, col)
+        broadcast(EatObstacleResult(slotId, row, col))
+        return true
+    }
+
+    /** 同步真人受困上报（C→S op 154 `action = 2`），使服务端 Bot 能感知并救队友或补刀。 */
+    fun onHumanTrappedReport(slotId: Int, nowMs: Long = System.currentTimeMillis()) {
+        if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
+        val state = slotStates.getOrNull(slotId) ?: return
+        if (!state.hasSeat || !state.isAlive) return
+        state.isTrapped = true
+        state.trappedUntilMs = nowMs + BotBattleRunner.TRAPPED_TIMEOUT_MS
+    }
+
+    /** 同步真人脱困/被救上报（C→S op 154 `action = 3`）。 */
+    fun onHumanRescuedReport(slotId: Int) {
+        if (isDestroyed) return
+        val state = slotStates.getOrNull(slotId) ?: return
+        state.isTrapped = false
+        state.trappedUntilMs = 0L
+    }
+
+    /** 真人使用自救针脱困（C→S op 154 `action = 0`）：清状态并广播 S→C op 146 state=12。 */
+    fun onHumanSelfNeedle(slotId: Int) {
+        if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
+        val state = slotStates.getOrNull(slotId) ?: return
+        if (!state.hasSeat || !state.isAlive) return
+        state.isTrapped = false
+        state.trappedUntilMs = 0L
+        freeBomber(slotId)
     }
 
     fun hasActiveBombAt(row: Int, col: Int): Boolean = synchronized(bombs) {
@@ -1195,6 +1289,7 @@ class BattleSession(
                 gridCol = b.gridY,
                 power = b.power,
                 remainingMs = (b.expireAt - nowMs).coerceAtLeast(0L),
+                isRemote = b.isRemote,
             )
         }
     }
@@ -1207,8 +1302,7 @@ class BattleSession(
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return -1
         val state = slotStates.getOrNull(slotId) ?: return -1
         if (state.actor !is BattleActor.ServerBot || !state.isAlive || state.isTrapped) return -1
-        if (gridRow !in 0 until boardHeight || gridCol !in 0 until boardWidth) return -1
-        if (isCellBlocked(gridRow, gridCol)) return -1
+        if (!world.inBounds(gridRow, gridCol) || !world.isWalkable(gridRow, gridCol)) return -1
 
         val effectivePower = power.coerceIn(1, 15)
         val bombToken = synchronized(bombs) {
@@ -1377,8 +1471,11 @@ class BattleSession(
             .take(255)
         if (targets.isEmpty()) return
 
+        val now = System.currentTimeMillis()
         val drops = targets.map { (row, col) ->
-            ItemDropEntry(itemSeq = allocateDynamicItemSeq(), row = row, col = col)
+            val seq = allocateDynamicItemSeq()
+            world.addGroundItem(itemSeq = seq, row = row, col = col, itemType = itemId, nowMs = now)
+            ItemDropEntry(itemSeq = seq, row = row, col = col)
         }
         broadcast(
             DynamicItemDrop(
@@ -1512,8 +1609,7 @@ class BattleSession(
             val now = System.currentTimeMillis()
             matchStartTimeMs = now
             lastTickAtMs = now
-            val period = config.tickIntervalMs.coerceAtLeast(1L)
-            tickFuture = executor.scheduleAtFixedRate(::onTick, 0, period, TimeUnit.MILLISECONDS)
+            tickFuture = executor.scheduleAtFixedRate(::onTick, 0, BattleConfig.TICK_INTERVAL_MS, TimeUnit.MILLISECONDS)
         }
     }
 
@@ -1548,6 +1644,7 @@ class BattleSession(
 
     private fun clearSimulationState() {
         synchronized(bombs) { bombs.clear() }
+        world.clearDynamicState()
         nextScriptBombId = MAP_SCRIPT_BOMB_ID_FIRST
         nextMonsterBombId = MONSTER_BOMB_ID_FIRST
         resetDynamicItemSeq()

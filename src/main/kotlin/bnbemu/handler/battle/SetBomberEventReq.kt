@@ -63,6 +63,7 @@ val SetBomberEventReq = PKTHandler { c ->
     val bombFlags = Decode1
 
     val isLaunchedBomb = (bombFlags and bombFlagLaunched) != 0
+    val isRemoteBomb = (bombFlags and 0x40) != 0
     // 残包防御: 标志声明了扩展但字节不足时退回发射点, 不能越界读导致 exceptionCaught 断线。
     // 注意回显包仍按 isLaunchedBomb 补 3B (由 bombFlags 决定), 保证客户端读序始终对齐。
     val hasLandingData = isLaunchedBomb && readableBytes() >= 5
@@ -96,6 +97,7 @@ val SetBomberEventReq = PKTHandler { c ->
         bombId = bombToken,
         broadcastInitialState = false,
         power = (bombFlags and 0x0F).coerceAtLeast(1),
+        isRemote = isRemoteBomb,
     )
 
     val pkt = SetBomberEvent(
