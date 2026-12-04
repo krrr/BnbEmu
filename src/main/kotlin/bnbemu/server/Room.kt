@@ -493,10 +493,14 @@ class Room(
                 is SlotOccupant.ServerBot -> BattleActor.ServerBot(occ.profile.userId, occ.brainId)
                 is SlotOccupant.ClientAi -> BattleActor.ClientAi(occ.level)
             }
-            BattleSlotState(
+            val spawn = spawnPixels[idx]
+            BattleSlotInit(
                 slotId = idx,
                 actor = actor,
                 teamId = teamIdForSlot(idx),
+                bomberId = s.bomber.toInt(),
+                spawnPosX = spawn?.first ?: -1,
+                spawnPosY = spawn?.second ?: -1,
             )
         }
         val monsterStage = if (isMonsterMode) MapCatalog.monsterStageOf(loadedMapId) else null
@@ -525,11 +529,6 @@ class Room(
             onMatchFinished = { outcome -> settleMatch(outcome) },
             onReturnToRoom = { session -> backToRoomFromBattle(session) },
         ).also { session ->
-            for (idx in slots.indices) {
-                if (slots[idx].isOccupied) {
-                    session.world.initSlotStats(idx, slots[idx].bomber.toInt())
-                }
-            }
             if (monsterStage != null) {
                 session.monster = MonsterBattleController(
                     battle = session,

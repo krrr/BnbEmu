@@ -10,6 +10,7 @@ import bnbemu.handler.battle.SetBomberEventReq
 import bnbemu.domain.PlayerProfile
 import bnbemu.server.BattleSession
 import bnbemu.server.Room
+import bnbemu.server.SlotMatchState
 import bnbemu.service.PlayerService
 import io.netty.buffer.Unpooled
 import io.netty.channel.embedded.EmbeddedChannel
@@ -143,5 +144,53 @@ class BattleSessionLifecycleTest {
         ch.runScheduledPendingTasks()
         ch.runPendingTasks()
         assertTrue(ch.outboundMessages().isEmpty(), "销毁战斗后延时任务不得再向客户端发包")
+    }
+
+    @Test
+    fun `slotStates directly delegate to sim slots as single source of truth`() {
+        room.battleConfig.gameOverDelayMs = 0L
+        val battle = room.startGame()
+        val view0 = battle.slotState(0)!!
+        val sim0 = battle.sim.slots[0]
+        val view1 = battle.slotState(1)!!
+        val sim1 = battle.sim.slots[1]
+
+        // 1) 在线层写入无需 sync 即实时反映到 sim.slots
+        battle.onHumanUdpMove(slotId = 0, posX = 120, posY = 199, action = 22)
+        assertEquals(120, sim0.posX)
+        assertEquals(199, sim0.posY)
+        assertEquals(22, sim0.action)
+        assertEquals(sim0.gridRow, view0.gridX)
+        assertEquals(sim0.gridCol, view0.gridY)
+
+        battle.updateSlotGrid(slotId = 0, gridX = 5, gridY = 6)
+        assertEquals(5, sim0.gridRow)
+        assertEquals(6, sim0.gridCol)
+
+        battle.onHumanTrappedReport(slotId = 0, nowMs = 2_000L)
+        assertTrue(sim0.isTrapped)
+        assertEquals(7_000L, sim0.trappedUntilMs)
+
+        battle.onHumanRescuedReport(slotId = 0)
+        assertFalse(sim0.isTrapped)
+        assertEquals(0L, sim0.trappedUntilMs)
+
+        // 2) sim.slots 写入实时反映到 BattleSlotState，且死亡回调不会重入误吞广播与结算
+        assertTrue(battle.sim.trapActor(slotId = 1, x = 80, y = 119))
+        assertTrue(view1.isTrapped)
+        assertTrue(battle.sim.rescueActor(slotId = 1, saverSlotId = 0, x = 80, y = 119))
+        assertFalse(view1.isTrapped)
+
+        ch.outboundMessages().clear()
+        assertTrue(battle.sim.killActor(slotId = 1, killerSlotId = 0, sink = object : bnbemu.server.sim.BattleEventSink {
+            override fun onActorDied(slotId: Int, killerSlotId: Int) {
+                battle.onSimActorDied(slotId)
+            }
+        }))
+        assertFalse(sim1.isAlive)
+        assertEquals(SlotMatchState.DEAD, view1.matchState)
+        assertTrue(battle.gameOverSent, "sim.killActor 回调 onSimActorDied 必须正常广播并触发胜负结算")
+        val sentOps = ch.outboundMessages().map { OpcodeManager.getSendOp(it::class.java) }
+        assertTrue(159 in sentOps && 146 in sentOps, "必须发出 BomberDie(159) 与 BomberDeathList(146)")
     }
 }

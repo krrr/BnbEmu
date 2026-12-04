@@ -69,6 +69,18 @@ class RoomActorContractTest {
 
             // 跨线程直接调 BattleSession 写入口同样被拦截
             assertThrows(IllegalStateException::class.java) { battle.onBomberDie(0) }
+            assertThrows(IllegalStateException::class.java) { battle.onHumanUdpMove(0, 80, 119, 22) }
+            assertThrows(IllegalStateException::class.java) { battle.updateSlotGrid(0, 2, 2) }
+            assertThrows(IllegalStateException::class.java) { battle.onHumanTrappedReport(0) }
+            assertThrows(IllegalStateException::class.java) { battle.onHumanRescuedReport(0) }
+            assertThrows(IllegalStateException::class.java) { battle.onHumanSelfNeedle(0) }
+            assertThrows(IllegalStateException::class.java) { battle.onIntroFinished() }
+            assertThrows(IllegalStateException::class.java) { battle.onBoxDestroyed(1, 1) }
+            assertThrows(IllegalStateException::class.java) { battle.eatGroundItem(0, 1, 1, 0, 1) }
+            assertThrows(IllegalStateException::class.java) { battle.consumeObstacle(0, 1, 1) }
+            assertThrows(IllegalStateException::class.java) { battle.placeBotBomb(1, 1, 1) }
+            assertThrows(IllegalStateException::class.java) { battle.trapBotSlot(1, 80, 119) }
+            assertThrows(IllegalStateException::class.java) { battle.rescueBotSlot(1, 0, 80, 119) }
             assertThrows(IllegalStateException::class.java) { battle.destroy() }
 
             // 再次 post 仍在同一条 Actor 线程内串行执行并安全销毁

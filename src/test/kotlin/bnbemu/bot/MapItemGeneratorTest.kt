@@ -26,7 +26,7 @@ import bnbemu.packet.lobby.SESSION_TYPE_NORMAL
 import bnbemu.repository.InMemoryPlayerRepository
 import bnbemu.server.BattleActor
 import bnbemu.server.BattleSession
-import bnbemu.server.BattleSlotState
+import bnbemu.server.BattleSlotInit
 import bnbemu.server.BattleWorldState
 import bnbemu.server.MapItemGenerator
 import bnbemu.server.PrecomputedItemEntry
@@ -235,9 +235,9 @@ class MapItemGeneratorTest {
         }
         val slots = Array(8) { idx ->
             when (idx) {
-                0 -> BattleSlotState(0, BattleActor.ServerBot(900001, "test_headless_eat"), teamId = 0)
-                1 -> BattleSlotState(1, BattleActor.ServerBot(900002, "test_headless_eat"), teamId = 1)
-                else -> BattleSlotState(idx)
+                0 -> BattleSlotInit(0, BattleActor.ServerBot(900001, "test_headless_eat"), teamId = 0)
+                1 -> BattleSlotInit(1, BattleActor.ServerBot(900002, "test_headless_eat"), teamId = 1)
+                else -> BattleSlotInit(idx)
             }
         }
         val botSlot = 0

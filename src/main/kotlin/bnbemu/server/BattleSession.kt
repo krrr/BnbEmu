@@ -9,6 +9,7 @@ import bnbemu.server.sim.BattleSimulation
 import bnbemu.server.sim.SimBomb
 import bnbemu.server.sim.SimConfig
 import bnbemu.server.sim.SimSlotSpec
+import bnbemu.server.sim.SimSlotState
 import bnbemu.utils.debugMode
 import bnbemu.netty.ClientSocket
 import bnbemu.netty.PKT
@@ -102,26 +103,102 @@ sealed interface BattleActor {
 }
 
 /**
- * 单局战斗内单个槽位的运行时状态。
- * 开局从 [Room.slots] 拍下参战快照，随 [BattleSession] 销毁而释放。
+ * 单局战斗内单个槽位的不可变开局规格（由 [Room.startGame] 或测试构造并传入 [BattleSession]）。
+ *
+ * 开局一次性写入底层 [BattleSimulation.slots]，运行期统一经由 [BattleSlotState] 委托视图访问，
+ * 杜绝开局前“游离态”槽位对象与仿真内核双份状态漂移。
  */
-data class BattleSlotState(
+data class BattleSlotInit(
     val slotId: Int,
     val actor: BattleActor = BattleActor.None,
     /** 所属阵营编号（与 [actor] 正交：练习/激战 人类=0/AI=1，普通 PvP 按颜色或混战独立编号）。 */
     val teamId: Int = WINNER_TEAM_HUMAN,
-    var gridX: Int = 0,
-    var gridY: Int = 0,
-    var posX: Int = 0,
-    var posY: Int = 0,
-    var dir: Int = 0,
-    var isTrapped: Boolean = false,
-    var trappedUntilMs: Long = 0L,
-    var matchState: SlotMatchState = if (actor != BattleActor.None) SlotMatchState.ALIVE else SlotMatchState.OUT_OF_MATCH,
+    val bomberId: Int = 0,
+    val spawnPosX: Int = -1,
+    val spawnPosY: Int = -1,
 ) {
     val hasSeat: Boolean get() = actor != BattleActor.None
-    val isAlive: Boolean get() = matchState == SlotMatchState.ALIVE
-    val isInMatch: Boolean get() = matchState != SlotMatchState.OUT_OF_MATCH
+}
+
+/**
+ * 单局战斗内单个槽位的轻量委托视图（直接代理底层 [SimSlotState]，零同步拷贝）。
+ *
+ * - 不可脱离 [BattleSession] 独立构造，开局规格请使用 [BattleSlotInit]；
+ * - 物理位置、网格坐标、受困与存活状态唯一存储于 [BattleSimulation.slots]，
+ *   本类仅附加开局定格的在线控制者身份 [actor]。
+ */
+class BattleSlotState internal constructor(
+    val slotId: Int,
+    val actor: BattleActor,
+    private val simSlot: SimSlotState,
+) {
+    val teamId: Int
+        get() = simSlot.teamId
+
+    /** 网格行号（历史命名 `gridX = row`，直接代理 [SimSlotState.gridRow]）。 */
+    var gridX: Int
+        get() = simSlot.gridRow
+        set(value) { simSlot.gridRow = value }
+
+    /** 网格列号（历史命名 `gridY = col`，直接代理 [SimSlotState.gridCol]）。 */
+    var gridY: Int
+        get() = simSlot.gridCol
+        set(value) { simSlot.gridCol = value }
+
+    var posX: Int
+        get() = simSlot.posX
+        set(value) { simSlot.posX = value }
+
+    var posY: Int
+        get() = simSlot.posY
+        set(value) { simSlot.posY = value }
+
+    var dir: Int
+        get() = simSlot.action
+        set(value) { simSlot.action = value }
+
+    var isTrapped: Boolean
+        get() = simSlot.isTrapped
+        set(value) { simSlot.isTrapped = value }
+
+    var trappedUntilMs: Long
+        get() = simSlot.trappedUntilMs
+        set(value) { simSlot.trappedUntilMs = value }
+
+    var matchState: SlotMatchState
+        get() = when {
+            !simSlot.hasSeat -> SlotMatchState.OUT_OF_MATCH
+            simSlot.isAlive -> SlotMatchState.ALIVE
+            else -> SlotMatchState.DEAD
+        }
+        internal set(value) {
+            when (value) {
+                SlotMatchState.OUT_OF_MATCH -> {
+                    simSlot.hasSeat = false
+                    simSlot.isAlive = false
+                    simSlot.isTrapped = false
+                    simSlot.trappedUntilMs = 0L
+                }
+                SlotMatchState.ALIVE -> {
+                    simSlot.hasSeat = true
+                    simSlot.isAlive = true
+                }
+                SlotMatchState.DEAD -> {
+                    simSlot.isAlive = false
+                    simSlot.isTrapped = false
+                    simSlot.trappedUntilMs = 0L
+                }
+            }
+        }
+
+    val hasSeat: Boolean get() = simSlot.hasSeat
+    val isAlive: Boolean get() = simSlot.hasSeat && simSlot.isAlive
+    val isInMatch: Boolean get() = simSlot.hasSeat
+
+    override fun toString(): String =
+        "BattleSlotState(slotId=$slotId, actor=$actor, teamId=$teamId, " +
+            "grid=($gridX,$gridY), pos=($posX,$posY), dir=$dir, " +
+            "isTrapped=$isTrapped, matchState=$matchState)"
 }
 
 /**
@@ -148,7 +225,7 @@ class BattleSession(
     val randomSeed: Int = 0,
     val channelGrade: Int = 0,
     val isPracticeMode: Boolean = false,
-    initialSlots: Array<BattleSlotState> = Array(MAX_SESSION_SLOTS) { BattleSlotState(it) },
+    initialSlots: Array<BattleSlotInit> = Array(MAX_SESSION_SLOTS) { BattleSlotInit(it) },
     private val broadcastAll: (Array<out PKT>) -> Unit = {},
     private val clientsProvider: () -> Sequence<ClientSocket> = { emptySequence() },
     private val resultSlotsProvider: () -> List<GameResultSlotSnapshot>,
@@ -306,11 +383,24 @@ class BattleSession(
         val tiles = mapTemplate?.copyInitialTileGrid()
             ?: Array(width * height) { InitialCellTile.EMPTY }
         val specs = initialSlots.filter { it.hasSeat }.map { s ->
+            val isBot = s.actor is BattleActor.ServerBot
+            val hasExplicitSpawn = s.spawnPosX >= 0 && s.spawnPosY >= 0
             SimSlotSpec(
                 slotId = s.slotId,
                 teamId = s.teamId,
-                bomberId = 0,
-                isSimulated = s.actor is BattleActor.ServerBot,
+                bomberId = s.bomberId,
+                isSimulated = isBot,
+                // 显式给了真实出生点时直接灌入；未给时 Bot 回退默认出生格，真人/客户端 AI 保持 (0,0) 表示尚未上报位置
+                spawnPosX = when {
+                    hasExplicitSpawn -> s.spawnPosX
+                    isBot -> -1
+                    else -> 0
+                },
+                spawnPosY = when {
+                    hasExplicitSpawn -> s.spawnPosY
+                    isBot -> -1
+                    else -> 0
+                },
             )
         }
         reset(
@@ -331,8 +421,10 @@ class BattleSession(
     val isDestroyed: Boolean
         get() = phase == Phase.DESTROYED
 
+    /** 各槽位的轻量委托视图数组，运行时字段直接代理 [sim.slots]，无双份存储与双向同步。 */
     val slotStates: Array<BattleSlotState> = Array(MAX_SESSION_SLOTS) { idx ->
-        initialSlots.getOrNull(idx)?.copy() ?: BattleSlotState(idx)
+        val actor = initialSlots.getOrNull(idx)?.actor ?: BattleActor.None
+        BattleSlotState(slotId = idx, actor = actor, simSlot = sim.slots[idx])
     }
 
     val activeSlotCount: Int
@@ -387,11 +479,9 @@ class BattleSession(
     fun slotState(slotId: Int): BattleSlotState? = slotStates.getOrNull(slotId)
 
     fun updateSlotGrid(slotId: Int, gridX: Int, gridY: Int) {
+        assertInEventLoop()
         if (isDestroyed) return
-        slotStates.getOrNull(slotId)?.let {
-            it.gridX = gridX
-            it.gridY = gridY
-        }
+        sim.syncExternalGrid(slotId, row = gridX, col = gridY)
     }
 
     fun broadcast(vararg packets: PKT) {
@@ -738,15 +828,24 @@ class BattleSession(
         assertInEventLoop()
         if (monster?.isTransitioningOrLoading == true) return
         if (slotId !in slotStates.indices) return
-        val slot = slotStates[slotId]
         if (phase != Phase.RUNNING || resultDispatched) return
-        // 只有"参战且存活"的槽位才接受阵亡上报:
+        // 只有"参战且存活"的槽位才接受阵亡上报（由 sim.killActor 统一执行幂等守卫并置死、清受困）:
         //   · DEAD         → 重复上报 (CGameMsgCache 重发 / 抓包残流 / 连续两次 OnDie), 忽略
         //   · OUT_OF_MATCH → 空槽的错位/迟到上报, 忽略, 绝不能给没有 bomber 的槽位发 op 159
-        if (slot.matchState != SlotMatchState.ALIVE) return
-        slot.matchState = SlotMatchState.DEAD
-        slot.isTrapped = false
-        slot.trappedUntilMs = 0L
+        if (!sim.killActor(slotId, killerSlotId = -1, sink = null)) return
+        onSimActorDied(slotId)
+    }
+
+    /**
+     * 处理已由 [sim.killActor] 完成置死的槽位：广播阵亡包（op 159 + op 146 state=5）并触发胜负判定。
+     * 由外部死亡上报 [onBomberDie] 与 [BotBattleRunner] 仿真事件回调共用，避免回调重入命中存活守卫。
+     */
+    internal fun onSimActorDied(slotId: Int) {
+        assertInEventLoop()
+        if (isDestroyed || monster?.isTransitioningOrLoading == true) return
+        if (slotId !in slotStates.indices) return
+        if (phase != Phase.RUNNING || resultDispatched) return
+        val slot = slotStates[slotId]
 
         // 阵亡广播 = 两条包配合:
         //   1) S→C op159 BomberDie(slot) —— 客户端 0x0054C378: 置状态 17、清队伍桶、
@@ -940,6 +1039,7 @@ class BattleSession(
      * 前缀不能是 `/`，`/` 开头的整行会被客户端命令表吃掉，op 18 根本不会发出）。
      */
     fun debugBroadcastBomberDie(slotId: Int) {
+        assertInEventLoop()
         if (isDestroyed || slotId !in slotStates.indices) return
         Logger.debug("[BattleSession][debug] 手动广播 BomberDie slot=$slotId")
         broadcast(BomberDie(slotId))
@@ -959,6 +1059,7 @@ class BattleSession(
      * 调试入口：聊天框 `st <state> <slot> [x y]`（仅 debugMode）。**没有自动调用点**。
      */
     fun setBomberState(slotId: Int, state: Int, x: Int = 0, y: Int = 0, saverSlot: Int = -1) {
+        assertInEventLoop()
         if (isDestroyed || slotId !in slotStates.indices) return
         if (!slotStates[slotId].hasSeat) return
         broadcast(SetBomberState(slotId, state, x, y, saverSlot))
@@ -981,6 +1082,7 @@ class BattleSession(
      * @return 是否真的发出了包
      */
     fun trapBomber(slotId: Int, x: Int = -1, y: Int = -1): Boolean {
+        assertInEventLoop()
         if (isDestroyed || slotId !in slotStates.indices) return false
         val slot = slotStates[slotId]
         if (!slot.hasSeat) return false
@@ -1001,6 +1103,7 @@ class BattleSession(
      * @return 是否真的发出了包
      */
     fun freeBomber(slotId: Int, saverSlot: Int = -1, x: Int = -1, y: Int = -1): Boolean {
+        assertInEventLoop()
         if (isDestroyed || slotId !in slotStates.indices) return false
         val slot = slotStates[slotId]
         if (!slot.hasSeat) return false
@@ -1029,6 +1132,7 @@ class BattleSession(
      * 调试入口：聊天框 `!kill <slot>[ <slot>...]`（仅 debugMode）。**没有自动调用点**。
      */
     fun broadcastDeathList(slotIds: List<Int>, debug: Boolean = false) {
+        assertInEventLoop()
         if (isDestroyed) return
         val valid = slotIds.filter { it in slotStates.indices && slotStates[it].hasSeat }
         if (valid.isEmpty()) return
@@ -1055,10 +1159,7 @@ class BattleSession(
         assertInEventLoop()
         if (isDestroyed || slotId !in slotStates.indices) return false
         if (phase != Phase.RUNNING || gameOverSent) return false   // 已经结算, 复活没有意义
-        val slot = slotStates[slotId]
-        if (!slot.hasSeat) return false                            // 空槽没有 bomber 可复活
-        if (slot.matchState != SlotMatchState.DEAD) return false
-        slot.matchState = SlotMatchState.ALIVE
+        if (!sim.reviveActor(slotId)) return false                 // 空槽或存活槽无法复活
         broadcast(ReviveBomber(slotId))
         Logger.info("[BattleSession] ReviveBomber slot=$slotId")
         return true
@@ -1151,6 +1252,7 @@ class BattleSession(
 
     /** 客户端开局出场动画 (CA.exe action=24) 播完并切入待机态 (action=15) 时上报 C→S op 172。 */
     fun onIntroFinished() {
+        assertInEventLoop()
         if (isDestroyed || phase != Phase.RUNNING) return
         botRunner?.unlockIntro(reason = "op172")
     }
@@ -1162,22 +1264,19 @@ class BattleSession(
     }
 
     /**
-     * 更新真人槽位在网络层的最新位置快照。
-     * 此处不直接写 [sim]，而由仿真 tick 起始的 [syncSimFromSession] 批量同步，以解耦异步网络 I/O 与单线程无锁物理内核。
+     * 更新真人槽位的最新位置快照（经由 `room.post` 串行运行在所属 EventLoop 内，直接写入 [sim] 唯一槽位存储）。
      */
     fun onHumanUdpMove(slotId: Int, posX: Int, posY: Int, action: Int) {
+        assertInEventLoop()
         if (isDestroyed || phase != Phase.RUNNING) return
         val state = slotStates.getOrNull(slotId) ?: return
         if (state.actor !is BattleActor.Human) return
-        state.posX = posX
-        state.posY = posY
-        state.dir = action
-        state.gridX = ((posY - 19) / BotBattleRunner.CELL_PX).coerceIn(0, boardHeight - 1)
-        state.gridY = ((posX + 20) / BotBattleRunner.CELL_PX).coerceIn(0, boardWidth - 1)
+        sim.syncExternalPose(slotId, posX = posX, posY = posY, action = action)
     }
 
     /** 客户端上报 op 126 炸毁方块时清除对应障碍格。 */
     fun onBoxDestroyed(row: Int, col: Int) {
+        assertInEventLoop()
         if (isDestroyed) return
         world.onBoxDestroyed(row, col)
     }
@@ -1194,6 +1293,7 @@ class BattleSession(
         flag: Int,
         nowMs: Long = nowMs(),
     ) {
+        assertInEventLoop()
         if (isDestroyed) return
         when (flag) {
             0 -> {
@@ -1219,6 +1319,7 @@ class BattleSession(
         itemSeq: Int,
         itemType: Int,
     ): Boolean {
+        assertInEventLoop()
         if (isDestroyed || slotId !in slotStates.indices) return false
         val removed = world.removeGroundItemAt(row, col, itemSeq = itemSeq)
         val effectiveType = when {
@@ -1236,6 +1337,7 @@ class BattleSession(
 
     /** 统一踩地面障碍物入口（真人 C→S op 111 与服务端 Bot 共用）：清障碍并广播 S→C op 144。 */
     fun consumeObstacle(slotId: Int, row: Int, col: Int): Boolean {
+        assertInEventLoop()
         if (isDestroyed || slotId !in slotStates.indices) return false
         world.removeObstacle(row, col)
         broadcast(EatObstacleResult(slotId, row, col))
@@ -1244,6 +1346,7 @@ class BattleSession(
 
     /** 同步真人受困上报（C→S op 154 `action = 2`），使服务端 Bot 能感知并救队友或补刀。 */
     fun onHumanTrappedReport(slotId: Int, nowMs: Long = nowMs()) {
+        assertInEventLoop()
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
         val state = slotStates.getOrNull(slotId) ?: return
         if (!state.hasSeat || !state.isAlive) return
@@ -1253,6 +1356,7 @@ class BattleSession(
 
     /** 同步真人脱困/被救上报（C→S op 154 `action = 3`）。 */
     fun onHumanRescuedReport(slotId: Int) {
+        assertInEventLoop()
         if (isDestroyed) return
         val state = slotStates.getOrNull(slotId) ?: return
         state.isTrapped = false
@@ -1261,6 +1365,7 @@ class BattleSession(
 
     /** 真人使用自救针脱困（C→S op 154 `action = 0`）：清状态并广播 S→C op 146 state=12。 */
     fun onHumanSelfNeedle(slotId: Int) {
+        assertInEventLoop()
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
         val state = slotStates.getOrNull(slotId) ?: return
         if (!state.hasSeat || !state.isAlive) return
@@ -1273,42 +1378,9 @@ class BattleSession(
 
     fun activeBombCountForSlot(slotId: Int): Int = sim.activeBombCountForSlot(slotId)
 
-    /** 将在线 [slotStates] 快照同步到 [sim]（水泡已唯一归属 [sim]，无需拷贝）。 */
-    internal fun syncSimFromSession(nowMs: Long, elapsedMs: Long) {
-        sim.syncClock(nowMs)
-        sim.setElapsedMs(elapsedMs)
-        for (i in slotStates.indices) {
-            val src = slotStates[i]
-            val dst = sim.slots[i]
-            dst.hasSeat = src.hasSeat
-            dst.isSimulated = src.actor is BattleActor.ServerBot
-            dst.teamId = src.teamId
-            dst.isAlive = src.isAlive
-            dst.isTrapped = src.isTrapped
-            dst.trappedUntilMs = src.trappedUntilMs
-            dst.posX = src.posX
-            dst.posY = src.posY
-            dst.gridRow = src.gridX
-            dst.gridCol = src.gridY
-            dst.action = src.dir
-        }
-    }
-
-    /** 将 [sim] 中单个槽位的位移/受困状态回写至在线 [slotStates]。 */
-    internal fun syncSlotFromSim(slotId: Int) {
-        val src = sim.slot(slotId) ?: return
-        val dst = slotStates.getOrNull(slotId) ?: return
-        dst.posX = src.posX
-        dst.posY = src.posY
-        dst.gridX = src.gridRow
-        dst.gridY = src.gridCol
-        dst.dir = src.action
-        dst.isTrapped = src.isTrapped
-        dst.trappedUntilMs = src.trappedUntilMs
-    }
-
     /** 广播服务端 Bot 放泡的 S→C op 139 [SetBomberEvent]（水泡实体已直接登记于 [sim]）。 */
     internal fun broadcastBotBombPlaced(slotId: Int, bombToken: Int, gridRow: Int, gridCol: Int, power: Int) {
+        assertInEventLoop()
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
         val effectivePower = power.coerceIn(1, 15)
         broadcast(
@@ -1335,18 +1407,13 @@ class BattleSession(
         power: Int = 1,
         nowMs: Long = nowMs(),
     ): Int {
+        assertInEventLoop()
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return -1
         val state = slotStates.getOrNull(slotId) ?: return -1
         if (state.actor !is BattleActor.ServerBot || !state.isAlive || state.isTrapped) return -1
 
         val effectivePower = power.coerceIn(1, 15)
         sim.syncClock(nowMs)
-        sim.slot(slotId)?.let { s ->
-            s.hasSeat = state.hasSeat
-            s.isSimulated = true
-            s.isAlive = state.isAlive
-            s.isTrapped = state.isTrapped
-        }
         val bombToken = sim.placeBotBomb(
             slotId = slotId,
             row = gridRow,
@@ -1361,21 +1428,18 @@ class BattleSession(
 
     /** 将服务端 Bot 置入被水泡困住态并广播 S→C op 146 state=2。 */
     fun trapBotSlot(slotId: Int, x: Int, y: Int, nowMs: Long = nowMs()): Boolean {
+        assertInEventLoop()
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return false
-        val state = slotStates.getOrNull(slotId) ?: return false
-        if (!state.hasSeat || !state.isAlive || state.isTrapped) return false
-        state.isTrapped = true
-        state.trappedUntilMs = nowMs + BotBattleRunner.TRAPPED_TIMEOUT_MS
+        sim.syncClock(nowMs)
+        if (!sim.trapActor(slotId, x = x, y = y, sink = null)) return false
         return trapBomber(slotId, x, y)
     }
 
     /** 友方碰触救起受困服务端 Bot 并广播 S→C op 146 state=3。 */
     fun rescueBotSlot(slotId: Int, saverSlot: Int, x: Int, y: Int): Boolean {
+        assertInEventLoop()
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return false
-        val state = slotStates.getOrNull(slotId) ?: return false
-        if (!state.hasSeat || !state.isAlive || !state.isTrapped) return false
-        state.isTrapped = false
-        state.trappedUntilMs = 0L
+        if (!sim.rescueActor(slotId, saverSlotId = saverSlot, x = x, y = y, sink = null)) return false
         return freeBomber(slotId, saverSlot = saverSlot, x = x, y = y)
     }
 
@@ -1420,6 +1484,7 @@ class BattleSession(
         initialState: Int,
         cells: List<Pair<Int, Int>>,
     ) {
+        assertInEventLoop()
         if (isDestroyed) return
         if (clientsProvider().none { it === client }) return
         val template = MapCatalog.of(mapId)

@@ -48,7 +48,6 @@ class BotBattleRunner(
 
     private val onlineEventSink = object : BattleEventSink {
         override fun onActorMoved(slotId: Int, posX: Int, posY: Int, action: Int) {
-            battle.syncSlotFromSim(slotId)
             val bot = bots[slotId] ?: return
             val seq = bot.udpSeq
             bot.udpSeq = (bot.udpSeq + 1) and 0xFF
@@ -68,17 +67,16 @@ class BotBattleRunner(
         }
 
         override fun onActorTrapped(slotId: Int, posX: Int, posY: Int, attackerSlotId: Int) {
-            battle.syncSlotFromSim(slotId)
             battle.trapBomber(slotId, posX, posY)
         }
 
         override fun onActorRescued(slotId: Int, saverSlotId: Int, posX: Int, posY: Int) {
-            battle.syncSlotFromSim(slotId)
             battle.freeBomber(slotId, saverSlot = saverSlotId, x = posX, y = posY)
         }
 
         override fun onActorDied(slotId: Int, killerSlotId: Int) {
-            battle.onBomberDie(slotId)
+            // sim.killActor 已完成存活校验与状态置死，直接走协议广播与胜负结算，避免回调重入命中存活守卫
+            battle.onSimActorDied(slotId)
         }
     }
 
@@ -92,31 +90,30 @@ class BotBattleRunner(
         val sim = battle.sim
         sim.syncClock(nowMs, resetElapsed = true)
 
-        // 先为所有有真实出生点的槽位写入开局坐标（真人玩家在收到首帧 UDP 前也能有准确出生坐标）
+        // 若调用方通过 spawnPixels 显式覆盖出生坐标（如真实开局或单测自定义点位），直接写入 sim 唯一槽位存储
         battle.slotStates.forEach { state ->
             val spawn = spawnPixels[state.slotId] ?: return@forEach
-            if (state.hasSeat && state.posX == 0 && state.posY == 0) {
-                state.posX = spawn.first
-                state.posY = spawn.second
-                state.gridX = SimConfig.pixelToGridRow(spawn.second, rows)
-                state.gridY = SimConfig.pixelToGridCol(spawn.first, cols)
+            if (state.hasSeat) {
+                sim.slot(state.slotId)?.let { simSlot ->
+                    simSlot.posX = spawn.first
+                    simSlot.posY = spawn.second
+                    simSlot.gridRow = SimConfig.pixelToGridRow(spawn.second, rows)
+                    simSlot.gridCol = SimConfig.pixelToGridCol(spawn.first, cols)
+                }
             }
         }
 
         battle.slotStates.forEach { state ->
             val actor = state.actor as? BattleActor.ServerBot ?: return@forEach
-            val (startX, startY) = spawnPixels[state.slotId] ?: SimConfig.defaultSpawnPixel(state.slotId)
             val brain = brainFactory(actor.brainId).also { it.reset() }
-            state.posX = startX
-            state.posY = startY
-            state.gridX = SimConfig.pixelToGridRow(startY, rows)
-            state.gridY = SimConfig.pixelToGridCol(startX, cols)
-
             sim.slot(state.slotId)?.let { simSlot ->
-                simSlot.posX = startX
-                simSlot.posY = startY
-                simSlot.gridRow = state.gridX
-                simSlot.gridCol = state.gridY
+                if (state.slotId !in spawnPixels && simSlot.posX == 0 && simSlot.posY == 0) {
+                    val (startX, startY) = SimConfig.defaultSpawnPixel(state.slotId)
+                    simSlot.posX = startX
+                    simSlot.posY = startY
+                    simSlot.gridRow = SimConfig.pixelToGridRow(startY, rows)
+                    simSlot.gridCol = SimConfig.pixelToGridCol(startX, cols)
+                }
                 simSlot.lastMoveDir = BotMoveDirection.DOWN
                 simSlot.moveRemainderMilliPx = 0L
                 simSlot.lastBombAtMs = nowMs - sim.config.minBombCooldownMs
@@ -187,13 +184,16 @@ class BotBattleRunner(
         val clampedDt = dtMs.coerceIn(1L, 200L)
         val sim = battle.sim
 
-        battle.syncSimFromSession(nowMs, elapsedMs)
+        sim.syncClock(nowMs)
+        sim.setElapsedMs(elapsedMs)
 
         // 1) 受困态救援 / 补刀 / 超时死亡 + 水柱命中判定（统一走 BattleSimulation）
         sim.stepTrappedAndFlamePhase(onlineEventSink)
+        if (battle.isDestroyed || battle.gameOverSent) return
 
         // 2) 为全部存活未受困 Bot 执行决策与单步物理/交互
         for (bot in bots.values) {
+            if (battle.isDestroyed || battle.gameOverSent) break
             val state = battle.slotState(bot.slotId) ?: continue
             if (state.matchState != SlotMatchState.ALIVE) continue
 
