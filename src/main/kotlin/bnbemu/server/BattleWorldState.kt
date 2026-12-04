@@ -191,21 +191,17 @@ class BattleWorldState internal constructor(
     }
 
     fun removeGroundItemAt(row: Int, col: Int, itemSeq: Int? = null): GroundItem? {
-        if (itemSeq != null) {
-            removeGroundItem(itemSeq)?.let { return it }
-        }
         if (!board.inBounds(row, col)) return null
         val seq = board.itemSeqAt(row, col)
-        if (seq < 0) return null
-        val type = board.itemTypeAt(row, col)
         val spawned = board.itemSpawnedAt(row, col)
-        board.removeGroundItemAtIndex(board.cellIndex(row, col))
+        val removedType = board.removeGroundItemAt(row, col, itemSeq)
+        if (removedType == -2) return null
         return GroundItem(
             itemSeq = seq,
             row = row,
             col = col,
-            itemType = type,
-            category = BattleAttrCatalog.itemCategory(type),
+            itemType = removedType,
+            category = BattleAttrCatalog.itemCategory(removedType),
             spawnedAtMs = spawned,
         )
     }

@@ -156,4 +156,45 @@ class BattleWorldStateTest {
         assertEquals(7, maxed.bombPower)
         assertEquals(7, maxed.speedLevel)
     }
+
+    @Test
+    fun `ground items match client single-slot, 139 protection, seq uniqueness, and exact seq removal`() {
+        val world = buildWorld { g ->
+            g[4 * 7 + 2] = InitialCellTile(TileKind.MOVABLE_BOX, 1)
+        }
+
+        // 1) 普通道具同格覆盖，旧 seq 被新 seq 顶掉后，用旧 seq 拾取不得误删同格新道具
+        assertNotNull(world.addGroundItem(itemSeq = 10, row = 3, col = 3, itemType = 0, nowMs = 1_000L))
+        assertNotNull(world.addGroundItem(itemSeq = 11, row = 3, col = 3, itemType = 1, nowMs = 2_000L))
+        assertEquals(11, world.groundItemAt(3, 3)?.itemSeq)
+        assertNull(world.removeGroundItemAt(3, 3, itemSeq = 10), "旧 itemSeq 已失效时不得退回误删同格新道具")
+        assertEquals(11, world.groundItemAt(3, 3)?.itemSeq)
+        assertEquals(1, world.removeGroundItemAt(3, 3, itemSeq = 11)?.itemType)
+        assertNull(world.groundItemAt(3, 3))
+
+        // 2) 未指定 itemSeq 时按格删除仍可清掉该格道具
+        assertNotNull(world.addGroundItem(itemSeq = 12, row = 3, col = 3, itemType = 2, nowMs = 2_500L))
+        assertEquals(12, world.removeGroundItemAt(3, 3, itemSeq = null)?.itemSeq)
+        assertNull(world.groundItemAt(3, 3))
+
+        // 3) 同一 itemSeq 加到不同格时应移动而非生成两份
+        assertNotNull(world.addGroundItem(itemSeq = 20, row = 1, col = 1, itemType = 1, nowMs = 3_000L))
+        assertNotNull(world.addGroundItem(itemSeq = 20, row = 5, col = 5, itemType = 1, nowMs = 4_000L))
+        assertNull(world.groundItemAt(1, 1))
+        assertEquals(20, world.groundItemAt(5, 5)?.itemSeq)
+        assertEquals(1, world.snapshotGroundItems().size)
+
+        // 4) 对齐 sub_4716A5: 格上已有 itemType=139 时拒绝覆盖，且不移动原格中的其他 itemSeq
+        assertNotNull(world.addGroundItem(itemSeq = 30, row = 2, col = 2, itemType = SimBoard.UNOVERRIDABLE_ITEM_TYPE, nowMs = 5_000L))
+        assertNull(world.addGroundItem(itemSeq = 20, row = 2, col = 2, itemType = 1, nowMs = 6_000L))
+        assertEquals(30, world.groundItemAt(2, 2)?.itemSeq)
+        assertEquals(SimBoard.UNOVERRIDABLE_ITEM_TYPE, world.groundItemAt(2, 2)?.itemType)
+        assertEquals(20, world.groundItemAt(5, 5)?.itemSeq, "目标格被 139 拒绝时，原 itemSeq=20 不得从旧格被移除")
+
+        // 5) 推可移动箱覆盖目标格时同步销毁该格地面道具
+        assertNotNull(world.addGroundItem(itemSeq = 40, row = 4, col = 3, itemType = 0, nowMs = 7_000L))
+        world.onBoxMoved(fromRow = 4, fromCol = 2, toRow = 4, toCol = 3)
+        assertNull(world.groundItemAt(4, 3))
+        assertNull(world.removeGroundItem(40))
+    }
 }

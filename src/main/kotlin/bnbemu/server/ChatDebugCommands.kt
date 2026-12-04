@@ -372,6 +372,7 @@ object ChatDebugCommands {
         }
 
         val itemSeq = b.allocateDynamicItemSeq()
+        b.world.addGroundItem(itemSeq = itemSeq, row = row, col = col, itemType = itemType, nowMs = b.nowMs())
         // 起飞像素 = 该格中心（x = 40*col + 20，y = 40*row + 39），抛物线极短，视觉上就是"脚下冒出"
         b.broadcast(
             DynamicItemDrop(

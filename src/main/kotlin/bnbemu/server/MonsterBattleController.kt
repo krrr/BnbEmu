@@ -740,6 +740,7 @@ class MonsterBattleController(
         if (battle.isDestroyed || battle.gameOverSent || transitionPending || boardLoadPending || !controlGranted) return
         if (!validCell(col, row)) return
         val itemSeq = battle.allocateDynamicItemSeq()
+        battle.world.addGroundItem(itemSeq = itemSeq, row = row, col = col, itemType = itemType, nowMs = battle.nowMs())
         battle.broadcast(MonsterDropItem(itemSeq = itemSeq, itemType = itemType, row = row, col = col))
     }
 

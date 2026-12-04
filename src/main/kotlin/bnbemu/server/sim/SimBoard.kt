@@ -99,13 +99,10 @@ class SimBoard(
 
         for (entry in precomputedItems.initialGroundItems) {
             if (entry.itemSeq >= 0 && inBounds(entry.row, entry.col)) {
-                placeGroundItemAtCell(
-                    idx = cellIndex(entry.row, entry.col),
-                    itemSeq = entry.itemSeq,
-                    itemType = entry.itemType,
-                    spawnedAtMs = 0L,
-                )
-                markRevealed(entry.itemSeq)
+                val idx = cellIndex(entry.row, entry.col)
+                if (placeGroundItemAtCell(idx, entry.itemSeq, entry.itemType, 0L)) {
+                    markRevealed(entry.itemSeq)
+                }
             }
         }
     }
@@ -158,6 +155,7 @@ class SimBoard(
         if (!inBounds(fromRow, fromCol) || !inBounds(toRow, toCol)) return
         val srcIdx = cellIndex(fromRow, fromCol)
         val dstIdx = cellIndex(toRow, toCol)
+        if (srcIdx == dstIdx) return
         val movedHp = tileHp[srcIdx].toInt().let { if (it > 0) it else 1 }.toByte()
         val movedBlockId = blockTileId[srcIdx]
         val movedSeq = hiddenItemSeq[srcIdx]
@@ -167,6 +165,11 @@ class SimBoard(
         blockTileId[srcIdx] = -1
         hiddenItemSeq[srcIdx] = -1
         hiddenItemType[srcIdx] = -1
+
+        // 对齐客户端 CA.exe 0x00565110: 推箱盖住目标格时同步销毁该格原地面道具
+        if (itemSeqAtCell[dstIdx] >= 0) {
+            removeGroundItemAtIndex(dstIdx)
+        }
 
         tileKindOrd[dstIdx] = TILE_MOVABLE_BOX_ORD
         tileHp[dstIdx] = movedHp
@@ -304,7 +307,7 @@ class SimBoard(
 
         var revealedSeq = -1
         var revealedType = -1
-        if (seq >= 0 && type >= 0 && markRevealed(seq)) {
+        if (seq >= 0 && type >= 0 && canPlaceGroundItemAtCell(idx) && markRevealed(seq)) {
             placeGroundItemAtCell(idx, seq, type, nowMs)
             revealedSeq = seq
             revealedType = type
@@ -417,16 +420,18 @@ class SimBoard(
     fun addGroundItem(itemSeq: Int, row: Int, col: Int, itemType: Int, nowMs: Long): Boolean {
         if (itemSeq < 0 || !inBounds(row, col)) return false
         val idx = cellIndex(row, col)
-        placeGroundItemAtCell(idx, itemSeq, itemType, nowMs)
+        if (!placeGroundItemAtCell(idx, itemSeq, itemType, nowMs)) return false
         markRevealed(itemSeq)
         return true
     }
 
     fun onClientReportedGroundItem(itemSeq: Int, row: Int, col: Int, nowMs: Long): Int {
         if (itemSeq !in 0 until 0xFFFF || !inBounds(row, col)) return -2
+        val idx = cellIndex(row, col)
+        if (!canPlaceGroundItemAtCell(idx)) return -2
         if (!markRevealed(itemSeq)) return -2
         val resolvedType = resolvePrecomputedItemType(itemSeq)
-        placeGroundItemAtCell(cellIndex(row, col), itemSeq, resolvedType, nowMs)
+        placeGroundItemAtCell(idx, itemSeq, resolvedType, nowMs)
         return resolvedType
     }
 
@@ -489,21 +494,19 @@ class SimBoard(
         return -2
     }
 
-    /** 按坐标（优先匹配 itemSeq）移除地面道具，返回其 `itemType`（未命中返回 `-2`，未知类型返回 `-1`）。 */
+    /**
+     * 移除地面道具，返回其 `itemType`（未命中返回 `-2`，未知类型返回 `-1`）：
+     * - 若指定了非负 `itemSeq`，仅当 `(row, col)` 当前存放的正是该 `itemSeq` 时才移除
+     *   （对齐客户端 `S2C_Op143_EatItemResult` `0x0054BE87` / `0x0055DF75`：按 `itemSeq` 与坐标双匹配，
+     *   不因旧 `itemSeq` 失效而回退误删同格新道具）；
+     * - 若未指定 `itemSeq`（`null` 或 `< 0`），按 `(row, col)` 移除该格当前道具。
+     */
     fun removeGroundItemAt(row: Int, col: Int, itemSeq: Int? = null): Int {
-        if (itemSeq != null && itemSeq >= 0) {
-            for (i in 0 until activeItemCount) {
-                val idx = activeItemCells[i]
-                if (itemSeqAtCell[idx] == itemSeq) {
-                    val type = itemTypeAtCell[idx]
-                    removeGroundItemAtIndex(idx)
-                    return type
-                }
-            }
-        }
         if (!inBounds(row, col)) return -2
         val idx = cellIndex(row, col)
-        if (itemSeqAtCell[idx] < 0) return -2
+        val curSeq = itemSeqAtCell[idx]
+        if (curSeq < 0) return -2
+        if (itemSeq != null && itemSeq >= 0 && curSeq != itemSeq) return -2
         val type = itemTypeAtCell[idx]
         removeGroundItemAtIndex(idx)
         return type
@@ -524,7 +527,16 @@ class SimBoard(
         itemSpawnedAtCell[idx] = 0L
     }
 
-    private fun placeGroundItemAtCell(idx: Int, itemSeq: Int, itemType: Int, spawnedAtMs: Long) {
+    /** 对齐客户端 `sub_4716A5` (`0x004716A5`)：若格上已有 `itemType == 139` 特殊道具则拒绝覆盖。 */
+    private fun canPlaceGroundItemAtCell(idx: Int): Boolean =
+        !(itemSeqAtCell[idx] >= 0 && itemTypeAtCell[idx] == UNOVERRIDABLE_ITEM_TYPE)
+
+    private fun placeGroundItemAtCell(idx: Int, itemSeq: Int, itemType: Int, spawnedAtMs: Long): Boolean {
+        if (!canPlaceGroundItemAtCell(idx)) return false
+        // 对齐客户端 CItemMan 单槽网格映射：同一 itemSeq 写入新格时，先移除它在旧格的记录，防止全盘出现两份
+        if (itemSeqAtCell[idx] != itemSeq) {
+            removeGroundItemBySeq(itemSeq)
+        }
         if (activeItemPosInList[idx] < 0) {
             activeItemPosInList[idx] = activeItemCount
             activeItemCells[activeItemCount++] = idx
@@ -532,6 +544,7 @@ class SimBoard(
         itemSeqAtCell[idx] = itemSeq
         itemTypeAtCell[idx] = itemType
         itemSpawnedAtCell[idx] = spawnedAtMs
+        return true
     }
 
     fun setObstacle(row: Int, col: Int, obstacleType: Int) {
@@ -580,6 +593,8 @@ class SimBoard(
         const val DANGER_SAFE = -1
         const val DEFAULT_FLAME_WINDOW_MS = 570L
         const val REMOTE_BOMB_ASSUMED_DANGER_MS = 500L
+        /** 客户端 `sub_4716A5` (`0x004716A5`) 禁止被新地面道具覆盖的特殊道具类型 ID。 */
+        const val UNOVERRIDABLE_ITEM_TYPE = 139
         private const val SEQ_FAST_LIMIT = 1024
         private const val MAX_DANGER_BOMBS = 64
 
