@@ -21,18 +21,21 @@ import org.junit.jupiter.api.Test
 
 class DartDetonationTest {
 
+    private lateinit var ch: EmbeddedChannel
     private lateinit var room: Room
     private lateinit var battle: BattleSession
 
     @BeforeEach
     fun setUp() {
-        room = Room.enter(Room())
+        ch = EmbeddedChannel()
+        room = Room.enter(Room(executor = ch.eventLoop()))
         battle = room.startGame()
     }
 
     @AfterEach
     fun tearDown() {
         Room.leave()
+        ch.finish()
     }
 
     private fun addBomb(
@@ -99,14 +102,8 @@ class DartDetonationTest {
         return ByteArray(buf.readableBytes()).also { buf.readBytes(it) }
     }
 
-    private fun awaitBomb(targetBattle: BattleSession, bombId: Int): SimBomb {
-        val deadline = System.nanoTime() + 1_000_000_000L
-        while (System.nanoTime() < deadline) {
-            targetBattle.getBomb(bombId)?.let { return it }
-            Thread.sleep(5)
-        }
-        error("BattleSession.addBomb 注册未生效: bombId=$bombId")
-    }
+    private fun awaitBomb(targetBattle: BattleSession, bombId: Int): SimBomb =
+        targetBattle.getBomb(bombId) ?: error("BattleSession.addBomb 注册未生效: bombId=$bombId")
 
     @Test
     fun hitDetonatesBombAndRemovesIt() {
@@ -173,16 +170,18 @@ class DartDetonationTest {
         block: (ClientSocket, EmbeddedChannel, BattleSession) -> Unit,
     ) {
         val cs = ClientSocket()
-        val ch = EmbeddedChannel(cs)
+        val clientCh = EmbeddedChannel(cs)
         try {
+            room = Room.enter(Room(executor = clientCh.eventLoop()))
             val tester = PlayerService.registerProfile(PlayerProfile(userId = 1, username = "tester", charName = "tester"))
             room.slots[0].assignHuman(tester.userId, cs)
             room.battleConfig.launchedBombActivationDelayMs = activationDelayMs
             val activeBattle = room.startGame()
-            ch.outboundMessages().clear()
-            block(cs, ch, activeBattle)
+            clientCh.outboundMessages().clear()
+            block(cs, clientCh, activeBattle)
         } finally {
-            ch.finish()
+            Room.leave()
+            clientCh.finish()
         }
     }
 

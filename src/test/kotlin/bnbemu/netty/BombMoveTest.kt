@@ -19,18 +19,21 @@ import org.junit.jupiter.api.Test
 
 class BombMoveTest {
 
+    private lateinit var roomCh: EmbeddedChannel
     private lateinit var room: Room
     private lateinit var battle: BattleSession
 
     @BeforeEach
     fun setUp() {
-        room = Room.enter(Room())
+        roomCh = EmbeddedChannel()
+        room = Room.enter(Room(executor = roomCh.eventLoop()))
         battle = room.startGame()
     }
 
     @AfterEach
     fun tearDown() {
         Room.leave()
+        roomCh.finish()
     }
 
     @Test

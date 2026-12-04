@@ -54,29 +54,21 @@ class MonsterBattleController(
     private val resolveHumanSlotProvider: (ClientSocket, Int) -> Int?,
     private val onBoardChanged: (MapRef) -> Unit,
 ) {
-    private val lock = Any()
-
-    @Volatile
     var currentMapId: Int = initialMapId
         private set
 
-    @Volatile
     var currentStage: MonsterStageSpec = initialStage
         private set
 
-    @Volatile
     var controlGranted: Boolean = false
         private set
 
-    @Volatile
     var transitionPending: Boolean = false
         private set
 
-    @Volatile
     var boardLoadPending: Boolean = false
         private set
 
-    @Volatile
     var boardStartSent: Boolean = false
         private set
 
@@ -106,14 +98,15 @@ class MonsterBattleController(
     }
 
     /** 生成并标记本关初始怪物的 `S→C op 178 MonsterControl` 授权包（幂等）。 */
-    fun grantInitialControlPackets(): List<PKT> = synchronized(lock) {
+    fun grantInitialControlPackets(): List<PKT> {
+        battle.assertInEventLoop()
         if (battle.isDestroyed || battle.gameOverSent || controlGranted) return emptyList()
         val controllerSlot = chiefSlotProvider()
         if (controllerSlot !in battle.slotStates.indices) return emptyList()
         controlGranted = true
         val count = currentStage.initialCount.coerceIn(0, MONSTER_OBJECT_CAPACITY)
         Logger.info("[Monster] 授予初始怪控权 map=${currentStage.mapName} slot=$controllerSlot initialCount=$count")
-        (0 until count).map { MonsterControl(it, controllerSlot) }
+        return (0 until count).map { MonsterControl(it, controllerSlot) }
     }
 
     /** 立即通过当前战斗会话广播初始怪控授权。 */
@@ -139,128 +132,120 @@ class MonsterBattleController(
         return (tpl?.width ?: 15) to (tpl?.height ?: 13)
     }
 
-    private fun acceptsEventContextLocked(objectId: Int): Boolean =
+    private fun acceptsEventContext(objectId: Int): Boolean =
         !battle.isDestroyed && !battle.gameOverSent && !transitionPending && !boardLoadPending &&
             controlGranted && objectId in 0 until MONSTER_OBJECT_CAPACITY && objectId !in releasedObjects
 
-    private fun acceptsEventLocked(objectId: Int): Boolean =
-        acceptsEventContextLocked(objectId) && objectId !in defeatedObjects
+    private fun acceptsEvent(objectId: Int): Boolean =
+        acceptsEventContext(objectId) && objectId !in defeatedObjects
 
-    private fun definitionOfLocked(objectId: Int): MonsterTemplate? =
+    private fun definitionOf(objectId: Int): MonsterTemplate? =
         spawnedObjects[objectId] ?: currentStage.monsters[objectId]
 
     /** C→S op 136 (`CNetObjectMan::RequestCreate`) → S→C op 177 (`MonsterCreate`)。 */
     fun onCreate(type: Int, encodedInit: ByteArray, ownerSlot: Int) {
-        val packet: PKT = synchronized(lock) {
-            if (battle.isDestroyed || battle.gameOverSent || transitionPending || boardLoadPending || !controlGranted) return
-            if (type !in 3..22 || encodedInit.size != 24 || !isHumanSlot(ownerSlot)) return
+        battle.assertInEventLoop()
+        if (battle.isDestroyed || battle.gameOverSent || transitionPending || boardLoadPending || !controlGranted) return
+        if (type !in 3..22 || encodedInit.size != 24 || !isHumanSlot(ownerSlot)) return
 
-            val isProjectile = type == 9
-            val id = (DYNAMIC_OBJECT_ID_START until MONSTER_OBJECT_CAPACITY).firstOrNull {
-                it !in spawnedObjects && it !in projectileObjects
-            } ?: return
+        val isProjectile = type == 9
+        val id = (DYNAMIC_OBJECT_ID_START until MONSTER_OBJECT_CAPACITY).firstOrNull {
+            it !in spawnedObjects && it !in projectileObjects
+        } ?: return
 
-            val definition = if (isProjectile) {
-                null
-            } else {
-                val scriptClass = ByteBuffer.wrap(encodedInit, 16, 4).int xor XOR_INT_MASK
-                currentStage.findByScriptClass(scriptClass) ?: return
-            }
-
-            // 复用网络对象 ID 时必须彻底清理上一代残留状态（防止无限刷新怪继承已死目标的通关标志）。
-            stageObjectives.remove(id)
-            releasedObjects.remove(id)
-            defeatedObjects.remove(id)
-            detonatedMissiles.remove(id)
-            frozenObjects.remove(id)
-            shrunkenObjects.remove(id)
-            angryBossObjects.remove(id)
-            lockedBossObjects.remove(id)
-            monsterHealth.remove(id)
-
-            if (isProjectile) {
-                projectileObjects.add(id)
-            } else {
-                val actor = checkNotNull(definition)
-                spawnedObjects[id] = actor.copy(id = id, initial = false)
-                if (!currentStage.hasBossObjective && actor.influencesClear) {
-                    stageObjectives.add(id)
-                }
-            }
-            if (debugMode) {
-                Logger.debug("[Monster] 动态创建 id=$id type=$type owner=$ownerSlot projectile=$isProjectile")
-            }
-            MonsterCreate(id, ownerSlot, type, encodedInit.copyOf())
+        val definition = if (isProjectile) {
+            null
+        } else {
+            val scriptClass = ByteBuffer.wrap(encodedInit, 16, 4).int xor XOR_INT_MASK
+            currentStage.findByScriptClass(scriptClass) ?: return
         }
-        battle.broadcast(packet)
+
+        // 复用网络对象 ID 时必须彻底清理上一代残留状态（防止无限刷新怪继承已死目标的通关标志）。
+        stageObjectives.remove(id)
+        releasedObjects.remove(id)
+        defeatedObjects.remove(id)
+        detonatedMissiles.remove(id)
+        frozenObjects.remove(id)
+        shrunkenObjects.remove(id)
+        angryBossObjects.remove(id)
+        lockedBossObjects.remove(id)
+        monsterHealth.remove(id)
+
+        if (isProjectile) {
+            projectileObjects.add(id)
+        } else {
+            val actor = checkNotNull(definition)
+            spawnedObjects[id] = actor.copy(id = id, initial = false)
+            if (!currentStage.hasBossObjective && actor.influencesClear) {
+                stageObjectives.add(id)
+            }
+        }
+        if (debugMode) {
+            Logger.debug("[Monster] 动态创建 id=$id type=$type owner=$ownerSlot projectile=$isProjectile")
+        }
+        battle.broadcast(MonsterCreate(id, ownerSlot, type, encodedInit.copyOf()))
     }
 
     /** C→S op 137 (`CNetObjectMan::RequestDestroy`) → S→C op 179 (`MonsterDespawn`) + 通关判定。 */
     fun onDestroy(objectId: Int, param: Int) {
-        val shouldCheckClear: Boolean
-        synchronized(lock) {
-            if (battle.isDestroyed || battle.gameOverSent || transitionPending || boardLoadPending || !controlGranted) return
-            if (objectId !in 0 until MONSTER_OBJECT_CAPACITY || !releasedObjects.add(objectId)) return
-            spawnedObjects.remove(objectId)
-            projectileObjects.remove(objectId)
-            shouldCheckClear = true
-        }
+        battle.assertInEventLoop()
+        if (battle.isDestroyed || battle.gameOverSent || transitionPending || boardLoadPending || !controlGranted) return
+        if (objectId !in 0 until MONSTER_OBJECT_CAPACITY || !releasedObjects.add(objectId)) return
+        spawnedObjects.remove(objectId)
+        projectileObjects.remove(objectId)
         battle.broadcast(MonsterDespawn(objectId, param))
-        if (shouldCheckClear) {
-            checkStageClear()
-        }
+        checkStageClear()
     }
 
     /** C→S op 114 (`MonsterDamageReq`)：扣血、Boss 狂暴/锁泡、冰怪两段击杀与自伤豁免。 */
     fun onDamage(objectId: Int, damage: Int, playerSlot: Int) {
+        battle.assertInEventLoop()
+        if (!acceptsEvent(objectId) || damage <= 0 || objectId in lockedBossObjects) return
+        if (playerSlot != SCRIPT_SELF_SLOT && !isHumanSlot(playerSlot)) return
+
+        val definition = definitionOf(objectId)
+        if (definition?.boss == true && playerSlot == SCRIPT_SELF_SLOT) return
+
+        val isIceMon = definition?.type.equals("iceMon", ignoreCase = true)
+        val scriptedIceDamage = playerSlot == SCRIPT_SELF_SLOT && isIceMon &&
+            definition != null && damage in 1..definition.maxSelfDamage
+
         val toSend = mutableListOf<PKT>()
         var checkClearAfter = false
-        synchronized(lock) {
-            if (!acceptsEventLocked(objectId) || damage <= 0 || objectId in lockedBossObjects) return
-            if (playerSlot != SCRIPT_SELF_SLOT && !isHumanSlot(playerSlot)) return
-
-            val definition = definitionOfLocked(objectId)
-            if (definition?.boss == true && playerSlot == SCRIPT_SELF_SLOT) return
-
-            val isIceMon = definition?.type.equals("iceMon", ignoreCase = true)
-            val scriptedIceDamage = playerSlot == SCRIPT_SELF_SLOT && isIceMon &&
-                definition != null && damage in 1..definition.maxSelfDamage
-
-            val wasFrozen = frozenObjects.remove(objectId)
-            var died = wasFrozen
-            if (!wasFrozen) {
-                if (definition == null || (isIceMon && !scriptedIceDamage)) return
-                val remaining = ((monsterHealth[objectId] ?: definition.hp) - damage).coerceAtLeast(0)
-                monsterHealth[objectId] = remaining
-                if (definition.boss || definition.type.equals("bossRobot", ignoreCase = true)) {
-                    toSend += MonsterHealth(objectId, remaining)
-                    if (remaining > 0 && definition.angerHp > 0 && remaining <= definition.angerHp &&
-                        angryBossObjects.add(objectId)
-                    ) {
-                        toSend += MonsterStageEvent(objectId, 0)
-                        Logger.info("[Monster] Boss 狂暴 id=$objectId hp=$remaining angerHp=${definition.angerHp}")
-                    }
-                }
-                if (remaining == 0) {
-                    if (definition.boss) {
-                        lockedBossObjects.add(objectId)
-                        toSend += MonsterBossLocked(objectId)
-                        Logger.info("[Monster] Boss 锁泡 id=$objectId slot=$playerSlot")
-                    } else {
-                        died = true
-                    }
+        val wasFrozen = frozenObjects.remove(objectId)
+        var died = wasFrozen
+        if (!wasFrozen) {
+            if (definition == null || (isIceMon && !scriptedIceDamage)) return
+            val remaining = ((monsterHealth[objectId] ?: definition.hp) - damage).coerceAtLeast(0)
+            monsterHealth[objectId] = remaining
+            if (definition.boss || definition.type.equals("bossRobot", ignoreCase = true)) {
+                toSend += MonsterHealth(objectId, remaining)
+                if (remaining > 0 && definition.angerHp > 0 && remaining <= definition.angerHp &&
+                    angryBossObjects.add(objectId)
+                ) {
+                    toSend += MonsterStageEvent(objectId, 0)
+                    Logger.info("[Monster] Boss 狂暴 id=$objectId hp=$remaining angerHp=${definition.angerHp}")
                 }
             }
+            if (remaining == 0) {
+                if (definition.boss) {
+                    lockedBossObjects.add(objectId)
+                    toSend += MonsterBossLocked(objectId)
+                    Logger.info("[Monster] Boss 锁泡 id=$objectId slot=$playerSlot")
+                } else {
+                    died = true
+                }
+            }
+        }
 
-            if (died) {
-                defeatedObjects.add(objectId)
-                toSend += MonsterStageEvent(objectId, 4)
-                if (debugMode) {
-                    Logger.debug("[Monster] 怪物阵亡 id=$objectId slot=$playerSlot scriptedIce=$scriptedIceDamage")
-                }
-                if (spawnedObjects[objectId]?.settlesOnDefeat == true) {
-                    checkClearAfter = true
-                }
+        if (died) {
+            defeatedObjects.add(objectId)
+            toSend += MonsterStageEvent(objectId, 4)
+            if (debugMode) {
+                Logger.debug("[Monster] 怪物阵亡 id=$objectId slot=$playerSlot scriptedIce=$scriptedIceDamage")
+            }
+            if (spawnedObjects[objectId]?.settlesOnDefeat == true) {
+                checkClearAfter = true
             }
         }
         if (toSend.isNotEmpty()) {
@@ -273,13 +258,12 @@ class MonsterBattleController(
 
     /** C→S op 115 (`MonsterFinishReq`)：Boss 锁泡 (`state=32`) 后玩家撞破终结。 */
     fun onFinish(objectId: Int, playerSlot: Int) {
-        synchronized(lock) {
-            if (!acceptsEventLocked(objectId) || objectId !in lockedBossObjects) return
-            if (!isHumanSlot(playerSlot)) return
-            lockedBossObjects.remove(objectId)
-            defeatedObjects.add(objectId)
-            Logger.info("[Monster] Boss 终结 id=$objectId slot=$playerSlot")
-        }
+        battle.assertInEventLoop()
+        if (!acceptsEvent(objectId) || objectId !in lockedBossObjects) return
+        if (!isHumanSlot(playerSlot)) return
+        lockedBossObjects.remove(objectId)
+        defeatedObjects.add(objectId)
+        Logger.info("[Monster] Boss 终结 id=$objectId slot=$playerSlot")
         battle.broadcast(MonsterStageEvent(objectId, 4))
     }
 
@@ -314,50 +298,49 @@ class MonsterBattleController(
      * - **20 → S5 (`talk`, `EStr`)**
      */
     fun onStateEvent(objectId: Int, event: Int, rawPayload: ByteArray) {
+        battle.assertInEventLoop()
         if (event == 0) return // 本地移动同步，单机房忽略
 
-        val packet: PKT = synchronized(lock) {
-            when (event) {
-                1 -> {
-                    if (!acceptsEventLocked(objectId) || objectId in lockedBossObjects || rawPayload.size != 1) return
-                    val speed = decode1(rawPayload[0])
-                    if (speed !in 1..255) return
-                    MonsterSpeed(objectId, speed)
-                }
-
-                4 -> {
-                    if (!acceptsEventLocked(objectId) || rawPayload.size != 8) return
-                    if (!frozenObjects.add(objectId)) return
-                    val x = decode4(rawPayload, 0)
-                    val y = decode4(rawPayload, 4)
-                    MonsterStageEvent(objectId, 1, x, y)
-                }
-
-                5 -> {
-                    if (!acceptsEventLocked(objectId) || rawPayload.isNotEmpty()) return
-                    if (!frozenObjects.remove(objectId)) return
-                    MonsterStageEvent(objectId, 8)
-                }
-
-                12 -> {
-                    if (rawPayload.size != 2) return
-                    val partHp = decode2(rawPayload, 0)
-                    handleRobotReadyLocked(objectId, phase = 1, hp = partHp) ?: return
-                }
-
-                13 -> {
-                    if (rawPayload.isNotEmpty()) return
-                    handleRobotReadyLocked(objectId, phase = 2, hp = null) ?: return
-                }
-
-                else -> handleNativeStateLocked(objectId, event, rawPayload) ?: return
+        val packet: PKT = when (event) {
+            1 -> {
+                if (!acceptsEvent(objectId) || objectId in lockedBossObjects || rawPayload.size != 1) return
+                val speed = decode1(rawPayload[0])
+                if (speed !in 1..255) return
+                MonsterSpeed(objectId, speed)
             }
+
+            4 -> {
+                if (!acceptsEvent(objectId) || rawPayload.size != 8) return
+                if (!frozenObjects.add(objectId)) return
+                val x = decode4(rawPayload, 0)
+                val y = decode4(rawPayload, 4)
+                MonsterStageEvent(objectId, 1, x, y)
+            }
+
+            5 -> {
+                if (!acceptsEvent(objectId) || rawPayload.isNotEmpty()) return
+                if (!frozenObjects.remove(objectId)) return
+                MonsterStageEvent(objectId, 8)
+            }
+
+            12 -> {
+                if (rawPayload.size != 2) return
+                val partHp = decode2(rawPayload, 0)
+                handleRobotReady(objectId, phase = 1, hp = partHp) ?: return
+            }
+
+            13 -> {
+                if (rawPayload.isNotEmpty()) return
+                handleRobotReady(objectId, phase = 2, hp = null) ?: return
+            }
+
+            else -> handleNativeState(objectId, event, rawPayload) ?: return
         }
         battle.broadcast(packet)
     }
 
-    private fun handleRobotReadyLocked(objectId: Int, phase: Int, hp: Int?): PKT? {
-        if (!acceptsEventLocked(objectId) || phase !in 1..2) return null
+    private fun handleRobotReady(objectId: Int, phase: Int, hp: Int?): PKT? {
+        if (!acceptsEvent(objectId) || phase !in 1..2) return null
         val parts = currentStage.monsters.values.filter {
             it.initial && !it.boss && it.type.equals("bossRobot", ignoreCase = true)
         }
@@ -396,9 +379,9 @@ class MonsterBattleController(
         }
     }
 
-    private fun handleNativeStateLocked(objectId: Int, request: Int, payload: ByteArray): PKT? {
-        if (!acceptsEventLocked(objectId) || objectId in lockedBossObjects) return null
-        val definition = definitionOfLocked(objectId) ?: return null
+    private fun handleNativeState(objectId: Int, request: Int, payload: ByteArray): PKT? {
+        if (!acceptsEvent(objectId) || objectId in lockedBossObjects) return null
+        val definition = definitionOf(objectId) ?: return null
 
         return when (request) {
             2 -> {
@@ -509,12 +492,11 @@ class MonsterBattleController(
      * 由客户端 `sub_564622` (L303930) 原生沿单向发射带阻挡判定的水柱。
      */
     fun onAttackDirectional(objectId: Int, power: Int, direction: Int, row: Int, col: Int) {
-        val id: Int = synchronized(lock) {
-            if (!acceptsEventLocked(objectId) || objectId in lockedBossObjects) return
-            if (definitionOfLocked(objectId) == null) return
-            if (direction !in 0..3 || power !in 0..14 || !validCell(col, row)) return
-            battle.allocateMonsterBombId() ?: return
-        }
+        battle.assertInEventLoop()
+        if (!acceptsEvent(objectId) || objectId in lockedBossObjects) return
+        if (definitionOf(objectId) == null) return
+        if (direction !in 0..3 || power !in 0..14 || !validCell(col, row)) return
+        val id = battle.allocateMonsterBombId() ?: return
         battle.broadcast(
             SetBomberEvent(
                 slotId = MONSTER_BOMB_SLOT,
@@ -538,17 +520,16 @@ class MonsterBattleController(
      * 由客户端 `sub_564622` (L303886) 原生绘制空心矩形框并自动钳制棋盘边界。
      */
     fun onAttackRectangle(objectId: Int, distance: Int, row: Int, col: Int) {
-        val id: Int = synchronized(lock) {
-            if (!acceptsEventLocked(objectId) || objectId in lockedBossObjects) return
-            val definition = definitionOfLocked(objectId) ?: return
-            if (!definition.boss || distance !in 1..14 || !validCell(col, row)) return
-            battle.registerMonsterBomb(
-                row = row,
-                col = col,
-                isMoving = false,
-                fuseMs = RECTANGLE_FUSE_MS,
-            ) ?: return
-        }
+        battle.assertInEventLoop()
+        if (!acceptsEvent(objectId) || objectId in lockedBossObjects) return
+        val definition = definitionOf(objectId) ?: return
+        if (!definition.boss || distance !in 1..14 || !validCell(col, row)) return
+        val id = battle.registerMonsterBomb(
+            row = row,
+            col = col,
+            isMoving = false,
+            fuseMs = RECTANGLE_FUSE_MS,
+        ) ?: return
         battle.broadcast(
             SetBomberEvent(
                 slotId = MONSTER_BOMB_SLOT,
@@ -580,22 +561,23 @@ class MonsterBattleController(
         durationMs: Int,
         direction: Int,
     ) {
-        val packet: PKT = synchronized(lock) {
-            if (!acceptsEventLocked(objectId) || objectId in lockedBossObjects) return
-            if (definitionOfLocked(objectId) == null) return
-            if (power !in 0..14 || durationMs !in 1..10_000 || direction !in 0..3) return
-            if (!validCell(srcCol, srcRow) || !validCell(dstCol, dstRow)) return
+        battle.assertInEventLoop()
+        if (!acceptsEvent(objectId) || objectId in lockedBossObjects) return
+        if (definitionOf(objectId) == null) return
+        if (power !in 0..14 || durationMs !in 1..10_000 || direction !in 0..3) return
+        if (!validCell(srcCol, srcRow) || !validCell(dstCol, dstRow)) return
 
-            val isSeal = currentStage.mapName.startsWith("MonSeal")
-            val effectivePower = if (isSeal) power.coerceIn(0, 15) else (power + 1).coerceIn(1, 15)
-            val id = battle.registerMonsterBomb(
-                row = dstRow,
-                col = dstCol,
-                isMoving = true,
-                fuseMs = durationMs.toLong(),
-                landingFuseMs = if (isSeal) 0L else 2000L,
-            ) ?: return
+        val isSeal = currentStage.mapName.startsWith("MonSeal")
+        val effectivePower = if (isSeal) power.coerceIn(0, 15) else (power + 1).coerceIn(1, 15)
+        val id = battle.registerMonsterBomb(
+            row = dstRow,
+            col = dstCol,
+            isMoving = true,
+            fuseMs = durationMs.toLong(),
+            landingFuseMs = if (isSeal) 0L else 2000L,
+        ) ?: return
 
+        battle.broadcast(
             SetBomberEvent(
                 slotId = MONSTER_BOMB_SLOT,
                 originGridX = srcRow,
@@ -610,52 +592,50 @@ class MonsterBattleController(
                 launchDirection = direction,
                 shape = BOMB_SHAPE_NORMAL,
             )
-        }
-        battle.broadcast(packet)
+        )
     }
 
     /** C→S op 117 kind=4 (`CGOSealBomb` `type=9` 坠落触地)。 */
     fun onProjectileImpact(objectId: Int, power: Int, row: Int, col: Int) {
+        battle.assertInEventLoop()
+        if (!acceptsEvent(objectId) || objectId !in projectileObjects) return
+        if (power !in 0..14 || !validCell(col, row)) return
+
         val packets = mutableListOf<PKT>()
-        synchronized(lock) {
-            if (!acceptsEventLocked(objectId) || objectId !in projectileObjects) return
-            if (power !in 0..14 || !validCell(col, row)) return
+        projectileObjects.remove(objectId)
+        releasedObjects.add(objectId)
+        packets += MonsterDespawn(objectId, 1)
 
-            projectileObjects.remove(objectId)
-            releasedObjects.add(objectId)
-            packets += MonsterDespawn(objectId, 1)
-
-            val isSeal = currentStage.mapName.startsWith("MonSeal")
-            val effectivePower = if (isSeal) power.coerceIn(0, 15) else (power + 1).coerceIn(1, 15)
-            if (isSeal) {
-                val id = battle.allocateMonsterBombId()
-                if (id != null) {
-                    packets += SetBomberEvent(
-                        slotId = MONSTER_BOMB_SLOT,
-                        originGridX = row,
-                        originGridY = col,
-                        bombToken = id,
-                        bombId = id,
-                        contextSlot = battle.contextSlot,
-                        isSquareExplosion = 1,
-                        bombFlags = effectivePower,
-                    )
-                    packets += SetBombStateBatch(listOf(id))
-                }
-            } else {
-                val id = battle.registerMonsterBomb(row = row, col = col, isMoving = false, fuseMs = battle.config.bombFuseMs)
-                if (id != null) {
-                    packets += SetBomberEvent(
-                        slotId = MONSTER_BOMB_SLOT,
-                        originGridX = row,
-                        originGridY = col,
-                        bombToken = id,
-                        bombId = id,
-                        contextSlot = battle.contextSlot,
-                        isSquareExplosion = 0,
-                        bombFlags = effectivePower,
-                    )
-                }
+        val isSeal = currentStage.mapName.startsWith("MonSeal")
+        val effectivePower = if (isSeal) power.coerceIn(0, 15) else (power + 1).coerceIn(1, 15)
+        if (isSeal) {
+            val id = battle.allocateMonsterBombId()
+            if (id != null) {
+                packets += SetBomberEvent(
+                    slotId = MONSTER_BOMB_SLOT,
+                    originGridX = row,
+                    originGridY = col,
+                    bombToken = id,
+                    bombId = id,
+                    contextSlot = battle.contextSlot,
+                    isSquareExplosion = 1,
+                    bombFlags = effectivePower,
+                )
+                packets += SetBombStateBatch(listOf(id))
+            }
+        } else {
+            val id = battle.registerMonsterBomb(row = row, col = col, isMoving = false, fuseMs = battle.config.bombFuseMs)
+            if (id != null) {
+                packets += SetBomberEvent(
+                    slotId = MONSTER_BOMB_SLOT,
+                    originGridX = row,
+                    originGridY = col,
+                    bombToken = id,
+                    bombId = id,
+                    contextSlot = battle.contextSlot,
+                    isSquareExplosion = 0,
+                    bombFlags = effectivePower,
+                )
             }
         }
         battle.broadcast(*packets.toTypedArray())
@@ -666,18 +646,18 @@ class MonsterBattleController(
      * 实测客户端顺序为 `C114(自伤死) → C117(kind=6) → C137(销毁)`，故必须允许已 `defeated` 但尚未 `released` 的导弹触发单次瞬爆。
      */
     fun onMissileImpact(objectId: Int, power: Int, row: Int, col: Int) {
-        val packets = mutableListOf<PKT>()
-        synchronized(lock) {
-            if (!acceptsEventContextLocked(objectId) || power !in 0..14 || !validCell(col, row)) return
-            val actor = spawnedObjects[objectId] ?: return
-            if (!actor.type.equals("bombMissile", ignoreCase = true) &&
-                !actor.type.equals("bombMissile2", ignoreCase = true)
-            ) return
-            if (!detonatedMissiles.add(objectId)) return
+        battle.assertInEventLoop()
+        if (!acceptsEventContext(objectId) || power !in 0..14 || !validCell(col, row)) return
+        val actor = spawnedObjects[objectId] ?: return
+        if (!actor.type.equals("bombMissile", ignoreCase = true) &&
+            !actor.type.equals("bombMissile2", ignoreCase = true)
+        ) return
+        if (!detonatedMissiles.add(objectId)) return
 
-            val id = battle.allocateMonsterBombId() ?: return
-            val needsDeath = defeatedObjects.add(objectId)
-            packets += SetBomberEvent(
+        val id = battle.allocateMonsterBombId() ?: return
+        val needsDeath = defeatedObjects.add(objectId)
+        val packets = mutableListOf<PKT>(
+            SetBomberEvent(
                 slotId = MONSTER_BOMB_SLOT,
                 originGridX = row,
                 originGridY = col,
@@ -686,11 +666,11 @@ class MonsterBattleController(
                 contextSlot = battle.contextSlot,
                 isSquareExplosion = 1,
                 bombFlags = power.coerceIn(0, 15),
-            )
-            packets += SetBombStateBatch(listOf(id))
-            if (needsDeath) {
-                packets += MonsterStageEvent(objectId, 4)
-            }
+            ),
+            SetBombStateBatch(listOf(id)),
+        )
+        if (needsDeath) {
+            packets += MonsterStageEvent(objectId, 4)
         }
         battle.broadcast(*packets.toTypedArray())
     }
@@ -707,87 +687,81 @@ class MonsterBattleController(
         length: Int,
         durationMs: Int,
     ) {
-        val packet: PKT = synchronized(lock) {
-            if (!acceptsEventLocked(objectId) || objectId in lockedBossObjects) return
-            val definition = definitionOfLocked(objectId) ?: return
-            if (!definition.type.equals("bossRobot", ignoreCase = true) || !validCell(col, row)) return
-            if (kind !in 1..2 || direction !in 1..3 || color !in 1..2 ||
-                width !in 1..15 || length !in 1..15 || durationMs !in 1..10_000
-            ) return
-            MonsterLaser(row, col, kind, direction, color, width, length, durationMs)
-        }
-        battle.broadcast(packet)
+        battle.assertInEventLoop()
+        if (!acceptsEvent(objectId) || objectId in lockedBossObjects) return
+        val definition = definitionOf(objectId) ?: return
+        if (!definition.type.equals("bossRobot", ignoreCase = true) || !validCell(col, row)) return
+        if (kind !in 1..2 || direction !in 1..3 || color !in 1..2 ||
+            width !in 1..15 || length !in 1..15 || durationMs !in 1..10_000
+        ) return
+        battle.broadcast(MonsterLaser(row, col, kind, direction, color, width, length, durationMs))
     }
 
     /** C→S op 168 (`MonsterKickReq`) → S→C op 151 event 22（海星壳踢出，80ms 去重 + 清冰冻态）。 */
     fun onKick(objectId: Int, rawPayload18: ByteArray, client: ClientSocket) {
-        val packet: PKT = synchronized(lock) {
-            if (!acceptsEventLocked(objectId) || rawPayload18.size != 18) return
-            val definition = definitionOfLocked(objectId) ?: return
-            if (!definition.type.equals("starFishMon", ignoreCase = true)) return
+        battle.assertInEventLoop()
+        if (!acceptsEvent(objectId) || rawPayload18.size != 18) return
+        val definition = definitionOf(objectId) ?: return
+        if (!definition.type.equals("starFishMon", ignoreCase = true)) return
 
-            val direction = decode1(rawPayload18[0])
-            val reportedSlot = decode1(rawPayload18[17])
-            val slot = resolveHumanSlot(client, reportedSlot) ?: return
-            if (direction !in 0..3 || !isHumanSlot(slot)) return
+        val direction = decode1(rawPayload18[0])
+        val reportedSlot = decode1(rawPayload18[17])
+        val slot = resolveHumanSlot(client, reportedSlot) ?: return
+        if (direction !in 0..3 || !isHumanSlot(slot)) return
 
-            val (mapW, mapH) = mapDimensions()
-            val maxPxX = mapW * 40
-            val maxPxY = mapH * 40
-            val c0 = decode4(rawPayload18, 1)
-            val c1 = decode4(rawPayload18, 5)
-            val c2 = decode4(rawPayload18, 9)
-            val c3 = decode4(rawPayload18, 13)
-            if (c0 !in 0 until maxPxX || c1 !in 0 until maxPxY) return
-            if (c2 != -1 && c2 !in 0 until maxPxX) return
-            if (c3 != -1 && c3 !in 0 until maxPxY) return
+        val (mapW, mapH) = mapDimensions()
+        val maxPxX = mapW * 40
+        val maxPxY = mapH * 40
+        val c0 = decode4(rawPayload18, 1)
+        val c1 = decode4(rawPayload18, 5)
+        val c2 = decode4(rawPayload18, 9)
+        val c3 = decode4(rawPayload18, 13)
+        if (c0 !in 0 until maxPxX || c1 !in 0 until maxPxY) return
+        if (c2 != -1 && c2 !in 0 until maxPxX) return
+        if (c3 != -1 && c3 !in 0 until maxPxY) return
 
-            val now = System.currentTimeMillis()
-            val prev = kickRequests[objectId]
-            if (prev != null && prev.first.contentEquals(rawPayload18) && now - prev.second < KICK_DEDUPE_WINDOW_MS) {
-                return
-            }
-            kickRequests[objectId] = rawPayload18.copyOf() to now
-            // 踢出滚动脱离锁壳态，停下后被炸必须允许重新冰冻
-            frozenObjects.remove(objectId)
-
-            val response = rawPayload18.copyOf()
-            response[17] = (slot xor XOR_BYTE_MASK).toByte()
-            MonsterStageEvent(objectId, 22, encodedPayload = response)
+        val now = battle.nowMs()
+        val prev = kickRequests[objectId]
+        if (prev != null && prev.first.contentEquals(rawPayload18) && now - prev.second < KICK_DEDUPE_WINDOW_MS) {
+            return
         }
-        battle.broadcast(packet)
+        kickRequests[objectId] = rawPayload18.copyOf() to now
+        // 踢出滚动脱离锁壳态，停下后被炸必须允许重新冰冻
+        frozenObjects.remove(objectId)
+
+        val response = rawPayload18.copyOf()
+        response[17] = (slot xor XOR_BYTE_MASK).toByte()
+        battle.broadcast(MonsterStageEvent(objectId, 22, encodedPayload = response))
     }
 
     /** C→S op 141 (`MonsterDropItemReq`) → S→C op 183 (`MonsterDropItem`)，坐标序 `(row, col)`。 */
     fun onDropItem(itemType: Int, row: Int, col: Int) {
-        synchronized(lock) {
-            if (battle.isDestroyed || battle.gameOverSent || transitionPending || boardLoadPending || !controlGranted) return
-            if (!validCell(col, row)) return
-        }
+        battle.assertInEventLoop()
+        if (battle.isDestroyed || battle.gameOverSent || transitionPending || boardLoadPending || !controlGranted) return
+        if (!validCell(col, row)) return
         val itemSeq = battle.allocateDynamicItemSeq()
         battle.broadcast(MonsterDropItem(itemSeq = itemSeq, itemType = itemType, row = row, col = col))
     }
 
     /** C→S op 131 (`MonsterBoardLoadedReq`, `E1=1`)：客户端换盘加载完成，下发 `S136` + `S178`。 */
     fun onBoardLoaded(client: ClientSocket) {
-        val packets = mutableListOf<PKT>()
-        val playTimeMs: Long
-        synchronized(lock) {
-            if (battle.isDestroyed || !boardLoadPending || boardStartSent) return
-            if (!battle.isActiveClient(client)) return
-            boardStartSent = true
-            boardLoadPending = false
-            playTimeMs = currentStage.playTimeMs
+        battle.assertInEventLoop()
+        if (battle.isDestroyed || !boardLoadPending || boardStartSent) return
+        if (!battle.isActiveClient(client)) return
+        boardStartSent = true
+        boardLoadPending = false
+        val playTimeMs = currentStage.playTimeMs
 
-            val activeSlots = battle.slotStates.indices.filter { battle.slotStates[it].hasSeat }
-                .ifEmpty { listOf(chiefSlotProvider()) }
-            packets += GameStart(
+        val activeSlots = battle.slotStates.indices.filter { battle.slotStates[it].hasSeat }
+            .ifEmpty { listOf(chiefSlotProvider()) }
+        val packets = mutableListOf<PKT>(
+            GameStart(
                 timerASec = (playTimeMs / 1000L).toInt(),
                 timerBSec = 0,
                 peers = activeSlots.map { GameStartPeer(it) },
             )
-            packets += grantInitialControlPackets()
-        }
+        )
+        packets += grantInitialControlPackets()
         battle.resumeAfterStageTransition(playTimeMs)
         battle.broadcast(*packets.toTypedArray())
         Logger.info("[Monster] 换盘加载完成，已发 GameStart + MonsterControl map=${currentStage.mapName}")
@@ -795,47 +769,17 @@ class MonsterBattleController(
 
     /** 检查当前小关全部目标是否清空：末关触发最终胜利，中间关触发无缝换盘。 */
     private fun checkStageClear() {
-        val nextBoardRef: MapRef?
-        val nextStageSpec: MonsterStageSpec?
-        val stageSnapshot: MonsterStageSpec
-        val winnerSlot: Int
-        val despawnIds: List<Int>
-        synchronized(lock) {
-            if (battle.isDestroyed || battle.gameOverSent || transitionPending || boardLoadPending) return
-            if (stageObjectives.isEmpty()) return
-            val allCleared = stageObjectives.all { id ->
-                id in defeatedObjects && (id in releasedObjects || spawnedObjects[id]?.settlesOnDefeat == true)
-            }
-            if (!allCleared) return
-
-            stageSnapshot = currentStage
-            nextBoardRef = MapCatalog.nextMonsterBoard(stageSnapshot.mapName)
-            nextStageSpec = nextBoardRef?.let { MapCatalog.of(it.mapId)?.monsterStage }
-            winnerSlot = battle.slotStates.indices.firstOrNull { battle.slotStates[it].actor is BattleActor.Human } ?: chiefSlotProvider()
-            if (nextBoardRef != null && nextStageSpec != null) {
-                transitionPending = true
-                // 客户端 S169 mode=2 换盘时会直接释放旧 CPlayMap，但 CNetSyncMan 不会清空 +0x3C/+0x54 活怪表；
-                // 必须在发 S169 mode=2 前对所有未释放的初始怪/动态怪/投射物补发 S179，防止旧怪持悬空地图指针跨关崩溃。
-                val remaining = LinkedHashSet<Int>()
-                for (id in 0 until stageSnapshot.initialCount) {
-                    if (id !in releasedObjects) remaining += id
-                }
-                for (id in spawnedObjects.keys) {
-                    if (id !in releasedObjects) remaining += id
-                }
-                for (id in projectileObjects) {
-                    if (id !in releasedObjects) remaining += id
-                }
-                despawnIds = remaining.sorted()
-                for (id in despawnIds) {
-                    releasedObjects.add(id)
-                    spawnedObjects.remove(id)
-                    projectileObjects.remove(id)
-                }
-            } else {
-                despawnIds = emptyList()
-            }
+        if (battle.isDestroyed || battle.gameOverSent || transitionPending || boardLoadPending) return
+        if (stageObjectives.isEmpty()) return
+        val allCleared = stageObjectives.all { id ->
+            id in defeatedObjects && (id in releasedObjects || spawnedObjects[id]?.settlesOnDefeat == true)
         }
+        if (!allCleared) return
+
+        val stageSnapshot = currentStage
+        val nextBoardRef = MapCatalog.nextMonsterBoard(stageSnapshot.mapName)
+        val nextStageSpec = nextBoardRef?.let { MapCatalog.of(it.mapId)?.monsterStage }
+        val winnerSlot = battle.slotStates.indices.firstOrNull { battle.slotStates[it].actor is BattleActor.Human } ?: chiefSlotProvider()
 
         if (nextBoardRef == null) {
             Logger.info("[Monster] 最终关通关: ${stageSnapshot.mapName}")
@@ -847,6 +791,26 @@ class MonsterBattleController(
             Logger.warn("[Monster] 下一关 ${nextBoardRef.name} 缺少 StageClearScript，改按最终关结算")
             battle.finishMonsterVictory(winnerSlot, detail = "怪物关通关(${stageSnapshot.mapName})")
             return
+        }
+
+        transitionPending = true
+        // 客户端 S169 mode=2 换盘时会直接释放旧 CPlayMap，但 CNetSyncMan 不会清空 +0x3C/+0x54 活怪表；
+        // 必须在发 S169 mode=2 前对所有未释放的初始怪/动态怪/投射物补发 S179，防止旧怪持悬空地图指针跨关崩溃。
+        val remaining = LinkedHashSet<Int>()
+        for (id in 0 until stageSnapshot.initialCount) {
+            if (id !in releasedObjects) remaining += id
+        }
+        for (id in spawnedObjects.keys) {
+            if (id !in releasedObjects) remaining += id
+        }
+        for (id in projectileObjects) {
+            if (id !in releasedObjects) remaining += id
+        }
+        val despawnIds = remaining.sorted()
+        for (id in despawnIds) {
+            releasedObjects.add(id)
+            spawnedObjects.remove(id)
+            projectileObjects.remove(id)
         }
 
         Logger.info("[Monster] 中间关通关: ${stageSnapshot.mapName} -> 即将切换至 ${nextBoardRef.name} (nativeMapId=${nextBoardRef.themeId})")
@@ -872,15 +836,8 @@ class MonsterBattleController(
             stageSnapshot.gameEndWaitMs
         }
         battle.scheduleManagedTask(waitMs) {
-            val proceed = synchronized(lock) {
-                if (battle.isDestroyed || !transitionPending) {
-                    false
-                } else {
-                    resetForNextBoardLocked(nextBoardRef.mapId, nextStageSpec)
-                    true
-                }
-            }
-            if (!proceed) return@scheduleManagedTask
+            if (battle.isDestroyed || !transitionPending) return@scheduleManagedTask
+            resetForNextBoard(nextBoardRef.mapId, nextStageSpec)
             onBoardChanged(nextBoardRef)
             battle.broadcast(
                 MonsterNextBoard(
@@ -892,7 +849,7 @@ class MonsterBattleController(
         }
     }
 
-    private fun resetForNextBoardLocked(nextMapId: Int, nextStage: MonsterStageSpec) {
+    private fun resetForNextBoard(nextMapId: Int, nextStage: MonsterStageSpec) {
         currentMapId = nextMapId
         currentStage = nextStage
         controlGranted = false

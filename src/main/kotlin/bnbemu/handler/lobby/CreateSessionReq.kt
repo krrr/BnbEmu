@@ -3,6 +3,7 @@ package bnbemu.handler.lobby
 import bnbemu.netty.Decode1
 import bnbemu.netty.Decode4
 import bnbemu.netty.DecodeCipherStr
+import bnbemu.netty.NettyServer
 import bnbemu.netty.PKTHandler
 import bnbemu.packet.ClientStage
 import bnbemu.server.Room
@@ -20,7 +21,8 @@ val CreateSessionReq = PKTHandler { c ->
     val sessionType = Decode1                   // a5: 15 练习房, 0 普通房, 14 怪物, 16 激战
     val ruleId = Decode4
 
-    val room = Room.enter(Room()).apply {
+    val roomLoop = runCatching { c.ch.eventLoop() }.getOrElse { NettyServer.workerGroup.next() }
+    val room = Room.enter(Room(executor = roomLoop)).apply {
         sessionMode = mode
         this.sessionType = sessionType
         this.ruleId = ruleId

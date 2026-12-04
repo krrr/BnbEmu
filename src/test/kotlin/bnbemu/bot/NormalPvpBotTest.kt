@@ -370,14 +370,12 @@ class NormalPvpBotTest {
         assertEquals(SlotMatchState.DEAD, botState.matchState)
         assertTrue(battle.gameOverSent)
 
-        // 等待 0ms 结算包发出
-        val deadline = System.currentTimeMillis() + 2000
-        var settledOps = emptyList<Pair<Int, ByteBuf>>()
-        while (System.currentTimeMillis() < deadline) {
-            settledOps = settledOps + drainPackets()
-            if (settledOps.any { it.first == 150 }) break
-            Thread.sleep(10)
+        // 执行 0ms 结算任务（同一 EmbeddedEventLoop 内确定性触发，无需 Thread.sleep）
+        repeat(3) {
+            ch.runScheduledPendingTasks()
+            ch.runPendingTasks()
         }
+        val settledOps = drainPackets()
         assertTrue(settledOps.any { it.first == 159 })
         assertTrue(settledOps.any { it.first == 169 })
         val op150 = settledOps.first { it.first == 150 }.second

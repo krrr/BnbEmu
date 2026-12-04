@@ -24,6 +24,7 @@ import kotlin.random.Random
 
 class GameStartMapInfoTest {
 
+    private lateinit var roomCh: EmbeddedChannel
     private lateinit var room: Room
 
     /**
@@ -33,13 +34,15 @@ class GameStartMapInfoTest {
      */
     @BeforeEach
     fun setUp() {
-        room = Room.enter(Room())
+        roomCh = EmbeddedChannel()
+        room = Room.enter(Room(executor = roomCh.eventLoop()))
         room.slots.forEach { it.bomber = 5 }
     }
 
     @AfterEach
     fun tearDown() {
         Room.leave()
+        roomCh.finish()
     }
 
     @Test

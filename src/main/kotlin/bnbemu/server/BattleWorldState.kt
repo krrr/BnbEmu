@@ -31,8 +31,9 @@ data class GroundObstacle(
 )
 
 /**
- * 在线服务端用的线程安全世界模型门面（底层委托给纯仿真内核 [SimBoard]）：
- * - 当挂载在 [BattleSession] 上时，直接共享 [BattleSimulation.board] 与槽位成长属性，实现在线与无头共用唯一规则实现；
+ * 在线服务端用的世界模型门面（底层委托给纯仿真内核 [SimBoard]）：
+ * - 当挂载在 [BattleSession] 上时，直接共享 [BattleSimulation.board] 与槽位成长属性，实现在线与无头共用唯一规则实现，
+ *   由所属 [Room.executor] 单线程 EventLoop 串行访问，无需细粒度锁；
  * - 当在单元测试中独立构造时，内部持有独立的 [SimBoard] 与槽位属性表。
  */
 class BattleWorldState internal constructor(
@@ -54,7 +55,6 @@ class BattleWorldState internal constructor(
     val width: Int get() = board.width
     val height: Int get() = board.height
 
-    private val lock = Any()
     private val standaloneSlotStats: Array<ActorBattleStats>? =
         if (sim == null) Array(MAX_SESSION_SLOTS) { ActorBattleStats.fromBase() } else null
 
@@ -66,61 +66,55 @@ class BattleWorldState internal constructor(
     // 地形查询与动态变更
     // ========================================================================
 
-    fun tileKindAt(row: Int, col: Int): TileKind = synchronized(lock) {
-        board.tileKindAt(row, col)
-    }
+    fun tileKindAt(row: Int, col: Int): TileKind = board.tileKindAt(row, col)
 
     fun isWalkable(row: Int, col: Int): Boolean = tileKindAt(row, col).walkable
 
     fun isDestructible(row: Int, col: Int): Boolean = tileKindAt(row, col).destructible
 
-    fun onBoxDestroyed(row: Int, col: Int) = synchronized(lock) {
+    fun onBoxDestroyed(row: Int, col: Int) {
         board.onBoxDestroyed(row, col)
         sim?.invalidateDangerCache()
     }
 
-    fun onBoxMoved(fromRow: Int, fromCol: Int, toRow: Int, toCol: Int) = synchronized(lock) {
+    fun onBoxMoved(fromRow: Int, fromCol: Int, toRow: Int, toCol: Int) {
         board.onBoxMoved(fromRow, fromCol, toRow, toCol)
         sim?.invalidateDangerCache()
     }
 
-    fun onDrill(row: Int, col: Int, nowMs: Long = System.currentTimeMillis()) = synchronized(lock) {
+    fun onDrill(row: Int, col: Int, nowMs: Long = System.currentTimeMillis()) {
         board.onDrill(row, col, nowMs)
         sim?.invalidateDangerCache()
     }
 
-    fun snapshotTiles(): List<TileKind> = synchronized(lock) {
-        board.snapshotTiles()
-    }
+    fun snapshotTiles(): List<TileKind> = board.snapshotTiles()
 
     // ========================================================================
     // 精确十字水柱传播、火焰窗口与连锁危险时间图
     // ========================================================================
 
-    fun computeFlameCells(centerRow: Int, centerCol: Int, power: Int): List<Int> = synchronized(lock) {
+    fun computeFlameCells(centerRow: Int, centerCol: Int, power: Int): List<Int> =
         board.computeFlameCells(centerRow, centerCol, power)
-    }
 
     fun onBombExploded(
         centerRow: Int,
         centerCol: Int,
         power: Int,
         nowMs: Long,
-    ): List<Int> = synchronized(lock) {
+    ): List<Int> {
         val count = board.explodeAt(centerRow, centerCol, power, nowMs)
         sim?.invalidateDangerCache()
-        ArrayList<Int>(count).apply {
+        return ArrayList<Int>(count).apply {
             for (i in 0 until count) add(board.flameScratch[i])
         }
     }
 
-    fun isCellOnFlame(row: Int, col: Int, nowMs: Long): Boolean = synchronized(lock) {
+    fun isCellOnFlame(row: Int, col: Int, nowMs: Long): Boolean =
         board.isCellOnFlame(row, col, nowMs)
-    }
 
-    fun computeDangerMap(bombs: List<SimBomb>, nowMs: Long): IntArray = synchronized(lock) {
+    fun computeDangerMap(bombs: List<SimBomb>, nowMs: Long): IntArray {
         val active = bombs.filter { it.active && it.state != 0 && board.inBounds(it.gridRow, it.gridCol) }
-        board.computeDangerMapInto(active.toTypedArray(), active.size, nowMs).copyOf()
+        return board.computeDangerMapInto(active.toTypedArray(), active.size, nowMs).copyOf()
     }
 
     // ========================================================================
@@ -133,9 +127,9 @@ class BattleWorldState internal constructor(
         col: Int,
         itemType: Int,
         nowMs: Long,
-    ): GroundItem? = synchronized(lock) {
-        if (!board.addGroundItem(itemSeq, row, col, itemType, nowMs)) return@synchronized null
-        GroundItem(
+    ): GroundItem? {
+        if (!board.addGroundItem(itemSeq, row, col, itemType, nowMs)) return null
+        return GroundItem(
             itemSeq = itemSeq,
             row = row,
             col = col,
@@ -150,10 +144,10 @@ class BattleWorldState internal constructor(
         row: Int,
         col: Int,
         nowMs: Long,
-    ): GroundItem? = synchronized(lock) {
+    ): GroundItem? {
         val resolvedType = board.onClientReportedGroundItem(itemSeq, row, col, nowMs)
-        if (resolvedType == -2) return@synchronized null
-        GroundItem(
+        if (resolvedType == -2) return null
+        return GroundItem(
             itemSeq = itemSeq,
             row = row,
             col = col,
@@ -163,18 +157,18 @@ class BattleWorldState internal constructor(
         )
     }
 
-    fun resolveItemType(itemSeq: Int): Int? = synchronized(lock) {
+    fun resolveItemType(itemSeq: Int): Int? {
         val t = board.resolveItemType(itemSeq)
-        if (t >= 0) t else null
+        return if (t >= 0) t else null
     }
 
-    fun hiddenItemAt(row: Int, col: Int): Pair<Int, Int>? = synchronized(lock) {
+    fun hiddenItemAt(row: Int, col: Int): Pair<Int, Int>? {
         val seq = board.hiddenItemSeqAt(row, col)
         val type = board.hiddenItemTypeAt(row, col)
-        if (seq >= 0 && type >= 0) seq to type else null
+        return if (seq >= 0 && type >= 0) seq to type else null
     }
 
-    fun removeGroundItem(itemSeq: Int): GroundItem? = synchronized(lock) {
+    fun removeGroundItem(itemSeq: Int): GroundItem? {
         for (i in 0 until board.activeItemCount) {
             if (board.activeItemSeqAt(i) == itemSeq) {
                 val cell = board.activeItemCellAt(i)
@@ -183,7 +177,7 @@ class BattleWorldState internal constructor(
                 val type = board.activeItemTypeAt(i)
                 val spawned = board.activeItemSpawnedAt(i)
                 board.removeGroundItemAtIndex(cell)
-                return@synchronized GroundItem(
+                return GroundItem(
                     itemSeq = itemSeq,
                     row = row,
                     col = col,
@@ -193,20 +187,20 @@ class BattleWorldState internal constructor(
                 )
             }
         }
-        null
+        return null
     }
 
-    fun removeGroundItemAt(row: Int, col: Int, itemSeq: Int? = null): GroundItem? = synchronized(lock) {
+    fun removeGroundItemAt(row: Int, col: Int, itemSeq: Int? = null): GroundItem? {
         if (itemSeq != null) {
-            removeGroundItem(itemSeq)?.let { return@synchronized it }
+            removeGroundItem(itemSeq)?.let { return it }
         }
-        if (!board.inBounds(row, col)) return@synchronized null
+        if (!board.inBounds(row, col)) return null
         val seq = board.itemSeqAt(row, col)
-        if (seq < 0) return@synchronized null
+        if (seq < 0) return null
         val type = board.itemTypeAt(row, col)
         val spawned = board.itemSpawnedAt(row, col)
         board.removeGroundItemAtIndex(board.cellIndex(row, col))
-        GroundItem(
+        return GroundItem(
             itemSeq = seq,
             row = row,
             col = col,
@@ -216,12 +210,12 @@ class BattleWorldState internal constructor(
         )
     }
 
-    fun groundItemAt(row: Int, col: Int): GroundItem? = synchronized(lock) {
-        if (!board.inBounds(row, col)) return@synchronized null
+    fun groundItemAt(row: Int, col: Int): GroundItem? {
+        if (!board.inBounds(row, col)) return null
         val seq = board.itemSeqAt(row, col)
-        if (seq < 0) return@synchronized null
+        if (seq < 0) return null
         val type = board.itemTypeAt(row, col)
-        GroundItem(
+        return GroundItem(
             itemSeq = seq,
             row = row,
             col = col,
@@ -231,7 +225,7 @@ class BattleWorldState internal constructor(
         )
     }
 
-    fun snapshotGroundItems(): List<GroundItem> = synchronized(lock) {
+    fun snapshotGroundItems(): List<GroundItem> {
         val count = board.activeItemCount
         val out = ArrayList<GroundItem>(count)
         for (i in 0 until count) {
@@ -246,28 +240,28 @@ class BattleWorldState internal constructor(
                 spawnedAtMs = board.activeItemSpawnedAt(i),
             )
         }
-        out
+        return out
     }
 
-    fun setObstacle(row: Int, col: Int, obstacleType: Int) = synchronized(lock) {
+    fun setObstacle(row: Int, col: Int, obstacleType: Int) {
         board.setObstacle(row, col, obstacleType)
     }
 
-    fun removeObstacle(row: Int, col: Int): GroundObstacle? = synchronized(lock) {
+    fun removeObstacle(row: Int, col: Int): GroundObstacle? {
         val prev = board.removeObstacle(row, col)
-        if (prev >= 0) GroundObstacle(row, col, prev) else null
+        return if (prev >= 0) GroundObstacle(row, col, prev) else null
     }
 
-    fun obstacleAt(row: Int, col: Int): GroundObstacle? = synchronized(lock) {
+    fun obstacleAt(row: Int, col: Int): GroundObstacle? {
         val t = board.obstacleTypeAt(row, col)
-        if (t >= 0) GroundObstacle(row, col, t) else null
+        return if (t >= 0) GroundObstacle(row, col, t) else null
     }
 
     // ========================================================================
     // 槽位局内成长能力
     // ========================================================================
 
-    fun initSlotStats(slotId: Int, bomberId: Int) = synchronized(lock) {
+    fun initSlotStats(slotId: Int, bomberId: Int) {
         if (sim != null) {
             sim.initSlotStats(slotId, bomberId)
         } else if (slotId in 0 until MAX_SESSION_SLOTS) {
@@ -275,24 +269,23 @@ class BattleWorldState internal constructor(
         }
     }
 
-    fun stats(slotId: Int): ActorBattleStats = synchronized(lock) {
+    fun stats(slotId: Int): ActorBattleStats =
         if (sim != null) {
             sim.slot(slotId)?.stats?.copy() ?: ActorBattleStats.fromBase()
         } else {
             standaloneSlotStats!!.getOrNull(slotId)?.copy() ?: ActorBattleStats.fromBase()
         }
-    }
 
-    fun applyItemToSlot(slotId: Int, itemType: Int): ActorBattleStats? = synchronized(lock) {
-        if (slotId !in 0 until MAX_SESSION_SLOTS) return@synchronized null
-        if (sim != null) {
+    fun applyItemToSlot(slotId: Int, itemType: Int): ActorBattleStats? {
+        if (slotId !in 0 until MAX_SESSION_SLOTS) return null
+        return if (sim != null) {
             sim.slot(slotId)?.stats?.apply { applyItem(itemType) }?.copy()
         } else {
             standaloneSlotStats!![slotId].apply { applyItem(itemType) }.copy()
         }
     }
 
-    fun clearDynamicState() = synchronized(lock) {
+    fun clearDynamicState() {
         board.clearDynamicState()
         sim?.invalidateDangerCache()
     }

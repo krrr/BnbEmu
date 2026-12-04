@@ -53,7 +53,7 @@ class MapScriptBombTest {
         client = ClientSocket()
         channel.pipeline().addLast(client)
 
-        room = Room.enter(Room())
+        room = Room.enter(Room(executor = channel.eventLoop()))
         val user = PlayerService.registerProfile(PlayerProfile(9301, "cannon_tester", "cannon"))
         client.playerId = user.userId
         room.slots[0].assignHuman(user.userId, client)
@@ -95,12 +95,9 @@ class MapScriptBombTest {
         (0 until 2000).firstOrNull { MapCatalog.ref(it)?.name == "PangLand15" } ?: 0
 
     private fun awaitBombs(count: Int) {
-        val deadline = System.currentTimeMillis() + 5_000
-        while (System.currentTimeMillis() < deadline) {
-            if (battle.activeBombCount >= count) return
-            Thread.sleep(5)
+        if (battle.activeBombCount < count) {
+            fail<Unit>("等不到 $count 颗泡 (实际 ${battle.activeBombCount})")
         }
-        fail<Unit>("等不到 $count 颗泡 (实际 ${battle.activeBombCount})")
     }
 
     // ------------------------------------------------------------------

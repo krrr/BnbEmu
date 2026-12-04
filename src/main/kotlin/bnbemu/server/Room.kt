@@ -41,15 +41,34 @@ import io.netty.channel.EventLoop
 import org.tinylog.kotlin.Logger
 import kotlin.random.Random
 
-/* 单机版房间实例：支持练习房、激战模式、怪物模式与普通 PvP 房（真人 + 服务端 Bot）。 */
-class Room {
-    private val battleLock = Any()
+/* 单机版房间实例（每房间单线程 Actor，所有状态读写与战斗定时器均串行运行于所属 [executor] EventLoop）。 */
+class Room(
+    val executor: EventLoop = workerGroup.next(),
+) {
+    /** 断言当前调用位于本房间专属 [executor] 事件循环内，防止跨线程无锁读写。 */
+    fun assertInEventLoop() {
+        check(executor.inEventLoop()) {
+            "Room 操作必须在所属 EventLoop 内执行，当前线程=${Thread.currentThread().name}"
+        }
+    }
+
+    /**
+     * 投递任务到本房间的单线程 Actor 邮箱（[executor]）：
+     * - 已在所属 EventLoop 内时直接同步执行；
+     * - 否则通过 [executor.execute] 异步串行入队。
+     */
+    fun post(block: () -> Unit) {
+        if (executor.inEventLoop()) {
+            block()
+        } else {
+            executor.execute(block)
+        }
+    }
 
     val slots = Array(MAX_SESSION_SLOTS) { Slot() }
     var mapId = 89
 
     /** 当前对局实际加载的棋盘 mapId（怪物模式换盘推进 1→2→3 时随小关递增，而 [mapId] 保持第 1 小关不变）。 */
-    @Volatile
     var activeMapId = mapId
     var themeId = 0
 
@@ -57,7 +76,6 @@ class Room {
     val battleConfig = ServerConfig.current.battle.copy()
 
     /** 当前活跃的战斗会话；仅在进入战斗（[startGame]）时创建，回到房间（[backToRoom]）或销毁房间（[destroy]）时销毁并置 null。 */
-    @Volatile
     var battle: BattleSession? = null
         private set
 
@@ -273,6 +291,7 @@ class Room {
         name: String? = null,
         broadcast: Boolean = true,
     ): Int? {
+        assertInEventLoop()
         if (!isNormalPvp || battle != null) return null
         if (!BotBrainRegistry.exists(brainId)) return null
 
@@ -341,6 +360,7 @@ class Room {
         banned: Boolean = false,
         broadcast: Boolean = true,
     ): Boolean {
+        assertInEventLoop()
         if (battle != null) return false
         val slot = slots.getOrNull(slotIdx) ?: return false
         val bot = slot.botOccupant ?: return false
@@ -462,94 +482,92 @@ class Room {
         randomSeed: Int = Random.nextInt(0x7FFFFFFF),
         channelGrade: Int = 0,
     ): BattleSession {
-        val newBattle = synchronized(battleLock) {
-            battle?.destroy()
-            activeMapId = loadedMapId
-            val initialSlots = Array(MAX_SESSION_SLOTS) { idx ->
-                val s = slots[idx]
-                val actor = when (val occ = s.occupant) {
-                    SlotOccupant.Empty -> BattleActor.None
-                    is SlotOccupant.Human -> BattleActor.Human(occ.userId)
-                    is SlotOccupant.ServerBot -> BattleActor.ServerBot(occ.profile.userId, occ.brainId)
-                    is SlotOccupant.ClientAi -> BattleActor.ClientAi(occ.level)
+        assertInEventLoop()
+        battle?.destroy()
+        activeMapId = loadedMapId
+        val initialSlots = Array(MAX_SESSION_SLOTS) { idx ->
+            val s = slots[idx]
+            val actor = when (val occ = s.occupant) {
+                SlotOccupant.Empty -> BattleActor.None
+                is SlotOccupant.Human -> BattleActor.Human(occ.userId)
+                is SlotOccupant.ServerBot -> BattleActor.ServerBot(occ.profile.userId, occ.brainId)
+                is SlotOccupant.ClientAi -> BattleActor.ClientAi(occ.level)
+            }
+            BattleSlotState(
+                slotId = idx,
+                actor = actor,
+                teamId = teamIdForSlot(idx),
+            )
+        }
+        val monsterStage = if (isMonsterMode) MapCatalog.monsterStageOf(loadedMapId) else null
+        val sessionConfig = battleConfig.copy()
+        if (monsterStage != null && sessionConfig.matchTimeoutMs == BattleConfig.DEFAULT_MATCH_TIMEOUT_MS) {
+            sessionConfig.matchTimeoutMs = monsterStage.playTimeMs
+        }
+        val hasServerBots = initialSlots.any { it.actor is BattleActor.ServerBot }
+        if (hasServerBots) {
+            BattleUdpBridge.resetBattleLogFlags()
+        }
+        val newBattle = BattleSession(
+            executor = executor,
+            config = sessionConfig,
+            // 客户端 sub_55596B 实证: sessionType == 14 时全关卡（无论普通小关还是 Boss 关）
+            // CGameContext 槽号恒为 BATTLE_CONTEXT_MONSTER (2)，普通对局恒为 0。
+            contextSlot = if (isMonsterMode) BATTLE_CONTEXT_MONSTER else BATTLE_CONTEXT_NORMAL,
+            mapId = loadedMapId,
+            randomSeed = randomSeed,
+            channelGrade = channelGrade,
+            isPracticeMode = (mode == RoomMode.PRACTICE),
+            initialSlots = initialSlots,
+            broadcastAll = { packets -> BC(*packets) },
+            clientsProvider = { uniqueClients },
+            resultSlotsProvider = { resultSlotSnapshots() },
+            onMatchFinished = { outcome -> settleMatch(outcome) },
+            onReturnToRoom = { session -> backToRoomFromBattle(session) },
+        ).also { session ->
+            for (idx in slots.indices) {
+                if (slots[idx].isOccupied) {
+                    session.world.initSlotStats(idx, slots[idx].bomber.toInt())
                 }
-                BattleSlotState(
-                    slotId = idx,
-                    actor = actor,
-                    teamId = teamIdForSlot(idx),
+            }
+            if (monsterStage != null) {
+                session.monster = MonsterBattleController(
+                    battle = session,
+                    initialMapId = loadedMapId,
+                    initialStage = monsterStage,
+                    chiefSlotProvider = { chiefSlotIndex() },
+                    resolveHumanSlotProvider = { client, reported -> resolveHumanSlot(client, reported) },
+                    onBoardChanged = { nextRef -> activeMapId = nextRef.mapId },
                 )
             }
-            val monsterStage = if (isMonsterMode) MapCatalog.monsterStageOf(loadedMapId) else null
-            val sessionConfig = battleConfig.copy()
-            if (monsterStage != null && sessionConfig.matchTimeoutMs == BattleConfig.DEFAULT_MATCH_TIMEOUT_MS) {
-                sessionConfig.matchTimeoutMs = monsterStage.playTimeMs
-            }
-            val hasServerBots = initialSlots.any { it.actor is BattleActor.ServerBot }
             if (hasServerBots) {
-                BattleUdpBridge.resetBattleLogFlags()
+                session.botRunner = BotBattleRunner(
+                    battle = session,
+                    mapId = loadedMapId,
+                    spawnPixels = spawnPixels,
+                    sendProbe = { botSlot -> BattleUdpBridge.sendProbe(botSlot) },
+                    sendMove = { botSlot, userId, posX, posY, action, seq ->
+                        BattleUdpBridge.sendBotMove(
+                            slotId = botSlot,
+                            userId = userId,
+                            posX = posX,
+                            posY = posY,
+                            action = action,
+                            seq = seq,
+                            sessionKey = 0,
+                        )
+                    },
+                )
             }
-            BattleSession(
-                executor = executor,
-                config = sessionConfig,
-                // 客户端 sub_55596B 实证: sessionType == 14 时全关卡（无论普通小关还是 Boss 关）
-                // CGameContext 槽号恒为 BATTLE_CONTEXT_MONSTER (2)，普通对局恒为 0。
-                contextSlot = if (isMonsterMode) BATTLE_CONTEXT_MONSTER else BATTLE_CONTEXT_NORMAL,
-                mapId = loadedMapId,
-                randomSeed = randomSeed,
-                channelGrade = channelGrade,
-                isPracticeMode = (mode == RoomMode.PRACTICE),
-                initialSlots = initialSlots,
-                broadcastAll = { packets -> BC(*packets) },
-                clientsProvider = { uniqueClients },
-                resultSlotsProvider = { resultSlotSnapshots() },
-                onMatchFinished = { outcome -> settleMatch(outcome) },
-                onReturnToRoom = { session -> backToRoomFromBattle(session) },
-            ).also { session ->
-                for (idx in slots.indices) {
-                    if (slots[idx].isOccupied) {
-                        session.world.initSlotStats(idx, slots[idx].bomber.toInt())
-                    }
-                }
-                if (monsterStage != null) {
-                    session.monster = MonsterBattleController(
-                        battle = session,
-                        initialMapId = loadedMapId,
-                        initialStage = monsterStage,
-                        chiefSlotProvider = { chiefSlotIndex() },
-                        resolveHumanSlotProvider = { client, reported -> resolveHumanSlot(client, reported) },
-                        onBoardChanged = { nextRef -> activeMapId = nextRef.mapId },
-                    )
-                }
-                if (hasServerBots) {
-                    session.botRunner = BotBattleRunner(
-                        battle = session,
-                        mapId = loadedMapId,
-                        spawnPixels = spawnPixels,
-                        sendProbe = { botSlot -> BattleUdpBridge.sendProbe(botSlot) },
-                        sendMove = { botSlot, userId, posX, posY, action, seq ->
-                            BattleUdpBridge.sendBotMove(
-                                slotId = botSlot,
-                                userId = userId,
-                                posX = posX,
-                                posY = posY,
-                                action = action,
-                                seq = seq,
-                                sessionKey = 0,
-                            )
-                        },
-                    )
-                }
-                battle = session
-            }
+            battle = session
         }
         newBattle.start()
         return newBattle
     }
 
     private fun backToRoomFromBattle(session: BattleSession): Boolean {
-        synchronized(battleLock) {
-            if (battle !== session) return false
-        }
+        assertInEventLoop()
+        if (battle !== session) return false
         return backToRoom(sendRoomChain = session.config.reenterRoomAfterBack)
     }
 
@@ -578,15 +596,14 @@ class Room {
         chState: Int = 0,
         force: Boolean = false
     ): Boolean {
-        synchronized(battleLock) {
-            val current = battle
-            if (current != null) {
-                if (!current.claimBackToRoom(force)) return false
-                current.destroy()
-                battle = null
-            } else if (!force) {
-                return false
-            }
+        assertInEventLoop()
+        val current = battle
+        if (current != null) {
+            if (!current.claimBackToRoom(force)) return false
+            current.destroy()
+            battle = null
+        } else if (!force) {
+            return false
         }
 
         // 回房前由每个服务端 Bot 的房间大脑刷新准备态（默认自动重新准备）
@@ -738,10 +755,9 @@ class Room {
 
     /** 销毁当前房间：终止活跃战斗会话并清空全部槽位引用。 */
     fun destroy() {
-        synchronized(battleLock) {
-            battle?.destroy()
-            battle = null
-        }
+        assertInEventLoop()
+        battle?.destroy()
+        battle = null
         slots.forEach { it.clear() }
     }
 
@@ -753,25 +769,21 @@ class Room {
         const val START_ERR_NEED_MORE_PLAYERS = 3
         const val START_ERR_NEED_OPPONENT_TEAM = 4
 
-        private val executor: EventLoop = workerGroup.next()
-        private val lifecycleLock = Any()
-
-        @Volatile
         var current: Room? = null
             private set
 
         /** 进入新房间（先销毁可能残留的旧房间实例），并返回新实例。 */
-        fun enter(room: Room = Room()): Room = synchronized(lifecycleLock) {
+        fun enter(room: Room = Room()): Room {
             val prev = current
             if (prev !== room) {
                 prev?.destroy()
                 current = room
             }
-            room
+            return room
         }
 
         /** 离开并销毁当前房间（若存在）。 */
-        fun leave(): Unit = synchronized(lifecycleLock) {
+        fun leave() {
             current?.destroy()
             current = null
         }
@@ -780,16 +792,15 @@ class Room {
          * 仅当 [client] 属于当前房间槽位时销毁房间（用于连接断开，避免登录短连线或无关连接断开误伤活跃房间）。
          * 当 [allowUnbound] 为 true 且房间未绑定任何客户端连接时也会清理（用于切回大厅的测试或兜底路径）。
          */
-        fun leaveIfMember(client: ClientSocket, allowUnbound: Boolean = false): Boolean =
-            synchronized(lifecycleLock) {
-                val room = current ?: return false
-                val matchesClient = room.slots.any { it.humanClient === client }
-                val unboundRoom = allowUnbound && room.slots.none { it.humanClient != null }
-                if (!matchesClient && !unboundRoom) return false
-                room.destroy()
-                current = null
-                true
-            }
+        fun leaveIfMember(client: ClientSocket, allowUnbound: Boolean = false): Boolean {
+            val room = current ?: return false
+            val matchesClient = room.slots.any { it.humanClient === client }
+            val unboundRoom = allowUnbound && room.slots.none { it.humanClient != null }
+            if (!matchesClient && !unboundRoom) return false
+            room.destroy()
+            current = null
+            return true
+        }
 
         fun npcDefaultBomberForSlot(slotIdx: Int): Int = 20 + (slotIdx - 4).coerceAtLeast(0)
 

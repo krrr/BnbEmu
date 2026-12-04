@@ -282,7 +282,7 @@ class MapItemGeneratorTest {
         assertEquals(1, eatBuf.Decode1) // real itemType=1 (Fire), 不再是 -1/0
 
         // 另测完全无真人客户端的 Room.startGame()：ServerBot-only 房间能独立预计算全图并支持 Bot 炸箱+吃道具
-        val headlessRoom = Room().apply {
+        val headlessRoom = Room(executor = ch.eventLoop()).apply {
             sessionMode = 1
             sessionType = SESSION_TYPE_NORMAL
             battleConfig.gameOverDelayMs = 0

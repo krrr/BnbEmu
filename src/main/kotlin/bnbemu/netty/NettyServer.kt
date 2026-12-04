@@ -107,11 +107,19 @@ object NettyServer {
         })
     }
 
-    /** 优雅停机：销毁活跃房间/战斗、关闭监听端口、停止 Netty 线程组并刷新关闭存档仓储。 */
+    /** 优雅停机：将房间清理归位到对应 EventLoop、关闭监听端口、停止 Netty 线程组并刷新关闭存档仓储。 */
     fun shutdown() {
         if (!shutdownOnce.compareAndSet(false, true)) return
-        runCatching { Room.leave() }
-            .onFailure { println("[NettyServer] 清理房间失败: ${it.message}") }
+        runCatching {
+            val activeRoom = Room.current
+            if (activeRoom != null && !activeRoom.executor.isShuttingDown) {
+                activeRoom.executor.submit { Room.leave() }.syncUninterruptibly()
+            } else if (!workerGroup.isShuttingDown) {
+                workerGroup.next().submit { Room.leave() }.syncUninterruptibly()
+            } else {
+                Room.leave()
+            }
+        }.onFailure { println("[NettyServer] 清理房间失败: ${it.message}") }
         runCatching { PassportServer.stop() }
             .onFailure { println("[NettyServer] 停止 PassportServer 失败: ${it.message}") }
         boundChannels.forEach { ch ->
@@ -169,7 +177,7 @@ object HandlerRouterUDP : SimpleChannelInboundHandler<DatagramPacket>() {
             0 -> {
                 val userId = if (buf.readableBytes() >= 4 + crcLenUDP) buf.readInt() else 0
                 BattleUdpBridge.learnHumanEndpoint(sender, "udp3839/op0")
-                Room.current?.battle?.onHumanUdpProbe(sender)
+                Room.current?.let { r -> r.post { r.battle?.onHumanUdpProbe(sender) } }
                 // CWaitForLoginDlg::OnAckUDPCommunication
                 ctx.sendUDP(sender, 2) {}
             }
@@ -177,13 +185,13 @@ object HandlerRouterUDP : SimpleChannelInboundHandler<DatagramPacket>() {
             1 -> {
                 val userId = if (buf.readableBytes() >= 4 + crcLenUDP) buf.readInt() else 0
                 BattleUdpBridge.learnHumanEndpoint(sender, "udp3839/op1")
-                Room.current?.battle?.onHumanUdpProbe(sender)
+                Room.current?.let { r -> r.post { r.battle?.onHumanUdpProbe(sender) } }
             }
 
             11 -> {
                 val userId = if (buf.readableBytes() >= 4 + crcLenUDP) buf.readInt() else 0
                 BattleUdpBridge.learnHumanEndpoint(sender, "udp3839/op11")
-                Room.current?.battle?.onHumanUdpProbe(sender)
+                Room.current?.let { r -> r.post { r.battle?.onHumanUdpProbe(sender) } }
             }
 
             else -> {}

@@ -42,10 +42,10 @@ import bnbemu.packet.battle.WINNER_TEAM_AI
 import bnbemu.packet.battle.WINNER_TEAM_DRAW
 import bnbemu.packet.battle.WINNER_TEAM_HUMAN
 import io.netty.channel.EventLoop
+import io.netty.util.concurrent.AbstractScheduledEventExecutor
 import io.netty.util.concurrent.ScheduledFuture
 import org.tinylog.kotlin.Logger
 import java.net.InetSocketAddress
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 // ============================================================================
@@ -254,7 +254,30 @@ class BattleSession(
         val delayMs: Int,
     )
 
-    private val matchLock = Any()
+    private val clockOriginWallMs: Long = System.currentTimeMillis()
+    private val clockOriginNano: Long =
+        (executor as? AbstractScheduledEventExecutor)?.ticker()?.nanoTime() ?: System.nanoTime()
+
+    /** 断言当前调用位于本战斗会话所属的单线程 [executor] EventLoop 内。 */
+    internal fun assertInEventLoop() {
+        check(executor.inEventLoop()) {
+            "BattleSession 操作必须在所属 EventLoop 内执行，当前线程=${Thread.currentThread().name}"
+        }
+    }
+
+    /**
+     * 基于所属 [executor] 的统一单调时钟（毫秒）：
+     * - 线上使用系统单调时钟，起始锚点为开局墙钟时间；
+     * - 单测绑定 [io.netty.channel.embedded.EmbeddedChannel.eventLoop] 时自动跟随 `advanceTimeBy(...)` 推进。
+     */
+    internal fun nowMs(): Long {
+        val ticker = (executor as? AbstractScheduledEventExecutor)?.ticker()
+        return if (ticker != null) {
+            clockOriginWallMs + TimeUnit.NANOSECONDS.toMillis(ticker.nanoTime() - clockOriginNano)
+        } else {
+            System.currentTimeMillis()
+        }
+    }
 
     private val mapTemplate = MapCatalog.of(mapId)
     private val precomputedItems: PrecomputedMapItems = mapTemplate?.let { tpl ->
@@ -302,7 +325,6 @@ class BattleSession(
     val boardWidth: Int get() = world.width
     val boardHeight: Int get() = world.height
 
-    @Volatile
     var phase: Phase = Phase.CREATED
         private set
 
@@ -317,12 +339,10 @@ class BattleSession(
         get() = slotStates.count { it.hasSeat }
 
     /** 怪物模式（StageClear / Mode 14）控制器；仅怪物模式对局实例化，随本会话销毁自动释放。 */
-    @Volatile
     var monster: MonsterBattleController? = null
         internal set
 
     /** 服务端 PvP Bot 局内驱动器；仅存在 [BattleActor.ServerBot] 时挂载，随本会话销毁自动释放。 */
-    @Volatile
     var botRunner: BotBattleRunner? = null
         internal set
 
@@ -337,37 +357,27 @@ class BattleSession(
     /** 返回当前全部活跃水泡的解耦副本列表（供测试/诊断安全读取，避免暴露 [sim] 池内复用对象）。 */
     fun activeBombs(): List<SimBomb> = sim.copyActiveBombs()
 
-    private val movableBoxes = ConcurrentHashMap<Int, MovableBoxState>()
-    private val movableBoxSentAt = ConcurrentHashMap<Int, Long>()
-    private val bombMoves = ConcurrentHashMap<Int, BombMoveState>()
-    private val bombMoveSentAt = ConcurrentHashMap<Int, Long>()
-    private val dartDetonations = ConcurrentHashMap<Int, DartDetonation>()
-    private val dartDetonationFutures: MutableSet<ScheduledFuture<*>> = ConcurrentHashMap.newKeySet()
-    private val launchedBombActivations = ConcurrentHashMap<Int, ScheduledFuture<*>>()
-    private val managedFutures: MutableSet<ScheduledFuture<*>> = ConcurrentHashMap.newKeySet()
+    private val movableBoxes = HashMap<Int, MovableBoxState>()
+    private val movableBoxSentAt = HashMap<Int, Long>()
+    private val bombMoves = HashMap<Int, BombMoveState>()
+    private val bombMoveSentAt = HashMap<Int, Long>()
+    private val dartDetonations = HashMap<Int, DartDetonation>()
+    private val dartDetonationFutures = HashSet<ScheduledFuture<*>>()
+    private val launchedBombActivations = HashMap<Int, ScheduledFuture<*>>()
+    private val managedFutures = HashSet<ScheduledFuture<*>>()
 
-    @Volatile
     private var matchStartTimeMs = 0L
-
-    @Volatile
     private var lastTickAtMs = 0L
 
     /** 是否已经触发结算调度 (防止重复调度) */
-    @Volatile
     var gameOverSent = false
         private set
 
     /** 是否已经实际发出 op 169/150 (在 gameOverDelayMs 缓冲期内为 false, 供同灭升级平局判断) */
-    @Volatile
     private var resultDispatched = false
 
-    @Volatile
     private var pendingOutcome: MatchOutcome? = null
-
-    @Volatile
     private var pendingTrigger: MatchEndTrigger? = null
-
-    @Volatile
     private var backSent = false
 
     private var tickFuture: ScheduledFuture<*>? = null
@@ -391,43 +401,42 @@ class BattleSession(
 
     /** 启动对局主循环 (tick 定时任务与开局计时)。 */
     fun start() {
-        synchronized(matchLock) {
-            if (phase == Phase.DESTROYED) return
-            tickFuture?.cancel(false)
-            gameOverFuture?.cancel(false)
-            backToRoomFuture?.cancel(false)
-            gameOverFuture = null
-            backToRoomFuture = null
+        assertInEventLoop()
+        if (phase == Phase.DESTROYED) return
+        tickFuture?.cancel(false)
+        gameOverFuture?.cancel(false)
+        backToRoomFuture?.cancel(false)
+        gameOverFuture = null
+        backToRoomFuture = null
 
-            // 每局开局把槽位生命状态重置成 (座位上有人 ? ALIVE : OUT_OF_MATCH) 并清结算标志。
-            //
-            // 参战槽位 (座位上有人) 置 ALIVE，空槽置 OUT_OF_MATCH —— 保留"空槽"这个第三态，
-            // 而不是简单把所有槽位都置 ALIVE，否则 [onBomberDie] 的守卫挡不住
-            // "给根本没有 bomber 的槽位广播 op 159" 这类错位/迟到上报。
-            //
-            // 这里同时把"谁参战"定格成一局开始时的快照：对局中途有人离开也不会把他从结算名单里
-            // 抹掉（人是这一局的参战者，离开只是掉线）。
-            //
-            // ⚠️ 将来若支持"中途入座"，新玩家入座时必须把该槽位置回 [SlotMatchState.ALIVE]，
-            //    否则他的阵亡上报会被当成"不参战/重复上报"吞掉，该玩家阵亡后对局永远不会结束。
-            gameOverSent = false
-            resultDispatched = false
-            pendingOutcome = null
-            pendingTrigger = null
-            backSent = false
-            slotStates.forEach {
-                it.matchState = if (it.hasSeat) SlotMatchState.ALIVE else SlotMatchState.OUT_OF_MATCH
-                it.isTrapped = false
-                it.trappedUntilMs = 0L
-            }
-            phase = Phase.RUNNING
-            val now = System.currentTimeMillis()
-            matchStartTimeMs = now
-            lastTickAtMs = now
-            sim.syncClock(now, resetElapsed = true)
-            botRunner?.init(now)
-            tickFuture = executor.scheduleAtFixedRate(::onTick, 0, BattleConfig.TICK_INTERVAL_MS, TimeUnit.MILLISECONDS)
+        // 每局开局把槽位生命状态重置成 (座位上有人 ? ALIVE : OUT_OF_MATCH) 并清结算标志。
+        //
+        // 参战槽位 (座位上有人) 置 ALIVE，空槽置 OUT_OF_MATCH —— 保留"空槽"这个第三态，
+        // 而不是简单把所有槽位都置 ALIVE，否则 [onBomberDie] 的守卫挡不住
+        // "给根本没有 bomber 的槽位广播 op 159" 这类错位/迟到上报。
+        //
+        // 这里同时把"谁参战"定格成一局开始时的快照：对局中途有人离开也不会把他从结算名单里
+        // 抹掉（人是这一局的参战者，离开只是掉线）。
+        //
+        // ⚠️ 将来若支持"中途入座"，新玩家入座时必须把该槽位置回 [SlotMatchState.ALIVE]，
+        //    否则他的阵亡上报会被当成"不参战/重复上报"吞掉，该玩家阵亡后对局永远不会结束。
+        gameOverSent = false
+        resultDispatched = false
+        pendingOutcome = null
+        pendingTrigger = null
+        backSent = false
+        slotStates.forEach {
+            it.matchState = if (it.hasSeat) SlotMatchState.ALIVE else SlotMatchState.OUT_OF_MATCH
+            it.isTrapped = false
+            it.trappedUntilMs = 0L
         }
+        phase = Phase.RUNNING
+        val now = nowMs()
+        matchStartTimeMs = now
+        lastTickAtMs = now
+        sim.syncClock(now, resetElapsed = true)
+        botRunner?.init(now)
+        tickFuture = executor.scheduleAtFixedRate(::onTick, 0, BattleConfig.TICK_INTERVAL_MS, TimeUnit.MILLISECONDS)
     }
 
     // CGameSession::Update - 定时更新水泡倒计时并广播爆炸状态；超过对局时限 (默认 3 分钟) 自动判平局结束
@@ -436,15 +445,13 @@ class BattleSession(
     // 绝不可在此追加发送 S→C op 148 (CA.exe 0x0054BA1A -> 0x00477CEF), 因为 op 148 实为
     // DropObstacleResult (放置地面障碍物: 1=地雷, 2=陷阱, 3=香蕉皮 Item/BananaGround, 4=图钉 Item/PushpinGround)!
     private fun onTick() {
-        if (isDestroyed) return
-        val now = System.currentTimeMillis()
+        assertInEventLoop()
+        if (phase != Phase.RUNNING) return
+        val now = nowMs()
         val dtMs = (now - lastTickAtMs).coerceIn(1L, 200L)
         lastTickAtMs = now
-        val timedOut = synchronized(matchLock) {
-            if (phase != Phase.RUNNING) return
-            !gameOverSent && config.matchTimeoutMs > 0L && matchStartTimeMs > 0L &&
-                (now - matchStartTimeMs >= config.matchTimeoutMs)
-        }
+        val timedOut = !gameOverSent && config.matchTimeoutMs > 0L && matchStartTimeMs > 0L &&
+            (now - matchStartTimeMs >= config.matchTimeoutMs)
         if (timedOut) {
             onMatchTimeout()
             return
@@ -487,8 +494,9 @@ class BattleSession(
 
     // CGameSession::OnRequestAirplane
     fun onRequestAirplane(items: List<AirplaneItem>): Boolean {
+        assertInEventLoop()
         if (isDestroyed) return false
-        val now = System.currentTimeMillis()
+        val now = nowMs()
         if (lastAirplaneTime + 7000 > now) return false
         val scheduledTime = now + 2000
         lastAirplaneTime = scheduledTime
@@ -514,13 +522,14 @@ class BattleSession(
         targetY: Int,
         slotId: Int
     ): Boolean {
+        assertInEventLoop()
         if (isDestroyed) return false
         // boxSeq/末尾字节都是 E1/E2 原样字段, 只做宽度兜底, 不做语义过滤:
         // 末尾字节是客户端 CGameMsgCache 待确认队列下标, 收到的这一端 (0x565CE0 第 6 参数) 并不使用,
         // 过滤掉反而可能让某些槽位的推箱永远不生效。
         if (boxSeq !in 0..0xFFFF || slotId !in 0..0xFF) return false
 
-        val now = System.currentTimeMillis()
+        val now = nowMs()
         val next = MovableBoxState(gridX, gridY, targetX, targetY, slotId)
         val prev = movableBoxes[boxSeq]
         if (prev == next && now - (movableBoxSentAt[boxSeq] ?: 0L) < config.movableBoxDedupeWindowMs) {
@@ -544,6 +553,7 @@ class BattleSession(
     //   · 坐标越界时客户端 0x55EAC3 会整包丢弃, 发了也是白发, 直接不发。
     // 不做去重: op 124 是按键一次发一次 (直发, 不走 CGameMsgCache 待确认队列), 不存在帧级重发。
     fun onDrill(gridX: Int, gridY: Int, slotId: Int, action: Int): Boolean {
+        assertInEventLoop()
         if (isDestroyed) return false
         if (slotId !in slotStates.indices) {
             if (debugMode) Logger.debug("[BattleSession] op124 电钻: 非法槽位 slot=$slotId, 丢弃")
@@ -554,7 +564,7 @@ class BattleSession(
             return false
         }
 
-        world.onDrill(row = gridX, col = gridY, nowMs = System.currentTimeMillis())
+        world.onDrill(row = gridX, col = gridY, nowMs = nowMs())
         broadcast(DrillResult(gridX, gridY, slotId, action))
         if (debugMode) {
             Logger.debug(
@@ -576,8 +586,9 @@ class BattleSession(
         toY: Int,
         moveDuration: Int
     ): Boolean {
+        assertInEventLoop()
         if (isDestroyed) return false
-        val now = System.currentTimeMillis()
+        val now = nowMs()
         val next = BombMoveState(kind, bombId, fromX, fromY, toX, toY)
         val prev = bombMoves[bombId]
         if (prev == next && now - (bombMoveSentAt[bombId] ?: 0L) < config.bombMoveDedupeWindowMs) {
@@ -644,6 +655,7 @@ class BattleSession(
         delayMs: Int,
         broadcast: Boolean = true
     ): Boolean {
+        assertInEventLoop()
         if (isDestroyed) return false
         if (!world.inBounds(gridX, gridY)) return false
 
@@ -684,13 +696,14 @@ class BattleSession(
             val packet = SetBombState(bomb.id, state = 0)
             if (delay == 0L) {
                 broadcast(packet)
-                world.onBombExploded(bomb.gridRow, bomb.gridCol, bomb.power, System.currentTimeMillis())
+                world.onBombExploded(bomb.gridRow, bomb.gridCol, bomb.power, nowMs())
             } else {
                 var scheduled: ScheduledFuture<*>? = null
                 scheduled = executor.schedule({
                     scheduled?.let { dartDetonationFutures.remove(it) }
+                    if (isDestroyed) return@schedule
                     broadcast(packet)
-                    world.onBombExploded(bomb.gridRow, bomb.gridCol, bomb.power, System.currentTimeMillis())
+                    world.onBombExploded(bomb.gridRow, bomb.gridCol, bomb.power, nowMs())
                 }, delay, TimeUnit.MILLISECONDS)
                 dartDetonationFutures.add(scheduled)
             }
@@ -722,19 +735,18 @@ class BattleSession(
     //   在缓冲期内若另一方也全灭则升级为平局。
     //   顺序 op 169 InitGameResult → op 150 GameResult（缺 169/150 不弹结算窗）。
     fun onBomberDie(slotId: Int) {
+        assertInEventLoop()
         if (monster?.isTransitioningOrLoading == true) return
         if (slotId !in slotStates.indices) return
         val slot = slotStates[slotId]
-        synchronized(matchLock) {
-            if (phase != Phase.RUNNING || resultDispatched) return
-            // 只有"参战且存活"的槽位才接受阵亡上报:
-            //   · DEAD         → 重复上报 (CGameMsgCache 重发 / 抓包残流 / 连续两次 OnDie), 忽略
-            //   · OUT_OF_MATCH → 空槽的错位/迟到上报, 忽略, 绝不能给没有 bomber 的槽位发 op 159
-            if (slot.matchState != SlotMatchState.ALIVE) return
-            slot.matchState = SlotMatchState.DEAD
-            slot.isTrapped = false
-            slot.trappedUntilMs = 0L
-        }
+        if (phase != Phase.RUNNING || resultDispatched) return
+        // 只有"参战且存活"的槽位才接受阵亡上报:
+        //   · DEAD         → 重复上报 (CGameMsgCache 重发 / 抓包残流 / 连续两次 OnDie), 忽略
+        //   · OUT_OF_MATCH → 空槽的错位/迟到上报, 忽略, 绝不能给没有 bomber 的槽位发 op 159
+        if (slot.matchState != SlotMatchState.ALIVE) return
+        slot.matchState = SlotMatchState.DEAD
+        slot.isTrapped = false
+        slot.trappedUntilMs = 0L
 
         // 阵亡广播 = 两条包配合:
         //   1) S→C op159 BomberDie(slot) —— 客户端 0x0054C378: 置状态 17、清队伍桶、
@@ -761,53 +773,51 @@ class BattleSession(
     }
 
     fun onLastTeamStanding(slotId: Int) {
+        assertInEventLoop()
         // 怪物模式（Mode 14）胜负完全由怪物通关目标决定，不走客户端"只剩一队"（否则 2P 开局即误判胜利）
         if (monster != null) return
         if (slotId !in slotStates.indices) return
-        synchronized(matchLock) {
-            if (phase != Phase.RUNNING || gameOverSent) return
+        if (phase != Phase.RUNNING || gameOverSent) return
 
-            // 单座位房 (1 人无对手) 客户端从第一帧就会满足"只剩一队", 那不是胜负而是没对手;
-            // 真正参战的房间至少要有两个座位
-            if (activeSlotCount < 2) return
+        // 单座位房 (1 人无对手) 客户端从第一帧就会满足"只剩一队", 那不是胜负而是没对手;
+        // 真正参战的房间至少要有两个座位
+        if (activeSlotCount < 2) return
 
-            val winner = slotStates[slotId]
-            // 空槽上报丢弃: 客户端只会替参战存活槽位发这个包
-            if (!winner.hasSeat) return
+        val winner = slotStates[slotId]
+        // 空槽上报丢弃: 客户端只会替参战存活槽位发这个包
+        if (!winner.hasSeat) return
 
-            val winnerTeam = winner.teamId
-            // 落败阵营一律补记 DEAD, 让 matchState 与服务端认知一致
-            slotStates.forEach { s ->
-                if (s.hasSeat && s.teamId != winnerTeam) {
-                    s.matchState = SlotMatchState.DEAD
-                    s.isTrapped = false
-                    s.trappedUntilMs = 0L
-                }
+        val winnerTeam = winner.teamId
+        // 落败阵营一律补记 DEAD, 让 matchState 与服务端认知一致
+        slotStates.forEach { s ->
+            if (s.hasSeat && s.teamId != winnerTeam) {
+                s.matchState = SlotMatchState.DEAD
+                s.isTrapped = false
+                s.trappedUntilMs = 0L
             }
-
-            // action=0x60 是每帧重发的, 这里靠 gameOverSent 去重
-            emitMatchResultLocked(
-                outcome = MatchOutcome.TeamWin(winnerTeam),
-                winnerSlot = slotId,
-                trigger = MatchEndTrigger.LAST_TEAM_STANDING
-            )
         }
+
+        // action=0x60 是每帧重发的, 这里靠 gameOverSent 去重
+        emitMatchResult(
+            outcome = MatchOutcome.TeamWin(winnerTeam),
+            winnerSlot = slotId,
+            trigger = MatchEndTrigger.LAST_TEAM_STANDING
+        )
     }
 
     /** 对局超时（默认 3 分钟 = 180,000ms，怪物模式默认 120,000ms）：普通/练习判平局，怪物模式判失败。 */
     fun onMatchTimeout() {
-        synchronized(matchLock) {
-            if (phase != Phase.RUNNING || gameOverSent) return
-            if (monster?.isTransitioningOrLoading == true) return
-            val timeoutOutcome: MatchOutcome =
-                if (monster != null) MatchOutcome.TeamWin(WINNER_TEAM_AI) else MatchOutcome.Draw
-            emitMatchResultLocked(
-                outcome = timeoutOutcome,
-                winnerSlot = -1,
-                trigger = MatchEndTrigger.TIMEOUT,
-                detail = "对局超时(${config.matchTimeoutMs}ms)"
-            )
-        }
+        assertInEventLoop()
+        if (phase != Phase.RUNNING || gameOverSent) return
+        if (monster?.isTransitioningOrLoading == true) return
+        val timeoutOutcome: MatchOutcome =
+            if (monster != null) MatchOutcome.TeamWin(WINNER_TEAM_AI) else MatchOutcome.Draw
+        emitMatchResult(
+            outcome = timeoutOutcome,
+            winnerSlot = -1,
+            trigger = MatchEndTrigger.TIMEOUT,
+            detail = "对局超时(${config.matchTimeoutMs}ms)"
+        )
     }
 
     /**
@@ -816,53 +826,51 @@ class BattleSession(
      * - 单阵营对局（`allTeams.size == 1`，如怪物模式/纯单人房）：全灭 → `TeamWin(WINNER_TEAM_AI)`，否则继续。
      */
     private fun finishMatchIfDecided() {
-        synchronized(matchLock) {
-            if (phase != Phase.RUNNING || resultDispatched) return
+        if (phase != Phase.RUNNING || resultDispatched) return
 
-            val seated = slotStates.filter { it.hasSeat }
-            if (seated.isEmpty()) return
+        val seated = slotStates.filter { it.hasSeat }
+        if (seated.isEmpty()) return
 
-            val allTeams = seated.map { it.teamId }.distinct()
-            val aliveByTeam = seated.filter { it.isAlive }.groupBy { it.teamId }
+        val allTeams = seated.map { it.teamId }.distinct()
+        val aliveByTeam = seated.filter { it.isAlive }.groupBy { it.teamId }
 
-            val outcome: MatchOutcome
-            val winnerSlot: Int
-            if (allTeams.size <= 1) {
-                // 单阵营（怪物模式或无对手单人房）：只有全灭才结算失败
-                if (aliveByTeam.isNotEmpty()) return
-                outcome = MatchOutcome.TeamWin(WINNER_TEAM_AI)
-                winnerSlot = -1
-            } else {
-                when (aliveByTeam.size) {
-                    0 -> {
-                        outcome = MatchOutcome.Draw
-                        winnerSlot = -1
-                    }
-                    1 -> {
-                        val (winTeam, survivors) = aliveByTeam.entries.single()
-                        outcome = MatchOutcome.TeamWin(winTeam)
-                        winnerSlot = survivors.first().slotId
-                    }
-                    else -> return // 至少还有两支队伍存活，继续打
+        val outcome: MatchOutcome
+        val winnerSlot: Int
+        if (allTeams.size <= 1) {
+            // 单阵营（怪物模式或无对手单人房）：只有全灭才结算失败
+            if (aliveByTeam.isNotEmpty()) return
+            outcome = MatchOutcome.TeamWin(WINNER_TEAM_AI)
+            winnerSlot = -1
+        } else {
+            when (aliveByTeam.size) {
+                0 -> {
+                    outcome = MatchOutcome.Draw
+                    winnerSlot = -1
                 }
+                1 -> {
+                    val (winTeam, survivors) = aliveByTeam.entries.single()
+                    outcome = MatchOutcome.TeamWin(winTeam)
+                    winnerSlot = survivors.first().slotId
+                }
+                else -> return // 至少还有两支队伍存活，继续打
             }
+        }
 
-            if (!gameOverSent) {
-                emitMatchResultLocked(
-                    outcome = outcome,
-                    winnerSlot = winnerSlot,
-                    trigger = MatchEndTrigger.DEATH_REPORT,
-                    detail = "存活阵营=${aliveByTeam.mapValues { (_, v) -> v.map { it.slotId } }}"
-                )
-            } else if (pendingTrigger == MatchEndTrigger.DEATH_REPORT && outcome == MatchOutcome.Draw) {
-                // 在 gameOverDelayMs 动画缓冲期内另一阵营也全灭（同炸弹/同帧双灭），由单方胜负升级为平局
-                pendingOutcome = MatchOutcome.Draw
-                Logger.info("[BattleSession] 双方同时全灭，结算结果升级为平局")
-            }
+        if (!gameOverSent) {
+            emitMatchResult(
+                outcome = outcome,
+                winnerSlot = winnerSlot,
+                trigger = MatchEndTrigger.DEATH_REPORT,
+                detail = "存活阵营=${aliveByTeam.mapValues { (_, v) -> v.map { it.slotId } }}"
+            )
+        } else if (pendingTrigger == MatchEndTrigger.DEATH_REPORT && outcome == MatchOutcome.Draw) {
+            // 在 gameOverDelayMs 动画缓冲期内另一阵营也全灭（同炸弹/同帧双灭），由单方胜负升级为平局
+            pendingOutcome = MatchOutcome.Draw
+            Logger.info("[BattleSession] 双方同时全灭，结算结果升级为平局")
         }
     }
 
-    private fun emitMatchResultLocked(
+    private fun emitMatchResult(
         outcome: MatchOutcome,
         winnerSlot: Int,
         trigger: MatchEndTrigger,
@@ -883,13 +891,10 @@ class BattleSession(
         )
 
         gameOverFuture = executor.schedule({
-            val finalOutcome: MatchOutcome
-            synchronized(matchLock) {
-                if (phase == Phase.DESTROYED || resultDispatched) return@schedule
-                resultDispatched = true
-                phase = Phase.RESULT_DISPATCHED
-                finalOutcome = pendingOutcome ?: outcome
-            }
+            if (phase == Phase.DESTROYED || resultDispatched) return@schedule
+            resultDispatched = true
+            phase = Phase.RESULT_DISPATCHED
+            val finalOutcome = pendingOutcome ?: outcome
             val settlement = onMatchFinished(finalOutcome)
             val missionClear = trigger == MatchEndTrigger.MONSTER_CLEAR &&
                 finalOutcome is MatchOutcome.TeamWin && finalOutcome.teamId == WINNER_TEAM_HUMAN
@@ -919,11 +924,12 @@ class BattleSession(
     }
 
     /** 抢占本局回房发送权（避免自动定时回房与手动触发重发）。 */
-    internal fun claimBackToRoom(force: Boolean): Boolean = synchronized(matchLock) {
+    internal fun claimBackToRoom(force: Boolean): Boolean {
+        assertInEventLoop()
         if (phase == Phase.DESTROYED) return false
         if (backSent && !force) return false
         backSent = true
-        true
+        return true
     }
 
     /**
@@ -1046,14 +1052,13 @@ class BattleSession(
      * @return true 表示确实下线了复活的 160 包
      */
     fun reviveBomber(slotId: Int): Boolean {
+        assertInEventLoop()
         if (isDestroyed || slotId !in slotStates.indices) return false
-        synchronized(matchLock) {
-            if (phase != Phase.RUNNING || gameOverSent) return false   // 已经结算, 复活没有意义
-            val slot = slotStates[slotId]
-            if (!slot.hasSeat) return false                            // 空槽没有 bomber 可复活
-            if (slot.matchState != SlotMatchState.DEAD) return false
-            slot.matchState = SlotMatchState.ALIVE
-        }
+        if (phase != Phase.RUNNING || gameOverSent) return false   // 已经结算, 复活没有意义
+        val slot = slotStates[slotId]
+        if (!slot.hasSeat) return false                            // 空槽没有 bomber 可复活
+        if (slot.matchState != SlotMatchState.DEAD) return false
+        slot.matchState = SlotMatchState.ALIVE
         broadcast(ReviveBomber(slotId))
         Logger.info("[BattleSession] ReviveBomber slot=$slotId")
         return true
@@ -1063,6 +1068,7 @@ class BattleSession(
 
     /** 排程延时激活; 到点由 [activateLaunchedBomb] 检查水泡是否还活着再决定发不发。 */
     fun scheduleLaunchedBombActivation(bombId: Int) {
+        assertInEventLoop()
         if (isDestroyed) return
         val delay = config.launchedBombActivationDelayMs.coerceAtLeast(0)
         launchedBombActivations[bombId]?.cancel(false)
@@ -1079,6 +1085,7 @@ class BattleSession(
      * @return 是否真的下发; 水泡已被提前引爆 (飞镖/钉子 [onBombHit] 或 [onTick] 到期移除) 时跳过并返回 false。
      */
     fun activateLaunchedBomb(bombId: Int): Boolean {
+        assertInEventLoop()
         launchedBombActivations.remove(bombId) ?: return false
         if (isDestroyed) return false
         val stillAlive = sim.findBombById(bombId)?.let { it.state != 0 } ?: false
@@ -1106,8 +1113,9 @@ class BattleSession(
         fuseMs: Long = config.bombFuseMs,
         landingFuseMs: Long = 2000L,
     ): Int {
+        assertInEventLoop()
         if (isDestroyed) return -1
-        val now = System.currentTimeMillis()
+        val now = nowMs()
         val id = bombId ?: nextBombId++
         if (id >= nextBombId) {
             nextBombId = id + 1
@@ -1148,8 +1156,9 @@ class BattleSession(
     }
 
     fun onHumanUdpProbe(sender: InetSocketAddress) {
+        assertInEventLoop()
         if (isDestroyed || phase != Phase.RUNNING) return
-        botRunner?.respondProbes(System.currentTimeMillis())
+        botRunner?.respondProbes(nowMs())
     }
 
     /**
@@ -1183,7 +1192,7 @@ class BattleSession(
         row: Int,
         col: Int,
         flag: Int,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = nowMs(),
     ) {
         if (isDestroyed) return
         when (flag) {
@@ -1234,7 +1243,7 @@ class BattleSession(
     }
 
     /** 同步真人受困上报（C→S op 154 `action = 2`），使服务端 Bot 能感知并救队友或补刀。 */
-    fun onHumanTrappedReport(slotId: Int, nowMs: Long = System.currentTimeMillis()) {
+    fun onHumanTrappedReport(slotId: Int, nowMs: Long = nowMs()) {
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
         val state = slotStates.getOrNull(slotId) ?: return
         if (!state.hasSeat || !state.isAlive) return
@@ -1324,7 +1333,7 @@ class BattleSession(
         gridRow: Int,
         gridCol: Int,
         power: Int = 1,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = nowMs(),
     ): Int {
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return -1
         val state = slotStates.getOrNull(slotId) ?: return -1
@@ -1351,7 +1360,7 @@ class BattleSession(
     }
 
     /** 将服务端 Bot 置入被水泡困住态并广播 S→C op 146 state=2。 */
-    fun trapBotSlot(slotId: Int, x: Int, y: Int, nowMs: Long = System.currentTimeMillis()): Boolean {
+    fun trapBotSlot(slotId: Int, x: Int, y: Int, nowMs: Long = nowMs()): Boolean {
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return false
         val state = slotStates.getOrNull(slotId) ?: return false
         if (!state.hasSeat || !state.isAlive || state.isTrapped) return false
@@ -1418,7 +1427,7 @@ class BattleSession(
         val targets = cells.distinct().filter { (row, col) -> template?.containsCell(col, row) != false }
         if (targets.isEmpty()) return
 
-        val now = System.currentTimeMillis()
+        val now = nowMs()
         targets.forEach { (row, col) ->
             if (isDestroyed) return@forEach
             val id = allocateScriptBombId()
@@ -1453,19 +1462,19 @@ class BattleSession(
         }
     }
 
-    private val dynamicItemLock = Any()
     private var nextDynamicItemSeq = DYNAMIC_ITEM_SEQ_FIRST
 
     /**
      * 分配 `CItemMan` 动态道具序号（`600..999` 循环），供 `S→C op 183` 与 `S→C op 295` 共用。
      */
-    internal fun allocateDynamicItemSeq(): Int = synchronized(dynamicItemLock) {
+    internal fun allocateDynamicItemSeq(): Int {
+        assertInEventLoop()
         val seq = nextDynamicItemSeq
         nextDynamicItemSeq = if (seq >= DYNAMIC_ITEM_SEQ_LAST) DYNAMIC_ITEM_SEQ_FIRST else seq + 1
-        seq
+        return seq
     }
 
-    internal fun resetDynamicItemSeq() = synchronized(dynamicItemLock) {
+    internal fun resetDynamicItemSeq() {
         nextDynamicItemSeq = DYNAMIC_ITEM_SEQ_FIRST
     }
 
@@ -1482,6 +1491,7 @@ class BattleSession(
         sourceY: Int,
         cells: List<Pair<Int, Int>>,
     ) {
+        assertInEventLoop()
         if (isDestroyed || gameOverSent) return
         if (!isActiveClient(client)) return
         if (itemId !in 1..255) return
@@ -1491,7 +1501,7 @@ class BattleSession(
             .take(255)
         if (targets.isEmpty()) return
 
-        val now = System.currentTimeMillis()
+        val now = nowMs()
         val drops = targets.map { (row, col) ->
             val seq = allocateDynamicItemSeq()
             world.addGroundItem(itemSeq = seq, row = row, col = col, itemType = itemId, nowMs = now)
@@ -1546,18 +1556,18 @@ class BattleSession(
 
     /** 怪物模式最终关通关胜利（header[0] missionClear = true）。 */
     internal fun finishMonsterVictory(winnerSlot: Int, detail: String = "") {
-        synchronized(matchLock) {
-            emitMatchResultLocked(
-                outcome = MatchOutcome.TeamWin(WINNER_TEAM_HUMAN),
-                winnerSlot = winnerSlot,
-                trigger = MatchEndTrigger.MONSTER_CLEAR,
-                detail = detail,
-            )
-        }
+        assertInEventLoop()
+        emitMatchResult(
+            outcome = MatchOutcome.TeamWin(WINNER_TEAM_HUMAN),
+            winnerSlot = winnerSlot,
+            trigger = MatchEndTrigger.MONSTER_CLEAR,
+            detail = detail,
+        )
     }
 
     /** 分配一个尚未在活跃炸弹列表中的怪物泡 ID（0x6000..0x7FFF），供瞬爆泡使用。 */
     internal fun allocateMonsterBombId(): Int? {
+        assertInEventLoop()
         if (isDestroyed) return null
         repeat(MONSTER_BOMB_ID_LAST - MONSTER_BOMB_ID_FIRST + 1) {
             val candidate = nextMonsterBombId
@@ -1575,9 +1585,10 @@ class BattleSession(
         fuseMs: Long = config.bombFuseMs,
         landingFuseMs: Long = 2000L,
     ): Int? {
+        assertInEventLoop()
         if (isDestroyed) return null
         val id = allocateMonsterBombId() ?: return null
-        val now = System.currentTimeMillis()
+        val now = nowMs()
         val registered = sim.registerBomb(
             bombId = id,
             ownerSlotId = MONSTER_BOMB_SLOT,
@@ -1600,6 +1611,7 @@ class BattleSession(
 
     /** 调度受本会话生命周期托管的延时任务；会话 [destroy] 时自动取消，防止定时泄漏。 */
     internal fun scheduleManagedTask(delayMs: Long, task: () -> Unit): ScheduledFuture<*>? {
+        assertInEventLoop()
         if (isDestroyed) return null
         var scheduled: ScheduledFuture<*>? = null
         scheduled = executor.schedule({
@@ -1612,56 +1624,53 @@ class BattleSession(
 
     /** 怪物模式中间小关通关后暂停仿真循环并清空残留炸弹，保留会话用于无缝换盘（不发 BackToRoom）。 */
     internal fun pauseForStageTransition() {
-        synchronized(matchLock) {
-            tickFuture?.cancel(false)
-            tickFuture = null
-        }
+        assertInEventLoop()
+        tickFuture?.cancel(false)
+        tickFuture = null
         clearSimulationState()
     }
 
     /** 怪物模式客户端回 `C131` 换盘加载完毕后重启仿真循环并重置新一关的时限与玩家存活态。 */
     internal fun resumeAfterStageTransition(newMatchTimeoutMs: Long) {
-        synchronized(matchLock) {
-            if (phase == Phase.DESTROYED) return
-            tickFuture?.cancel(false)
-            config.matchTimeoutMs = newMatchTimeoutMs
-            slotStates.forEach {
-                it.matchState = if (it.hasSeat) SlotMatchState.ALIVE else SlotMatchState.OUT_OF_MATCH
-                it.isTrapped = false
-                it.trappedUntilMs = 0L
-            }
-            phase = Phase.RUNNING
-            val now = System.currentTimeMillis()
-            matchStartTimeMs = now
-            lastTickAtMs = now
-            sim.syncClock(now, resetElapsed = true)
-            tickFuture = executor.scheduleAtFixedRate(::onTick, 0, BattleConfig.TICK_INTERVAL_MS, TimeUnit.MILLISECONDS)
+        assertInEventLoop()
+        if (phase == Phase.DESTROYED) return
+        tickFuture?.cancel(false)
+        config.matchTimeoutMs = newMatchTimeoutMs
+        slotStates.forEach {
+            it.matchState = if (it.hasSeat) SlotMatchState.ALIVE else SlotMatchState.OUT_OF_MATCH
+            it.isTrapped = false
+            it.trappedUntilMs = 0L
         }
+        phase = Phase.RUNNING
+        val now = nowMs()
+        matchStartTimeMs = now
+        lastTickAtMs = now
+        sim.syncClock(now, resetElapsed = true)
+        tickFuture = executor.scheduleAtFixedRate(::onTick, 0, BattleConfig.TICK_INTERVAL_MS, TimeUnit.MILLISECONDS)
     }
 
     /** 结算后停止对局仿真循环与水泡状态（保留 backToRoomFuture 等待自动回房）。 */
     fun stopSimulation() {
-        synchronized(matchLock) {
-            tickFuture?.cancel(false)
-            tickFuture = null
-        }
+        assertInEventLoop()
+        tickFuture?.cancel(false)
+        tickFuture = null
         clearSimulationState()
     }
 
     /** 回到房间或强制重置时销毁整场战斗：取消全部定时任务并清空所有战斗状态。 */
     fun destroy() {
-        synchronized(matchLock) {
-            if (phase == Phase.DESTROYED) return
-            phase = Phase.DESTROYED
-            tickFuture?.cancel(false)
-            gameOverFuture?.cancel(false)
-            backToRoomFuture?.cancel(false)
-            tickFuture = null
-            gameOverFuture = null
-            backToRoomFuture = null
-        }
-        managedFutures.forEach { it.cancel(false) }
+        assertInEventLoop()
+        if (phase == Phase.DESTROYED) return
+        phase = Phase.DESTROYED
+        tickFuture?.cancel(false)
+        gameOverFuture?.cancel(false)
+        backToRoomFuture?.cancel(false)
+        tickFuture = null
+        gameOverFuture = null
+        backToRoomFuture = null
+        val managedSnapshot = managedFutures.toList()
         managedFutures.clear()
+        managedSnapshot.forEach { it.cancel(false) }
         monster = null
         botRunner?.destroy()
         botRunner = null
@@ -1678,10 +1687,12 @@ class BattleSession(
         bombMoves.clear()
         bombMoveSentAt.clear()
         dartDetonations.clear()
-        dartDetonationFutures.forEach { it.cancel(false) }
+        val dartSnapshot = dartDetonationFutures.toList()
         dartDetonationFutures.clear()
-        launchedBombActivations.values.forEach { it.cancel(false) }
+        dartSnapshot.forEach { it.cancel(false) }
+        val launchSnapshot = launchedBombActivations.values.toList()
         launchedBombActivations.clear()
+        launchSnapshot.forEach { it.cancel(false) }
     }
 
     companion object {

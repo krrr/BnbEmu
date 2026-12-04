@@ -52,7 +52,7 @@ class SetPlayerReadyTest {
         cs.playerId = user.userId
         ch.pipeline().addLast(cs)
 
-        val room = Room()
+        val room = Room(executor = ch.eventLoop())
         try {
             room.slots[0].assignHuman(user.userId, cs)
             room.slots[0].state = FLAG_CHIEF
@@ -84,7 +84,7 @@ class SetPlayerReadyTest {
         cs.playerId = user.userId
         ch.pipeline().addLast(cs)
 
-        val room = Room.enter(Room())
+        val room = Room.enter(Room(executor = ch.eventLoop()))
         try {
             room.slots[0].assignHuman(user.userId, cs)
             room.slots[0].state = FLAG_CHIEF or FLAG_READY
@@ -121,7 +121,7 @@ class SetPlayerReadyTest {
         cs.playerId = user.userId
         ch.pipeline().addLast(cs)
 
-        val room = Room.enter(Room())
+        val room = Room.enter(Room(executor = ch.eventLoop()))
         try {
             room.slots[1].assignHuman(user.userId, cs)
             room.slots[1].state = 0

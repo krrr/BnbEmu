@@ -165,7 +165,7 @@ class RoomListTest {
         val user = PlayerService.registerProfile(PlayerProfile(7215, "kcworms1", "ffdf", bomber = 0))
         cs.playerId = user.userId
 
-        val room = Room()
+        val room = Room(executor = ch.eventLoop())
         room.name = "MyTestRoom!"
         room.password = "secret"
         room.sessionType = SESSION_TYPE_NORMAL

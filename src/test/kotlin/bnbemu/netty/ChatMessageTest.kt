@@ -200,7 +200,7 @@ class ChatMessageTest {
         ch3.pipeline().addLast(c3)
         chLobby.pipeline().addLast(cLobby)
 
-        val room = Room.enter(Room())
+        val room = Room.enter(Room(executor = ch1.eventLoop()))
         room.slots[0].apply { assignHuman(p1.userId, c1); color = 0 }
         room.slots[1].apply { assignHuman(p2.userId, c2); color = 0 }
         room.slots[2].apply { assignHuman(p3.userId, c3); color = 1 }

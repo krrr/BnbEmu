@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import java.util.concurrent.TimeUnit
 
 /**
  * 对局结束判定回归测试
@@ -44,7 +45,7 @@ class GameOverTest {
     fun setUp() {
         cs = ClientSocket()
         ch = EmbeddedChannel(cs)
-        room = Room.enter(Room())
+        room = Room.enter(Room(executor = ch.eventLoop()))
         room.battleConfig.gameOverDelayMs = 0
         room.battleConfig.resultReturnDelayMs = -1 // 避免前序用例调度的 BackToRoom 污染后续用例 (回房单测见 BackToRoomTest)
 
@@ -64,17 +65,25 @@ class GameOverTest {
 
     // ---- 工具 ----
 
-    /** 等待调度线程把结算包写进 outbound 队列 (结算延迟已置 0, 但仍跨 EventLoop 线程)。 */
-    private fun collectSent(timeoutMs: Long = 2000): List<PKT> {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            @Suppress("UNCHECKED_CAST")
-            val list = ch.outboundMessages().toList() as List<PKT>
-            if (list.any { opcodeOf(it) == 150 }) return list
-            Thread.sleep(10)
+    /** 推进 EmbeddedEventLoop 虚拟时钟并执行所有到期定时任务与普通任务。 */
+    private fun advanceMs(ms: Long = 0L) {
+        if (ms > 0L) {
+            ch.advanceTimeBy(ms, TimeUnit.MILLISECONDS)
         }
-        @Suppress("UNCHECKED_CAST")
-        return ch.outboundMessages().toList() as List<PKT>
+        repeat(3) {
+            ch.runScheduledPendingTasks()
+            ch.runPendingTasks()
+        }
+    }
+
+    /** 确定性推进 EmbeddedEventLoop，直到结算包 op 150 发出或推进完 [maxAdvanceMs]。 */
+    private fun collectSent(maxAdvanceMs: Long = 200L): List<PKT> {
+        advanceMs(0L)
+        if (drain().any { opcodeOf(it) == 150 }) return drain()
+        if (maxAdvanceMs > 0L) {
+            advanceMs(maxAdvanceMs)
+        }
+        return drain()
     }
 
     private fun drain(): List<PKT> {
@@ -159,7 +168,7 @@ class GameOverTest {
 
         battle.onBomberDie(1)
         battle.onBomberDie(2)
-        Thread.sleep(120)
+        advanceMs(120L)
 
         val ops = drain().map(::opcodeOf)
         assertTrue(ops.contains(159), "阵亡必须广播 op 159, ops=$ops")
@@ -192,7 +201,7 @@ class GameOverTest {
 
         // 迟到的其他阵亡上报不得再触发第二套结算
         battle.onBomberDie(4)
-        Thread.sleep(120)
+        advanceMs(120L)
         assertEquals(1, drain().count { opcodeOf(it) == 150 }, "结算后不得重复下发 op 150")
     }
 
@@ -211,7 +220,7 @@ class GameOverTest {
 
         ch.outboundMessages().clear()
         battle2.onBomberDie(1)
-        Thread.sleep(120)
+        advanceMs(120L)
         val ops = drain().map(::opcodeOf)
         assertTrue(ops.contains(159), "新一局首次阵亡上报不能被当成重复上报吞掉, ops=$ops")
         assertFalse(ops.contains(150))
@@ -266,7 +275,7 @@ class GameOverTest {
         ch.outboundMessages().clear()
 
         battle.onBomberDie(0)
-        Thread.sleep(120)
+        advanceMs(120L)
         val ops = drain().map(::opcodeOf)
         assertTrue(ops.contains(159), "阵亡仍要广播 op 159, ops=$ops")
         assertFalse(ops.contains(150), "对手还活着时不得结算, ops=$ops")
@@ -311,7 +320,7 @@ class GameOverTest {
         ch.outboundMessages().clear()
 
         battle.onLastTeamStanding(0)
-        Thread.sleep(120)
+        advanceMs(120L)
 
         val ops = drain().map(::opcodeOf)
         assertFalse(ops.contains(159), "AI 的死亡动画客户端本地已经播过, 不得再广播 op 159, ops=$ops")
@@ -330,7 +339,7 @@ class GameOverTest {
         val sent = collectSent()
         assertEquals(1, sent.count { opcodeOf(it) == 150 }, "action=0x60 洪水只能触发一次结算")
         repeat(5) { battle.onLastTeamStanding(0) }
-        Thread.sleep(120)
+        advanceMs(120L)
         assertEquals(1, drain().count { opcodeOf(it) == 150 }, "结算后不得重复下发 op 150")
     }
 
@@ -348,7 +357,7 @@ class GameOverTest {
 
         ch.outboundMessages().clear()
         battle.onLastTeamStanding(3)
-        Thread.sleep(120)
+        advanceMs(120L)
         assertTrue(drain().isEmpty(), "已经结算过, 迟到的 action=0x60 不得再下发任何包")
     }
 
@@ -361,7 +370,7 @@ class GameOverTest {
 
         battle.onLastTeamStanding(5)
 
-        Thread.sleep(120)
+        advanceMs(120L)
         assertTrue(drain().isEmpty(), "空槽的错位上报不得触发结算")
         assertFalse(battle.gameOverSent)
     }
@@ -534,7 +543,7 @@ class GameOverTest {
         val battle = room.startGame()
         ch.outboundMessages().clear()
 
-        val sent = collectSent(timeoutMs = 2000)
+        val sent = collectSent(maxAdvanceMs = 200L)
         val ops = sent.map(::opcodeOf)
         assertTrue(ops.contains(169), "超时必须下发 op 169 InitGameResult, ops=$ops")
         assertTrue(ops.contains(150), "超时必须下发 op 150 GameResult, ops=$ops")
@@ -551,7 +560,7 @@ class GameOverTest {
         ch.outboundMessages().clear()
         battle.onBomberDie(0)
         battle.onLastTeamStanding(0)
-        Thread.sleep(100)
+        advanceMs(100L)
         assertTrue(drain().isEmpty(), "超时结算后迟到上报不得再发任何包")
     }
 

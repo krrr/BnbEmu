@@ -60,14 +60,8 @@ class SetBomberEventTest {
         return ByteArray(buf.readableBytes()).also { buf.readBytes(it) }
     }
 
-    private fun awaitBomb(battle: BattleSession, bombToken: Int): SimBomb {
-        val deadline = System.nanoTime() + 1_000_000_000L
-        while (System.nanoTime() < deadline) {
-            battle.getBomb(bombToken)?.let { return it }
-            Thread.sleep(5)
-        }
-        error("BattleSession.addBomb 注册未生效: bombToken=$bombToken")
-    }
+    private fun awaitBomb(battle: BattleSession, bombToken: Int): SimBomb =
+        battle.getBomb(bombToken) ?: error("BattleSession.addBomb 注册未生效: bombToken=$bombToken")
 
     /**
      * 端到端: C→S op 106 → BattleSession.broadcast → EmbeddedChannel 收到 S→C op 139。
@@ -82,7 +76,7 @@ class SetBomberEventTest {
     ) {
         val cs = ClientSocket()
         val ch = EmbeddedChannel(cs)
-        val room = Room.enter(Room())
+        val room = Room.enter(Room(executor = ch.eventLoop()))
         try {
             val tester = PlayerService.registerProfile(PlayerProfile(userId = 1, username = "tester", charName = "tester"))
             room.slots[0].assignHuman(tester.userId, cs)
@@ -204,7 +198,7 @@ class SetBomberEventTest {
     fun testTruncatedBodyIsSkippedWithoutBroadcast() {
         val cs = ClientSocket()
         val ch = EmbeddedChannel(cs)
-        val room = Room.enter(Room())
+        val room = Room.enter(Room(executor = ch.eventLoop()))
         try {
             val tester = PlayerService.registerProfile(PlayerProfile(userId = 1, username = "tester", charName = "tester"))
             room.slots[0].assignHuman(tester.userId, cs)

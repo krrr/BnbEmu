@@ -460,7 +460,7 @@ class ShopTest {
 
         val cs = ClientSocket()
         val ch = EmbeddedChannel(cs)
-        Room.enter(Room())
+        Room.enter(Room(executor = ch.eventLoop()))
         try {
             cs.stage = ClientStage.Shop.value
             cs.shopReturnStage = ClientStage.Room.value
@@ -486,7 +486,7 @@ class ShopTest {
         // 即使 shopReturnStage 还停留在 11, 只要客户端已到达房间舞台, 服务端状态也要同步成 12。
         val cs = ClientSocket()
         val ch = EmbeddedChannel(cs)
-        Room.enter(Room())
+        Room.enter(Room(executor = ch.eventLoop()))
         try {
             cs.stage = ClientStage.Shop.value
             cs.shopReturnStage = ClientStage.Lobby.value
@@ -553,7 +553,7 @@ class ShopTest {
         val user = PlayerService.registerProfile(PlayerProfile(userId, "shop_ret_tester", "tester"))
         cs.playerId = user.userId
         PlayerService.selectBomber(user.userId, chosen)
-        val room = Room.enter(Room())
+        val room = Room.enter(Room(executor = ch.eventLoop()))
         room.slots[0].assignHuman(user.userId, cs)
         room.slots[0].bomber = chosen
 

@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import java.util.concurrent.TimeUnit
 
 /**
  * S→C op 155 BackToRoom（对局结束回房间）回归测试
@@ -40,7 +41,7 @@ class BackToRoomTest {
     fun setUp() {
         cs = ClientSocket()
         ch = EmbeddedChannel(cs)
-        room = Room.enter(Room())
+        room = Room.enter(Room(executor = ch.eventLoop()))
         room.battleConfig.gameOverDelayMs = 0
         room.battleConfig.resultReturnDelayMs = 0
         room.battleConfig.reenterRoomAfterBack = false // 默认只验 155，房间链单独测
@@ -73,12 +74,21 @@ class BackToRoomTest {
     @Suppress("UNCHECKED_CAST")
     private fun drain(): List<PKT> = ch.outboundMessages().toList() as List<PKT>
 
-    private fun waitFor(op: Int, timeoutMs: Long = 2000): List<PKT> {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            val list = drain()
-            if (list.any { opcodeOf(it) == op }) return list
-            Thread.sleep(10)
+    private fun advanceMs(ms: Long = 0L) {
+        if (ms > 0L) {
+            ch.advanceTimeBy(ms, TimeUnit.MILLISECONDS)
+        }
+        repeat(3) {
+            ch.runScheduledPendingTasks()
+            ch.runPendingTasks()
+        }
+    }
+
+    private fun waitFor(op: Int, maxAdvanceMs: Long = 200L): List<PKT> {
+        advanceMs(0L)
+        if (drain().any { opcodeOf(it) == op }) return drain()
+        if (maxAdvanceMs > 0L) {
+            advanceMs(maxAdvanceMs)
         }
         return drain()
     }
@@ -188,7 +198,7 @@ class BackToRoomTest {
         val battle = room.startGame()
         drain()
         battle.onBomberDie(1) // 还有 AI 存活，不结算
-        Thread.sleep(120)
+        advanceMs(120L)
         val ops = drain().map(::opcodeOf)
         assertTrue(ops.none { it == 155 }, "未结算时不得下发 op 155, ops=$ops")
         assertTrue(ops.none { it == 150 }, "未结算时不得下发 op 150, ops=$ops")

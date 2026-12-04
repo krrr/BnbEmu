@@ -1,6 +1,7 @@
 package bnbemu.netty
 
 import io.netty.buffer.Unpooled
+import io.netty.channel.embedded.EmbeddedChannel
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -68,7 +69,8 @@ class SelectMapTest {
         )
         val inBuf = Unpooled.wrappedBuffer(raw)
         val client = ClientSocket()
-        val room = Room.enter(Room())
+        val ch = EmbeddedChannel(client)
+        val room = Room.enter(Room(executor = ch.eventLoop()))
         try {
             with(SelectMapReq) {
                 inBuf.handle(client)
@@ -78,6 +80,7 @@ class SelectMapTest {
             assertEquals(175, room.mapId, "room.mapId should be updated to 175")
         } finally {
             Room.leave()
+            ch.finish()
         }
     }
 }

@@ -45,16 +45,19 @@ import org.junit.jupiter.api.Test
 
 class AiBattleModeTest {
 
+    private lateinit var roomCh: EmbeddedChannel
     private lateinit var room: Room
 
     @BeforeEach
     fun setUp() {
-        room = Room.enter(Room())
+        roomCh = EmbeddedChannel()
+        room = Room.enter(Room(executor = roomCh.eventLoop()))
     }
 
     @AfterEach
     fun tearDown() {
         Room.leave()
+        roomCh.finish()
     }
 
     private fun newClient(bomber: Int = 0): Pair<EmbeddedChannel, ClientSocket> {

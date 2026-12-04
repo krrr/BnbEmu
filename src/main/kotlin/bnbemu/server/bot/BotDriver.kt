@@ -41,7 +41,6 @@ class BotBattleRunner(
     private var startedAtMs: Long = 0L
     private var activeStartedAtMs: Long = -1L
 
-    @Volatile
     var isIntroUnlocked: Boolean = false
         private set
 

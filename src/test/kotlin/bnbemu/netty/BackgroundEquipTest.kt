@@ -201,7 +201,7 @@ class BackgroundEquipTest {
         cs.playerId = user.userId
         ch.pipeline().addLast(cs)
 
-        val room = Room.enter(Room())
+        val room = Room.enter(Room(executor = ch.eventLoop()))
         try {
             room.slots[0].assignHuman(user.userId, cs)
             room.slots[0].state = 0x01 // FLAG_CHIEF

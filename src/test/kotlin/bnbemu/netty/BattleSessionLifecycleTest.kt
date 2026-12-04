@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import java.util.concurrent.TimeUnit
 
 /**
  * BattleSession 生命周期与资源清理测试：
@@ -40,7 +41,7 @@ class BattleSessionLifecycleTest {
     fun setUp() {
         cs = ClientSocket()
         ch = EmbeddedChannel(cs)
-        room = Room.enter(Room())
+        room = Room.enter(Room(executor = ch.eventLoop()))
         room.battleConfig.reenterRoomAfterBack = false
         val tester = PlayerService.registerProfile(PlayerProfile(userId = 1, username = "tester", charName = "tester"))
         room.slots[0].assignHuman(tester.userId, cs)
@@ -138,7 +139,9 @@ class BattleSessionLifecycleTest {
         room.backToRoom()
         ch.outboundMessages().clear()
 
-        Thread.sleep(160)
+        ch.advanceTimeBy(160L, TimeUnit.MILLISECONDS)
+        ch.runScheduledPendingTasks()
+        ch.runPendingTasks()
         assertTrue(ch.outboundMessages().isEmpty(), "销毁战斗后延时任务不得再向客户端发包")
     }
 }

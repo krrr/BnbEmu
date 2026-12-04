@@ -58,6 +58,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import java.nio.ByteBuffer
+import java.util.concurrent.TimeUnit
 
 class MonsterBattleTest {
 
@@ -74,7 +75,7 @@ class MonsterBattleTest {
             PlayerProfile(userId = 9701, username = "mon_tester", charName = "mon_tester", bomber = 0)
         )
         cs.playerId = tester.userId
-        room = Room.enter(Room())
+        room = Room.enter(Room(executor = ch.eventLoop()))
         room.sessionType = SESSION_TYPE_MONSTER
         room.battleConfig.gameOverDelayMs = 0L
         room.battleConfig.resultReturnDelayMs = -1L
@@ -107,12 +108,19 @@ class MonsterBattleTest {
         return ch.outboundMessages().toList() as List<PKT>
     }
 
-    private fun collectUntilOp(op: Int, minCount: Int = 1, timeoutMs: Long = 2000L): List<PKT> {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            val list = drain()
-            if (list.count { opcodeOf(it) == op } >= minCount) return list
-            Thread.sleep(10)
+    private fun collectUntilOp(op: Int, minCount: Int = 1, maxAdvanceMs: Long = 200L): List<PKT> {
+        repeat(3) {
+            ch.runScheduledPendingTasks()
+            ch.runPendingTasks()
+        }
+        val immediate = drain()
+        if (immediate.count { opcodeOf(it) == op } >= minCount) return immediate
+        if (maxAdvanceMs > 0L) {
+            ch.advanceTimeBy(maxAdvanceMs, TimeUnit.MILLISECONDS)
+            repeat(3) {
+                ch.runScheduledPendingTasks()
+                ch.runPendingTasks()
+            }
         }
         return drain()
     }

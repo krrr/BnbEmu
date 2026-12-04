@@ -44,7 +44,6 @@ sealed interface SlotOccupant {
 }
 
 class Slot(
-    @Volatile
     var occupant: SlotOccupant = SlotOccupant.Empty,
     val meta: ByteArray = ByteArray(3), // [0]:状态, [1]:角色, [2]:颜色
 ) {

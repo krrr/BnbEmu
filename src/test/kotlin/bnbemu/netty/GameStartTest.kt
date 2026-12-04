@@ -30,16 +30,19 @@ class GameStartTest {
     /** 頭部字節數: 4×E4 + E1(tick) + E4(ip) + E2(port) + E1(timeout)，不含 2B opcode。 */
     private val headerBytes = 4 + 4 + 4 + 4 + 1 + 4 + 2 + 1
 
+    private lateinit var roomCh: EmbeddedChannel
     private lateinit var room: Room
 
     @BeforeEach
     fun setUp() {
-        room = Room.enter(Room())
+        roomCh = EmbeddedChannel()
+        room = Room.enter(Room(executor = roomCh.eventLoop()))
     }
 
     @AfterEach
     fun tearDown() {
         Room.leave()
+        roomCh.finish()
     }
 
     private fun encodeBody(pkt: PKT): ByteArray {
