@@ -20,74 +20,24 @@ enum class BotMoveDirection(val dx: Int, val dy: Int, val moveAction: Int, val i
     DOWN(0, 1, moveAction = 23, idleAction = 15),
 }
 
-/** 局内只读槽位快照，供 AI 决策模块消费（零 Netty / 协议依赖）。 */
-data class ObservedSlot(
-    val slotId: Int,
-    val teamId: Int,
-    val isSelf: Boolean,
-    val isAlive: Boolean,
-    val isTrapped: Boolean,
-    val posX: Int,
-    val posY: Int,
-    val gridRow: Int,
-    val gridCol: Int,
-    val bombCapacity: Int = 1,
-    val activeBombs: Int = 0,
-    val bombPower: Int = 1,
-    val speedPxPerSec: Long = 140L,
-)
-
-/** 局内只读水泡快照。 */
-data class ObservedBomb(
-    val bombId: Int,
-    val ownerSlotId: Int,
-    val gridRow: Int,
-    val gridCol: Int,
-    val power: Int,
-    val remainingMs: Long,
-    val isRemote: Boolean = false,
-)
-
-/** 局内只读地面道具快照。 */
-data class ObservedItem(
-    val itemSeq: Int,
-    val gridRow: Int,
-    val gridCol: Int,
-    val itemType: Int,
-    val category: BattleItemCategory,
-)
-
-/** 局内单帧感知快照（完全不可变、零协议依赖，可安全跨线程传递）。 */
-data class BotBattleObservation(
-    val nowMs: Long,
-    val elapsedMs: Long,
-    val mapId: Int,
-    val selfSlotId: Int,
-    val selfTeamId: Int,
-    val slots: List<ObservedSlot>,
-    val bombs: List<ObservedBomb>,
-    val boardRows: Int = 13,
-    val boardCols: Int = 15,
-    /** 行主序 `boardRows * boardCols` 精细地形表。 */
-    val tiles: List<TileKind> = emptyList(),
-    /** 当前棋盘上的地面道具快照列表。 */
-    val groundItems: List<ObservedItem> = emptyList(),
-    /**
-     * 行主序 `boardRows * boardCols` 逐格危险时间图（毫秒）：
-     * - `-1`：当前安全；
-     * - `0`：当前正在燃烧或本帧即爆；
-     * - `> 0`：距最早水柱（含连锁引爆传导）到达该格的剩余毫秒数。
-     */
-    val dangerTimeMs: List<Int> = emptyList(),
-) {
-    val self: ObservedSlot? get() = slots.firstOrNull { it.slotId == selfSlotId }
+/**
+ * 零堆分配的局内只读观测视图（供在线 Bot、高速无头进化评测与 RL 特征提取共用）。
+ *
+ * - 底层直接读取仿真内核的原语数组（无 `List` 拷贝、无 `Integer` 装箱）；
+ * - 危险时间图 `dangerAt(row, col)` 支持懒计算（仅在被读取的帧计算一次）。
+ */
+interface BattleObservationView {
+    val nowMs: Long
+    val elapsedMs: Long
+    val mapId: Int
+    val selfSlotId: Int
+    val selfTeamId: Int
+    val boardRows: Int
+    val boardCols: Int
 
     fun inBounds(row: Int, col: Int): Boolean = row in 0 until boardRows && col in 0 until boardCols
 
-    fun tileKindAt(row: Int, col: Int): TileKind {
-        if (!inBounds(row, col)) return TileKind.WALL
-        return tiles.getOrElse(row * boardCols + col) { TileKind.EMPTY }
-    }
+    fun tileKindAt(row: Int, col: Int): TileKind
 
     fun isCellBlocked(row: Int, col: Int): Boolean =
         !inBounds(row, col) || !tileKindAt(row, col).walkable
@@ -100,24 +50,70 @@ data class BotBattleObservation(
 
     fun isPassableHide(row: Int, col: Int): Boolean = tileKindAt(row, col) == TileKind.PASSABLE_HIDE
 
-    fun hasBombAt(row: Int, col: Int): Boolean =
-        bombs.any { it.gridRow == row && it.gridCol == col }
+    fun hasBombAt(row: Int, col: Int): Boolean
 
     fun isWalkableCell(row: Int, col: Int): Boolean =
         !isCellBlocked(row, col) && !hasBombAt(row, col)
 
-    fun dangerAt(row: Int, col: Int): Int {
-        if (!inBounds(row, col)) return 0
-        val idx = row * boardCols + col
-        return dangerTimeMs.getOrElse(idx) { -1 }
-    }
+    /** 逐格危险时间（ms）：`-1` 安全，`0` 当前燃烧或同帧即爆，`>0` 距最早水柱（含连锁）剩余毫秒。 */
+    fun dangerAt(row: Int, col: Int): Int
 
     fun isOnFlame(row: Int, col: Int): Boolean = dangerAt(row, col) == 0
 
     fun isSafeNow(row: Int, col: Int): Boolean = dangerAt(row, col) < 0
 
-    fun itemAt(row: Int, col: Int): ObservedItem? =
-        groundItems.firstOrNull { it.gridRow == row && it.gridCol == col }
+    fun hasItemAt(row: Int, col: Int): Boolean = itemTypeAt(row, col) >= 0
+
+    fun itemTypeAt(row: Int, col: Int): Int
+
+    fun itemCategoryAt(row: Int, col: Int): BattleItemCategory?
+
+    // ---- 槽位零分配查询 (slotId in 0 until MAX_SESSION_SLOTS) ----
+
+    fun slotHasSeat(slotId: Int): Boolean
+    fun slotTeamId(slotId: Int): Int
+    fun slotIsAlive(slotId: Int): Boolean
+    fun slotIsTrapped(slotId: Int): Boolean
+    fun slotPosX(slotId: Int): Int
+    fun slotPosY(slotId: Int): Int
+    fun slotGridRow(slotId: Int): Int
+    fun slotGridCol(slotId: Int): Int
+    fun slotBombCapacity(slotId: Int): Int
+    fun slotActiveBombs(slotId: Int): Int
+    fun slotBombPower(slotId: Int): Int
+    fun slotSpeedPxPerSec(slotId: Int): Long
+
+    val selfHasSeat: Boolean get() = slotHasSeat(selfSlotId)
+    val selfIsAlive: Boolean get() = slotIsAlive(selfSlotId)
+    val selfIsTrapped: Boolean get() = slotIsTrapped(selfSlotId)
+    val selfPosX: Int get() = slotPosX(selfSlotId)
+    val selfPosY: Int get() = slotPosY(selfSlotId)
+    val selfGridRow: Int get() = slotGridRow(selfSlotId)
+    val selfGridCol: Int get() = slotGridCol(selfSlotId)
+    val selfBombCapacity: Int get() = slotBombCapacity(selfSlotId)
+    val selfActiveBombs: Int get() = slotActiveBombs(selfSlotId)
+    val selfBombPower: Int get() = slotBombPower(selfSlotId)
+    val selfSpeedPxPerSec: Long get() = slotSpeedPxPerSec(selfSlotId)
+
+    // ---- 活跃水泡零分配遍历 ----
+
+    val bombCount: Int
+    fun bombIdAt(index: Int): Int
+    fun bombOwnerAt(index: Int): Int
+    fun bombRowAt(index: Int): Int
+    fun bombColAt(index: Int): Int
+    fun bombPowerAt(index: Int): Int
+    fun bombRemainingMsAt(index: Int): Long
+    fun bombIsRemoteAt(index: Int): Boolean
+
+    // ---- 地面道具零分配遍历 ----
+
+    val groundItemCount: Int
+    fun groundItemSeqAt(index: Int): Int
+    fun groundItemRowAt(index: Int): Int
+    fun groundItemColAt(index: Int): Int
+    fun groundItemTypeAt(index: Int): Int
+    fun groundItemCategoryAt(index: Int): BattleItemCategory
 }
 
 /** AI 局内单帧意图输出。 */
@@ -150,7 +146,9 @@ interface BotRoomBrain {
 /** 可替换的对局阶段 AI 策略接口。 */
 interface BotBattleBrain {
     fun reset() {}
-    fun decideBattle(obs: BotBattleObservation): BotBattleIntent
+
+    /** 零分配对局决策入口。 */
+    fun decideBattle(obs: BattleObservationView): BotBattleIntent
 }
 
 /** 组合大脑接口（模块化 AI 的统一替换边界）。 */

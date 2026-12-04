@@ -1,0 +1,607 @@
+package bnbemu.server.sim
+
+import bnbemu.data.BattleAttrCatalog
+import bnbemu.data.BattleItemCategory
+import bnbemu.data.InitialCellTile
+import bnbemu.data.MapTemplate
+import bnbemu.data.TileKind
+import bnbemu.server.PrecomputedMapItems
+import kotlin.collections.iterator
+
+/**
+ * 零锁、全原语数组实现的权威棋盘状态（供 [BattleSimulation] 与 [BattleWorldState] 共用）：
+ * - 地形、火焰窗口、地面道具、地面陷阱全部使用定长扁平数组，所有空间查询均为 O(1) 无装箱；
+ * - 火焰过期判定直接对比 `nowMs <= flameExpireAt[idx]`，无需 `HashMap` 与 `pruneExpiredFlames` 扫描；
+ * - 火焰传播与连锁危险时间图全部复用预分配缓冲区，单帧零堆分配。
+ */
+class SimBoard(
+    val width: Int,
+    val height: Int,
+    val flameWindowMs: Long = DEFAULT_FLAME_WINDOW_MS,
+) {
+    val cellCount: Int = width * height
+
+    private val tileKindOrd = ByteArray(cellCount)
+    private val tileHp = ByteArray(cellCount)
+    private val blockTileId = ShortArray(cellCount) { -1 }
+    private val hiddenItemSeq = ShortArray(cellCount) { -1 }
+    private val hiddenItemType = ShortArray(cellCount) { -1 }
+
+    /** 单格火焰过期时间（ms）；`Long.MIN_VALUE` 表示无火，活跃当且仅当 `nowMs <= flameExpireAt[idx]`。 */
+    private val flameExpireAt = LongArray(cellCount) { Long.MIN_VALUE }
+    /** 制造当前火焰的槽位编号（`-1` 表示未知/环境），用于进化与 RL 击杀归因。 */
+    private val flameOwnerAt = ByteArray(cellCount) { -1 }
+
+    /** 地面陷阱类型（`-1` 表示无障碍）。 */
+    private val obstacleAtCell = ShortArray(cellCount) { -1 }
+
+    /** 地面道具空间索引（O(1) 查格 + 紧凑列表零分配遍历）。 */
+    private val itemSeqAtCell = IntArray(cellCount) { -1 }
+    private val itemTypeAtCell = IntArray(cellCount) { -1 }
+    private val itemSpawnedAtCell = LongArray(cellCount)
+    private val activeItemCells = IntArray(cellCount)
+    private val activeItemPosInList = IntArray(cellCount) { -1 }
+    var activeItemCount: Int = 0
+        private set
+
+    /** 已揭示过的 itemSeq 集合（0..1023 走零装箱位图，超出走溢出集）。 */
+    private val revealedFast = BooleanArray(SEQ_FAST_LIMIT)
+    private var revealedOverflow: HashSet<Int>? = null
+
+    /** 预计算 itemSeq -> itemType 权威表（0..1023 走 O(1) 数组，超出走溢出表）。 */
+    private val itemTypeBySeqFast = ShortArray(SEQ_FAST_LIMIT) { -1 }
+    private var itemTypeBySeqOverflow: HashMap<Int, Int>? = null
+
+    /** 可复用的水柱格输出缓冲区（每次 [explodeAt] / [computeFlameCellsInto] 覆盖前 `count` 项）。 */
+    val flameScratch = IntArray(cellCount)
+
+    /** 可复用的逐格危险时间图缓冲区（行主序 `width * height`）。 */
+    val dangerBuf = IntArray(cellCount) { DANGER_SAFE }
+
+    // DangerMap 预分配工作区（零 GC）
+    private val dangerBombCells = IntArray(MAX_DANGER_BOMBS)
+    private val dangerBlastOffsets = IntArray(MAX_DANGER_BOMBS)
+    private val dangerBlastLens = IntArray(MAX_DANGER_BOMBS)
+    private val dangerExpire = LongArray(MAX_DANGER_BOMBS)
+    private val dangerBlastFlat = IntArray(MAX_DANGER_BOMBS * 64)
+
+    fun inBounds(row: Int, col: Int): Boolean = row in 0 until height && col in 0 until width
+
+    fun cellIndex(row: Int, col: Int): Int = row * width + col
+
+    fun rowOf(cellIndex: Int): Int = cellIndex / width
+
+    fun colOf(cellIndex: Int): Int = cellIndex % width
+
+    /** 从初始地形与预计算道具重置整张棋盘（复用全部数组，适合 RL reset 高频调用）。 */
+    fun reset(
+        initialTiles: Array<InitialCellTile>,
+        precomputedItems: PrecomputedMapItems = PrecomputedMapItems.EMPTY,
+    ) {
+        clearDynamicState()
+        itemTypeBySeqFast.fill(-1)
+        itemTypeBySeqOverflow?.clear()
+
+        for ((seq, type) in precomputedItems.itemTypeBySeq) {
+            putItemTypeBySeq(seq, type)
+        }
+
+        val hiddenArr = precomputedItems.cellHiddenItems
+        for (idx in 0 until cellCount) {
+            val src = initialTiles.getOrNull(idx) ?: InitialCellTile.EMPTY
+            val hidden = hiddenArr.getOrNull(idx)
+            tileKindOrd[idx] = src.kind.ordinal.toByte()
+            tileHp[idx] = src.durability.coerceIn(0, 127).toByte()
+            blockTileId[idx] = src.blockTileId.toShort()
+            hiddenItemSeq[idx] = (hidden?.itemSeq ?: -1).toShort()
+            hiddenItemType[idx] = (hidden?.itemType ?: -1).toShort()
+        }
+
+        for (entry in precomputedItems.initialGroundItems) {
+            if (entry.itemSeq >= 0 && inBounds(entry.row, entry.col)) {
+                placeGroundItemAtCell(
+                    idx = cellIndex(entry.row, entry.col),
+                    itemSeq = entry.itemSeq,
+                    itemType = entry.itemType,
+                    spawnedAtMs = 0L,
+                )
+                markRevealed(entry.itemSeq)
+            }
+        }
+    }
+
+    fun clearDynamicState() {
+        flameExpireAt.fill(Long.MIN_VALUE)
+        flameOwnerAt.fill(-1)
+        obstacleAtCell.fill(-1)
+        for (i in 0 until activeItemCount) {
+            val idx = activeItemCells[i]
+            itemSeqAtCell[idx] = -1
+            itemTypeAtCell[idx] = -1
+            itemSpawnedAtCell[idx] = 0L
+            activeItemPosInList[idx] = -1
+        }
+        activeItemCount = 0
+        revealedFast.fill(false)
+        revealedOverflow?.clear()
+    }
+
+    // ========================================================================
+    // 地形查询与动态变更 (全部 O(1) 无锁)
+    // ========================================================================
+
+    fun tileKindAt(row: Int, col: Int): TileKind {
+        if (!inBounds(row, col)) return TileKind.WALL
+        return TILE_KINDS[tileKindOrd[cellIndex(row, col)].toInt()]
+    }
+
+    fun tileKindAtIndex(idx: Int): TileKind = TILE_KINDS[tileKindOrd[idx].toInt()]
+
+    fun isWalkable(row: Int, col: Int): Boolean = tileKindAt(row, col).walkable
+
+    fun isDestructible(row: Int, col: Int): Boolean = tileKindAt(row, col).destructible
+
+    fun onBoxDestroyed(row: Int, col: Int) {
+        if (!inBounds(row, col)) return
+        val idx = cellIndex(row, col)
+        val kind = TILE_KINDS[tileKindOrd[idx].toInt()]
+        if (kind == TileKind.BOX || kind == TileKind.MOVABLE_BOX || kind == TileKind.WALL) {
+            tileKindOrd[idx] = TILE_EMPTY_ORD
+            tileHp[idx] = 0
+            blockTileId[idx] = -1
+            hiddenItemSeq[idx] = -1
+            hiddenItemType[idx] = -1
+        }
+    }
+
+    fun onBoxMoved(fromRow: Int, fromCol: Int, toRow: Int, toCol: Int) {
+        if (!inBounds(fromRow, fromCol) || !inBounds(toRow, toCol)) return
+        val srcIdx = cellIndex(fromRow, fromCol)
+        val dstIdx = cellIndex(toRow, toCol)
+        val movedHp = tileHp[srcIdx].toInt().let { if (it > 0) it else 1 }.toByte()
+        val movedBlockId = blockTileId[srcIdx]
+        val movedSeq = hiddenItemSeq[srcIdx]
+        val movedType = hiddenItemType[srcIdx]
+        tileKindOrd[srcIdx] = TILE_EMPTY_ORD
+        tileHp[srcIdx] = 0
+        blockTileId[srcIdx] = -1
+        hiddenItemSeq[srcIdx] = -1
+        hiddenItemType[srcIdx] = -1
+
+        tileKindOrd[dstIdx] = TILE_MOVABLE_BOX_ORD
+        tileHp[dstIdx] = movedHp
+        blockTileId[dstIdx] = movedBlockId
+        hiddenItemSeq[dstIdx] = movedSeq
+        hiddenItemType[dstIdx] = movedType
+    }
+
+    fun onDrill(row: Int, col: Int, nowMs: Long, sink: BattleEventSink? = null, ownerSlotId: Int = -1) {
+        if (!inBounds(row, col)) return
+        val idx = cellIndex(row, col)
+        val kind = TILE_KINDS[tileKindOrd[idx].toInt()]
+        if (kind.destructible) {
+            destroyBoxAndReveal(row, col, idx, nowMs, ownerSlotId, sink)
+        }
+        obstacleAtCell[idx] = -1
+    }
+
+    fun snapshotTiles(): List<TileKind> = ArrayList<TileKind>(cellCount).apply {
+        for (i in 0 until cellCount) add(TILE_KINDS[tileKindOrd[i].toInt()])
+    }
+
+    // ========================================================================
+    // 精确十字水柱传播、火焰窗口与零分配危险时间图
+    // ========================================================================
+
+    /** 将水柱格写入 [outBuf][outOffset]，返回写入数量。 */
+    fun computeFlameCellsInto(
+        centerRow: Int,
+        centerCol: Int,
+        power: Int,
+        outBuf: IntArray = flameScratch,
+        outOffset: Int = 0,
+    ): Int {
+        if (!inBounds(centerRow, centerCol)) return 0
+        val effPower = power.coerceAtLeast(1)
+        var count = 0
+        outBuf[outOffset + count++] = cellIndex(centerRow, centerCol)
+        for (d in 0 until 4) {
+            val dr = DIR_DR[d]
+            val dc = DIR_DC[d]
+            for (step in 1..effPower) {
+                val r = centerRow + dr * step
+                val c = centerCol + dc * step
+                if (!inBounds(r, c)) break
+                val idx = cellIndex(r, c)
+                if (TILE_KINDS[tileKindOrd[idx].toInt()].blocksFlame) break
+                outBuf[outOffset + count++] = idx
+            }
+        }
+        return count
+    }
+
+    fun computeFlameCells(centerRow: Int, centerCol: Int, power: Int): List<Int> {
+        val count = computeFlameCellsInto(centerRow, centerCol, power)
+        val out = ArrayList<Int>(count)
+        for (i in 0 until count) out.add(flameScratch[i])
+        return out
+    }
+
+    /**
+     * 水泡引爆登记（零堆分配）：
+     * 1. 计算精确十字水柱并写入 [flameScratch][0 until count] 与 [flameExpireAt]；
+     * 2. 烧毁火焰格上先前存在的地面道具（`spawnedAtMs < nowMs`）；
+     * 3. 扣减四向首个可破坏方块的耐久，归零时清为空地并揭示隐藏道具（触发 [sink] 的 `onBoxDestroyed`）。
+     *
+     * @return 本次火焰格数量（写入在 [flameScratch][0 until returnValue]）。
+     */
+    fun explodeAt(
+        centerRow: Int,
+        centerCol: Int,
+        power: Int,
+        nowMs: Long,
+        ownerSlotId: Int = -1,
+        sink: BattleEventSink? = null,
+    ): Int {
+        val count = computeFlameCellsInto(centerRow, centerCol, power, flameScratch, 0)
+        val expiresAt = nowMs + flameWindowMs
+        val ownerByte = ownerSlotId.toByte()
+
+        for (i in 0 until count) {
+            val idx = flameScratch[i]
+            val prev = flameExpireAt[idx]
+            if (expiresAt >= prev) {
+                flameExpireAt[idx] = expiresAt
+                flameOwnerAt[idx] = ownerByte
+            }
+            if (itemSeqAtCell[idx] >= 0 && itemSpawnedAtCell[idx] < nowMs) {
+                removeGroundItemAtIndex(idx)
+            }
+        }
+
+        if (inBounds(centerRow, centerCol)) {
+            val effPower = power.coerceAtLeast(1)
+            for (d in 0 until 4) {
+                val dr = DIR_DR[d]
+                val dc = DIR_DC[d]
+                for (step in 1..effPower) {
+                    val r = centerRow + dr * step
+                    val c = centerCol + dc * step
+                    if (!inBounds(r, c)) break
+                    val idx = cellIndex(r, c)
+                    val kind = TILE_KINDS[tileKindOrd[idx].toInt()]
+                    if (!kind.blocksFlame) continue
+                    if (kind == TileKind.BOX || kind == TileKind.MOVABLE_BOX) {
+                        val hp = tileHp[idx].toInt()
+                        if (hp > 1) {
+                            tileHp[idx] = (hp - 1).toByte()
+                        } else {
+                            destroyBoxAndReveal(r, c, idx, nowMs, ownerSlotId, sink)
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        return count
+    }
+
+    private fun destroyBoxAndReveal(
+        row: Int,
+        col: Int,
+        idx: Int,
+        nowMs: Long,
+        ownerSlotId: Int,
+        sink: BattleEventSink?,
+    ) {
+        val seq = hiddenItemSeq[idx].toInt()
+        val type = hiddenItemType[idx].toInt()
+        tileKindOrd[idx] = TILE_EMPTY_ORD
+        tileHp[idx] = 0
+        blockTileId[idx] = -1
+        hiddenItemSeq[idx] = -1
+        hiddenItemType[idx] = -1
+
+        var revealedSeq = -1
+        var revealedType = -1
+        if (seq >= 0 && type >= 0 && markRevealed(seq)) {
+            placeGroundItemAtCell(idx, seq, type, nowMs)
+            revealedSeq = seq
+            revealedType = type
+        }
+        sink?.onBoxDestroyed(row, col, revealedSeq, revealedType, ownerSlotId)
+    }
+
+    fun isCellOnFlame(row: Int, col: Int, nowMs: Long): Boolean {
+        if (!inBounds(row, col)) return false
+        return nowMs <= flameExpireAt[cellIndex(row, col)]
+    }
+
+    fun isIndexOnFlame(idx: Int, nowMs: Long): Boolean = nowMs <= flameExpireAt[idx]
+
+    fun flameOwnerAt(row: Int, col: Int, nowMs: Long): Int {
+        if (!inBounds(row, col)) return -1
+        val idx = cellIndex(row, col)
+        return if (nowMs <= flameExpireAt[idx]) flameOwnerAt[idx].toInt() else -1
+    }
+
+    /**
+     * 零分配计算整张棋盘的逐格危险时间图，结果直接写入 [dangerBuf]：
+     * - `-1` ([DANGER_SAFE])：安全；
+     * - `0`：活跃火焰或同帧即爆；
+     * - `>0`：距最早水柱（含连锁引爆传导）到达该格的剩余毫秒。
+     */
+    fun computeDangerMapInto(
+        bombs: Array<SimBomb>,
+        activeBombCount: Int,
+        nowMs: Long,
+    ): IntArray {
+        val danger = dangerBuf
+        for (idx in 0 until cellCount) {
+            danger[idx] = if (nowMs <= flameExpireAt[idx]) 0 else DANGER_SAFE
+        }
+        if (activeBombCount <= 0) return danger
+
+        var n = 0
+        var flatCursor = 0
+        for (i in 0 until activeBombCount) {
+            if (n >= MAX_DANGER_BOMBS) break
+            val b = bombs[i]
+            if (!b.active || b.state == 0 || !inBounds(b.gridRow, b.gridCol)) continue
+            val cell = cellIndex(b.gridRow, b.gridCol)
+            val maxNeed = 1 + b.power.coerceAtLeast(1) * 4
+            if (flatCursor + maxNeed > dangerBlastFlat.size) break
+            val len = computeFlameCellsInto(b.gridRow, b.gridCol, b.power, dangerBlastFlat, flatCursor)
+            dangerBombCells[n] = cell
+            dangerBlastOffsets[n] = flatCursor
+            dangerBlastLens[n] = len
+            dangerExpire[n] = when {
+                danger[cell] == 0 -> nowMs
+                b.isRemote -> nowMs + REMOTE_BOMB_ASSUMED_DANGER_MS
+                else -> b.expireAtMs
+            }
+            flatCursor += len
+            n++
+        }
+        if (n == 0) return danger
+
+        // 不动点连锁传导（零 HashSet 分配）
+        var changed = true
+        var guard = 0
+        while (changed && guard < n) {
+            changed = false
+            guard++
+            for (i in 0 until n) {
+                val ti = dangerExpire[i]
+                val off = dangerBlastOffsets[i]
+                val end = off + dangerBlastLens[i]
+                for (j in 0 until n) {
+                    if (i == j || ti >= dangerExpire[j]) continue
+                    val targetCell = dangerBombCells[j]
+                    for (k in off until end) {
+                        if (dangerBlastFlat[k] == targetCell) {
+                            dangerExpire[j] = ti
+                            changed = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        // 投影最早危险时间到 dangerBuf
+        for (i in 0 until n) {
+            val rawRemain = dangerExpire[i] - nowMs
+            val remainMs = when {
+                rawRemain <= 0L -> 0
+                rawRemain > Int.MAX_VALUE -> Int.MAX_VALUE
+                else -> rawRemain.toInt()
+            }
+            val off = dangerBlastOffsets[i]
+            val end = off + dangerBlastLens[i]
+            for (k in off until end) {
+                val idx = dangerBlastFlat[k]
+                val cur = danger[idx]
+                if (cur == DANGER_SAFE || remainMs < cur) {
+                    danger[idx] = remainMs
+                }
+            }
+        }
+        return danger
+    }
+
+    // ========================================================================
+    // 地面道具池 & 地面陷阱池 (O(1) 零分配)
+    // ========================================================================
+
+    fun addGroundItem(itemSeq: Int, row: Int, col: Int, itemType: Int, nowMs: Long): Boolean {
+        if (itemSeq < 0 || !inBounds(row, col)) return false
+        val idx = cellIndex(row, col)
+        placeGroundItemAtCell(idx, itemSeq, itemType, nowMs)
+        markRevealed(itemSeq)
+        return true
+    }
+
+    fun onClientReportedGroundItem(itemSeq: Int, row: Int, col: Int, nowMs: Long): Int {
+        if (itemSeq !in 0 until 0xFFFF || !inBounds(row, col)) return -2
+        if (!markRevealed(itemSeq)) return -2
+        val resolvedType = resolvePrecomputedItemType(itemSeq)
+        placeGroundItemAtCell(cellIndex(row, col), itemSeq, resolvedType, nowMs)
+        return resolvedType
+    }
+
+    fun resolveItemType(itemSeq: Int): Int {
+        val pre = resolvePrecomputedItemType(itemSeq)
+        if (pre >= 0) return pre
+        for (i in 0 until activeItemCount) {
+            val idx = activeItemCells[i]
+            if (itemSeqAtCell[idx] == itemSeq) return itemTypeAtCell[idx]
+        }
+        return -1
+    }
+
+    fun hiddenItemSeqAt(row: Int, col: Int): Int {
+        if (!inBounds(row, col)) return -1
+        return hiddenItemSeq[cellIndex(row, col)].toInt()
+    }
+
+    fun hiddenItemTypeAt(row: Int, col: Int): Int {
+        if (!inBounds(row, col)) return -1
+        return hiddenItemType[cellIndex(row, col)].toInt()
+    }
+
+    fun itemSeqAt(row: Int, col: Int): Int {
+        if (!inBounds(row, col)) return -1
+        return itemSeqAtCell[cellIndex(row, col)]
+    }
+
+    fun itemTypeAt(row: Int, col: Int): Int {
+        if (!inBounds(row, col)) return -1
+        return itemTypeAtCell[cellIndex(row, col)]
+    }
+
+    fun itemSpawnedAt(row: Int, col: Int): Long {
+        if (!inBounds(row, col)) return 0L
+        return itemSpawnedAtCell[cellIndex(row, col)]
+    }
+
+    fun itemCategoryAt(row: Int, col: Int): BattleItemCategory? {
+        if (!inBounds(row, col)) return null
+        val idx = cellIndex(row, col)
+        if (itemSeqAtCell[idx] < 0) return null
+        return BattleAttrCatalog.itemCategory(itemTypeAtCell[idx])
+    }
+
+    fun activeItemCellAt(listIndex: Int): Int = activeItemCells[listIndex]
+    fun activeItemSeqAt(listIndex: Int): Int = itemSeqAtCell[activeItemCells[listIndex]]
+    fun activeItemTypeAt(listIndex: Int): Int = itemTypeAtCell[activeItemCells[listIndex]]
+    fun activeItemSpawnedAt(listIndex: Int): Long = itemSpawnedAtCell[activeItemCells[listIndex]]
+
+    fun removeGroundItemBySeq(itemSeq: Int): Int {
+        for (i in 0 until activeItemCount) {
+            val idx = activeItemCells[i]
+            if (itemSeqAtCell[idx] == itemSeq) {
+                val type = itemTypeAtCell[idx]
+                removeGroundItemAtIndex(idx)
+                return type
+            }
+        }
+        return -2
+    }
+
+    /** 按坐标（优先匹配 itemSeq）移除地面道具，返回其 `itemType`（未命中返回 `-2`，未知类型返回 `-1`）。 */
+    fun removeGroundItemAt(row: Int, col: Int, itemSeq: Int? = null): Int {
+        if (itemSeq != null && itemSeq >= 0) {
+            for (i in 0 until activeItemCount) {
+                val idx = activeItemCells[i]
+                if (itemSeqAtCell[idx] == itemSeq) {
+                    val type = itemTypeAtCell[idx]
+                    removeGroundItemAtIndex(idx)
+                    return type
+                }
+            }
+        }
+        if (!inBounds(row, col)) return -2
+        val idx = cellIndex(row, col)
+        if (itemSeqAtCell[idx] < 0) return -2
+        val type = itemTypeAtCell[idx]
+        removeGroundItemAtIndex(idx)
+        return type
+    }
+
+    fun removeGroundItemAtIndex(idx: Int) {
+        val pos = activeItemPosInList[idx]
+        if (pos >= 0) {
+            val lastIdx = activeItemCells[--activeItemCount]
+            if (pos < activeItemCount) {
+                activeItemCells[pos] = lastIdx
+                activeItemPosInList[lastIdx] = pos
+            }
+            activeItemPosInList[idx] = -1
+        }
+        itemSeqAtCell[idx] = -1
+        itemTypeAtCell[idx] = -1
+        itemSpawnedAtCell[idx] = 0L
+    }
+
+    private fun placeGroundItemAtCell(idx: Int, itemSeq: Int, itemType: Int, spawnedAtMs: Long) {
+        if (activeItemPosInList[idx] < 0) {
+            activeItemPosInList[idx] = activeItemCount
+            activeItemCells[activeItemCount++] = idx
+        }
+        itemSeqAtCell[idx] = itemSeq
+        itemTypeAtCell[idx] = itemType
+        itemSpawnedAtCell[idx] = spawnedAtMs
+    }
+
+    fun setObstacle(row: Int, col: Int, obstacleType: Int) {
+        if (!inBounds(row, col)) return
+        obstacleAtCell[cellIndex(row, col)] = obstacleType.toShort()
+    }
+
+    fun obstacleTypeAt(row: Int, col: Int): Int {
+        if (!inBounds(row, col)) return -1
+        return obstacleAtCell[cellIndex(row, col)].toInt()
+    }
+
+    fun removeObstacle(row: Int, col: Int): Int {
+        if (!inBounds(row, col)) return -1
+        val idx = cellIndex(row, col)
+        val prev = obstacleAtCell[idx].toInt()
+        obstacleAtCell[idx] = -1
+        return prev
+    }
+
+    private fun markRevealed(seq: Int): Boolean {
+        if (seq in 0 until SEQ_FAST_LIMIT) {
+            if (revealedFast[seq]) return false
+            revealedFast[seq] = true
+            return true
+        }
+        val set = revealedOverflow ?: HashSet<Int>().also { revealedOverflow = it }
+        return set.add(seq)
+    }
+
+    private fun putItemTypeBySeq(seq: Int, type: Int) {
+        if (seq in 0 until SEQ_FAST_LIMIT) {
+            itemTypeBySeqFast[seq] = type.toShort()
+        } else {
+            val map = itemTypeBySeqOverflow ?: HashMap<Int, Int>().also { itemTypeBySeqOverflow = it }
+            map[seq] = type
+        }
+    }
+
+    private fun resolvePrecomputedItemType(seq: Int): Int {
+        if (seq in 0 until SEQ_FAST_LIMIT) return itemTypeBySeqFast[seq].toInt()
+        return itemTypeBySeqOverflow?.get(seq) ?: -1
+    }
+
+    companion object {
+        const val DANGER_SAFE = -1
+        const val DEFAULT_FLAME_WINDOW_MS = 570L
+        const val REMOTE_BOMB_ASSUMED_DANGER_MS = 500L
+        private const val SEQ_FAST_LIMIT = 1024
+        private const val MAX_DANGER_BOMBS = 64
+
+        private val TILE_KINDS = TileKind.entries.toTypedArray()
+        private val TILE_EMPTY_ORD = TileKind.EMPTY.ordinal.toByte()
+        private val TILE_MOVABLE_BOX_ORD = TileKind.MOVABLE_BOX.ordinal.toByte()
+        private val DIR_DR = intArrayOf(-1, 1, 0, 0)
+        private val DIR_DC = intArrayOf(0, 0, -1, 1)
+
+        fun fromMapTemplate(
+            template: MapTemplate?,
+            precomputedItems: PrecomputedMapItems = PrecomputedMapItems.EMPTY,
+            defaultWidth: Int = SimConfig.DEFAULT_BOARD_COLS,
+            defaultHeight: Int = SimConfig.DEFAULT_BOARD_ROWS,
+            flameWindowMs: Long = DEFAULT_FLAME_WINDOW_MS,
+        ): SimBoard {
+            val w = template?.width ?: defaultWidth
+            val h = template?.height ?: defaultHeight
+            val tiles = template?.copyInitialTileGrid() ?: Array(w * h) { InitialCellTile.EMPTY }
+            return SimBoard(width = w, height = h, flameWindowMs = flameWindowMs).apply {
+                reset(tiles, precomputedItems)
+            }
+        }
+    }
+}

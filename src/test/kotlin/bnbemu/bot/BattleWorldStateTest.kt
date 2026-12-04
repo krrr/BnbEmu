@@ -4,6 +4,7 @@ import bnbemu.data.InitialCellTile
 import bnbemu.data.TileKind
 import bnbemu.server.BattleWorldState
 import bnbemu.server.Bomb
+import bnbemu.server.sim.SimBoard
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -68,7 +69,7 @@ class BattleWorldStateTest {
         assertEquals(500, danger[world.cellIndex(3, 3)])
         assertEquals(500, danger[world.cellIndex(3, 5)], "泡 B 射程末端应被泡 A 连锁提前至 500ms")
         assertEquals(1800, danger[world.cellIndex(5, 5)])
-        assertEquals(BattleWorldState.DANGER_SAFE, danger[world.cellIndex(0, 0)])
+        assertEquals(SimBoard.DANGER_SAFE, danger[world.cellIndex(0, 0)])
     }
 
     @Test

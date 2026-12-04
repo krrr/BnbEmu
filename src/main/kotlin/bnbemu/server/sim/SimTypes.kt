@@ -1,0 +1,359 @@
+package bnbemu.server.sim
+
+import bnbemu.data.BattleAttrCatalog
+import bnbemu.data.BattleItemCategory
+import bnbemu.data.BomberBaseStats
+import bnbemu.domain.MAX_SESSION_SLOTS
+import bnbemu.server.bot.BotMoveDirection
+
+/**
+ * 纯确定性战斗仿真参数（零 Netty / 协议 / 墙钟依赖）。
+ *
+ * 在线模式由 [bnbemu.server.BattleConfig] 映射生成；无头进化评测与 RL 可自由调节引信、超时与结算缓冲。
+ */
+data class SimConfig(
+    /** 水泡引信时长（ms）。 */
+    val bombFuseMs: Long = 2_800L,
+    /** 水柱伤害持续窗口（ms，对齐客户端 Fire00 19 帧 ≈ 570ms）。 */
+    val flameWindowMs: Long = 570L,
+    /** 角色被水泡困住后超时自动阵亡时长（ms）。 */
+    val trappedTimeoutMs: Long = 5_000L,
+    /** 同一槽位两次放泡的最小冷却间隔（ms）。 */
+    val minBombCooldownMs: Long = 350L,
+    /** 飞/踢水泡落地后的续命引信（ms）。 */
+    val defaultLandingFuseMs: Long = 2_000L,
+    /** 对局超时上限（ms，<= 0 表示不超时）。 */
+    val matchTimeoutMs: Long = 180_000L,
+    /** 终局结算缓冲期（ms；0 表示命中终局条件当帧立即完成结算，无头推荐 0）。 */
+    val gameOverDelayMs: Long = 0L,
+    /** 是否启用服务端连锁引爆（无头仿真必须开启以匹配客户端真实水柱连锁行为）。 */
+    val enableChainDetonation: Boolean = true,
+    /** 是否由仿真内核自动执行阵营胜负判定（怪物模式等由外层接管胜负时置 false）。 */
+    val enableAutoOutcome: Boolean = true,
+) {
+    companion object {
+        const val DEFAULT_TICK_MS = 33L
+        const val CELL_PX = 40
+        const val DEFAULT_BOARD_COLS = 15
+        const val DEFAULT_BOARD_ROWS = 13
+        const val TOUCH_RADIUS_PX = 32
+        const val MAX_SUBSTEP_PX = 16
+        const val MIN_POS_X = 0
+        const val MIN_POS_Y = CELL_PX - 1
+
+        fun pixelToGridCol(posX: Int, cols: Int = DEFAULT_BOARD_COLS): Int =
+            ((posX + CELL_PX / 2) / CELL_PX).coerceIn(0, cols - 1)
+
+        fun pixelToGridRow(posY: Int, rows: Int = DEFAULT_BOARD_ROWS): Int =
+            ((posY - (CELL_PX / 2 - 1)) / CELL_PX).coerceIn(0, rows - 1)
+
+        /** 地图模板缺失时的兜底格对齐像素坐标（对应 CA.exe `(40 * col, 40 * row + 39)`）。 */
+        fun defaultSpawnPixel(slotId: Int): Pair<Int, Int> {
+            val cell = when (slotId and 7) {
+                0 -> 1 to 1
+                1 -> 1 to 13
+                2 -> 11 to 1
+                3 -> 11 to 13
+                4 -> 1 to 7
+                5 -> 11 to 7
+                6 -> 6 to 1
+                else -> 6 to 13
+            }
+            return (cell.second * CELL_PX) to (cell.first * CELL_PX + CELL_PX - 1)
+        }
+    }
+}
+
+/** 单个槽位的开局规格描述。 */
+data class SimSlotSpec(
+    val slotId: Int,
+    val teamId: Int,
+    val bomberId: Int = 0,
+    /** true = 由仿真内核执行物理移动/踩火/拾取/放泡；false = 外部驱动（如真人客户端 UDP/TCP 上报）。 */
+    val isSimulated: Boolean = true,
+    val spawnPosX: Int = -1,
+    val spawnPosY: Int = -1,
+)
+
+/** 纯仿真终局结果。 */
+sealed interface SimMatchOutcome {
+    data class TeamWin(val teamId: Int) : SimMatchOutcome
+    data object Draw : SimMatchOutcome
+}
+
+/** 仿真生命周期阶段。 */
+enum class SimPhase {
+    RUNNING,
+    PENDING_RESULT,
+    FINISHED,
+}
+
+/** 单个槽位在局内的实时成长属性（开局由 `BomberAttr` 初始化，吃道具实时更新）。 */
+data class ActorBattleStats(
+    var bombCapacity: Int,
+    val maxBombCapacity: Int,
+    var bombPower: Int,
+    val maxBombPower: Int,
+    var speedLevel: Int,
+    val maxSpeedLevel: Int,
+    var canKick: Boolean = false,
+    var canPunch: Boolean = false,
+    var hasShield: Boolean = false,
+    var needleCount: Int = 0,
+) {
+    val speedPxPerSec: Long
+        get() = BattleAttrCatalog.speedLevelToPxPerSec(speedLevel)
+
+    fun resetFromBase(base: BomberBaseStats) {
+        bombCapacity = base.initBomb
+        bombPower = base.initPower
+        speedLevel = base.initSpeed
+        canKick = false
+        canPunch = false
+        hasShield = false
+        needleCount = 0
+    }
+
+    fun applyItem(itemType: Int) {
+        if (itemType < 0) return
+        when (BattleAttrCatalog.itemCategory(itemType)) {
+            BattleItemCategory.BOMB -> bombCapacity = (bombCapacity + 1).coerceAtMost(maxBombCapacity)
+            BattleItemCategory.POWER -> bombPower = (bombPower + 1).coerceAtMost(maxBombPower)
+            BattleItemCategory.MAX_POWER -> bombPower = maxBombPower
+            BattleItemCategory.SPEED -> speedLevel = (speedLevel + 1).coerceAtMost(maxSpeedLevel)
+            BattleItemCategory.MAX_SPEED -> speedLevel = maxSpeedLevel
+            BattleItemCategory.KICK -> canKick = true
+            BattleItemCategory.PUNCH -> canPunch = true
+            BattleItemCategory.SUPERMAN -> {
+                bombCapacity = maxBombCapacity
+                bombPower = maxBombPower
+                speedLevel = maxSpeedLevel
+            }
+            BattleItemCategory.NEEDLE -> needleCount = (needleCount + 1).coerceAtMost(9)
+            BattleItemCategory.SHIELD -> hasShield = true
+            BattleItemCategory.VEHICLE,
+            BattleItemCategory.LUCCI,
+            BattleItemCategory.SPECIAL,
+            BattleItemCategory.OTHER -> Unit
+        }
+    }
+
+    companion object {
+        fun fromBase(base: BomberBaseStats = BomberBaseStats.DEFAULT): ActorBattleStats =
+            ActorBattleStats(
+                bombCapacity = base.initBomb,
+                maxBombCapacity = base.maxBomb,
+                bombPower = base.initPower,
+                maxBombPower = base.maxPower,
+                speedLevel = base.initSpeed,
+                maxSpeedLevel = base.maxSpeed,
+            )
+    }
+}
+
+/** 单槽运行时仿真状态（紧凑可变对象，每局固定分配 8 槽，运行期零分配）。 */
+class SimSlotState(val slotId: Int) {
+    var hasSeat: Boolean = false
+    var isSimulated: Boolean = false
+    var teamId: Int = 0
+    var bomberId: Int = 0
+    var isAlive: Boolean = false
+    var isTrapped: Boolean = false
+    var trappedUntilMs: Long = 0L
+    var posX: Int = 0
+    var posY: Int = 0
+    var gridRow: Int = 0
+    var gridCol: Int = 0
+    var action: Int = BotMoveDirection.DOWN.idleAction
+    var lastMoveDir: BotMoveDirection = BotMoveDirection.DOWN
+    var moveRemainderMilliPx: Long = 0L
+    var lastBombAtMs: Long = Long.MIN_VALUE / 4
+    var stats: ActorBattleStats = ActorBattleStats.fromBase()
+
+    /** 本帧待执行的意图（无分配写入）。 */
+    var intentMove: BotMoveDirection = BotMoveDirection.NONE
+    var intentPlaceBomb: Boolean = false
+
+    fun resetEmpty() {
+        hasSeat = false
+        isSimulated = false
+        teamId = 0
+        bomberId = 0
+        isAlive = false
+        isTrapped = false
+        trappedUntilMs = 0L
+        posX = 0
+        posY = 0
+        gridRow = 0
+        gridCol = 0
+        action = BotMoveDirection.DOWN.idleAction
+        lastMoveDir = BotMoveDirection.DOWN
+        moveRemainderMilliPx = 0L
+        lastBombAtMs = Long.MIN_VALUE / 4
+        stats = ActorBattleStats.fromBase()
+        intentMove = BotMoveDirection.NONE
+        intentPlaceBomb = false
+    }
+}
+
+/** 紧凑水泡实体（固定槽位池复用，运行期免 GC）。 */
+class SimBomb {
+    var active: Boolean = false
+    var id: Int = 0
+    var ownerSlotId: Int = 0
+    var gridRow: Int = 0
+    var gridCol: Int = 0
+    var power: Int = 1
+    var expireAtMs: Long = 0L
+    var landingFuseMs: Long = 2_000L
+    var isMoving: Boolean = false
+    var isRemote: Boolean = false
+    var isSpecial: Boolean = false
+    /** `-1` = 飞行/初始， `1` = 落地静止， `0` = 引爆。 */
+    var state: Int = -1
+
+    fun clear() {
+        active = false
+        state = 0
+    }
+}
+
+/**
+ * 零堆分配的仿真事件回调接口（所有参数均为原语，避免装箱事件对象）。
+ *
+ * - 无头高速仿真传 `null`：JIT 内联后零额外开销；
+ * - 在线 Netty 适配层实现此接口：将事件翻译为 TCP `PKT` 与 UDP 帧；
+ * - 进化评测 / RL 训练可挂 [SimMetricsSink] 记录击杀、炸箱、吃道具等奖励与适应度指标。
+ */
+interface BattleEventSink {
+    fun onActorMoved(slotId: Int, posX: Int, posY: Int, action: Int) {}
+    fun onBombPlaced(slotId: Int, bombId: Int, row: Int, col: Int, power: Int) {}
+    fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {}
+    fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {}
+    fun onBoxDestroyed(row: Int, col: Int, revealedItemSeq: Int, revealedItemType: Int, ownerSlotId: Int) {}
+    fun onItemPicked(slotId: Int, row: Int, col: Int, itemSeq: Int, itemType: Int) {}
+    fun onObstacleConsumed(slotId: Int, row: Int, col: Int) {}
+    fun onActorTrapped(slotId: Int, posX: Int, posY: Int, attackerSlotId: Int) {}
+    fun onActorRescued(slotId: Int, saverSlotId: Int, posX: Int, posY: Int) {}
+    fun onActorDied(slotId: Int, killerSlotId: Int) {}
+    fun onMatchOutcomePending(outcome: SimMatchOutcome, winnerSlotId: Int) {}
+    fun onMatchFinished(outcome: SimMatchOutcome) {}
+}
+
+/** 单个槽位在一局无头仿真中的细粒度统计（进化适应度 & RL 奖励塑造数据源）。 */
+data class SlotMatchMetrics(
+    val slotId: Int,
+    val teamId: Int,
+    val survived: Boolean,
+    val survivalMs: Long,
+    val kills: Int,
+    val deaths: Int,
+    val trapsInflicted: Int,
+    val trapsSuffered: Int,
+    val rescues: Int,
+    val boxesDestroyed: Int,
+    val itemsPicked: Int,
+    val bombsPlaced: Int,
+    val stepsMoved: Int,
+)
+
+/**
+ * 轻量级零分配指标采集器（实现 [BattleEventSink]）：
+ * - 可在单局中实时增量读取（供 RL 每步计算 Shaped Reward）；
+ * - 终局可汇总为 [SlotMatchMetrics]（供进化算法计算适应度）。
+ */
+class SimMetricsSink : BattleEventSink {
+    val kills = IntArray(MAX_SESSION_SLOTS)
+    val deaths = IntArray(MAX_SESSION_SLOTS)
+    val trapsInflicted = IntArray(MAX_SESSION_SLOTS)
+    val trapsSuffered = IntArray(MAX_SESSION_SLOTS)
+    val rescues = IntArray(MAX_SESSION_SLOTS)
+    val boxesDestroyed = IntArray(MAX_SESSION_SLOTS)
+    val itemsPicked = IntArray(MAX_SESSION_SLOTS)
+    val bombsPlaced = IntArray(MAX_SESSION_SLOTS)
+    val stepsMoved = IntArray(MAX_SESSION_SLOTS)
+    val deathTimeMs = LongArray(MAX_SESSION_SLOTS) { -1L }
+    private val lastPosX = IntArray(MAX_SESSION_SLOTS) { Int.MIN_VALUE }
+    private val lastPosY = IntArray(MAX_SESSION_SLOTS) { Int.MIN_VALUE }
+
+    var currentElapsedMs: Long = 0L
+
+    fun reset() {
+        kills.fill(0)
+        deaths.fill(0)
+        trapsInflicted.fill(0)
+        trapsSuffered.fill(0)
+        rescues.fill(0)
+        boxesDestroyed.fill(0)
+        itemsPicked.fill(0)
+        bombsPlaced.fill(0)
+        stepsMoved.fill(0)
+        deathTimeMs.fill(-1L)
+        lastPosX.fill(Int.MIN_VALUE)
+        lastPosY.fill(Int.MIN_VALUE)
+        currentElapsedMs = 0L
+    }
+
+    override fun onActorMoved(slotId: Int, posX: Int, posY: Int, action: Int) {
+        if (slotId !in 0 until MAX_SESSION_SLOTS) return
+        if (lastPosX[slotId] != Int.MIN_VALUE && (lastPosX[slotId] != posX || lastPosY[slotId] != posY)) {
+            stepsMoved[slotId]++
+        }
+        lastPosX[slotId] = posX
+        lastPosY[slotId] = posY
+    }
+
+    override fun onBombPlaced(slotId: Int, bombId: Int, row: Int, col: Int, power: Int) {
+        if (slotId in 0 until MAX_SESSION_SLOTS) bombsPlaced[slotId]++
+    }
+
+    override fun onBoxDestroyed(row: Int, col: Int, revealedItemSeq: Int, revealedItemType: Int, ownerSlotId: Int) {
+        if (ownerSlotId in 0 until MAX_SESSION_SLOTS) boxesDestroyed[ownerSlotId]++
+    }
+
+    override fun onItemPicked(slotId: Int, row: Int, col: Int, itemSeq: Int, itemType: Int) {
+        if (slotId in 0 until MAX_SESSION_SLOTS) itemsPicked[slotId]++
+    }
+
+    override fun onActorTrapped(slotId: Int, posX: Int, posY: Int, attackerSlotId: Int) {
+        if (slotId in 0 until MAX_SESSION_SLOTS) trapsSuffered[slotId]++
+        if (attackerSlotId in 0 until MAX_SESSION_SLOTS && attackerSlotId != slotId) {
+            trapsInflicted[attackerSlotId]++
+        }
+    }
+
+    override fun onActorRescued(slotId: Int, saverSlotId: Int, posX: Int, posY: Int) {
+        if (saverSlotId in 0 until MAX_SESSION_SLOTS) rescues[saverSlotId]++
+    }
+
+    override fun onActorDied(slotId: Int, killerSlotId: Int) {
+        if (slotId in 0 until MAX_SESSION_SLOTS) {
+            deaths[slotId]++
+            if (deathTimeMs[slotId] < 0L) deathTimeMs[slotId] = currentElapsedMs
+        }
+        if (killerSlotId in 0 until MAX_SESSION_SLOTS && killerSlotId != slotId) {
+            kills[killerSlotId]++
+        }
+    }
+
+    fun snapshotSlot(slot: SimSlotState, totalElapsedMs: Long): SlotMatchMetrics {
+        val s = slot.slotId
+        val survived = slot.isAlive
+        val survival = if (survived || deathTimeMs[s] < 0L) totalElapsedMs else deathTimeMs[s]
+        return SlotMatchMetrics(
+            slotId = s,
+            teamId = slot.teamId,
+            survived = survived,
+            survivalMs = survival,
+            kills = kills[s],
+            deaths = deaths[s],
+            trapsInflicted = trapsInflicted[s],
+            trapsSuffered = trapsSuffered[s],
+            rescues = rescues[s],
+            boxesDestroyed = boxesDestroyed[s],
+            itemsPicked = itemsPicked[s],
+            bombsPlaced = bombsPlaced[s],
+            stepsMoved = stepsMoved[s],
+        )
+    }
+}

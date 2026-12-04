@@ -1,0 +1,1177 @@
+package bnbemu.server.sim
+
+import bnbemu.data.BattleAttrCatalog
+import bnbemu.data.BattleItemCategory
+import bnbemu.data.InitialCellTile
+import bnbemu.data.MapTemplate
+import bnbemu.data.TileKind
+import bnbemu.domain.MAX_SESSION_SLOTS
+import bnbemu.server.MapItemGenerator
+import bnbemu.server.PrecomputedMapItems
+import bnbemu.server.bot.BattleObservationView
+import bnbemu.server.bot.BotBattleIntent
+import bnbemu.server.bot.BotMoveDirection
+import kotlin.math.abs
+
+/**
+ * 纯确定性、零 Netty / 零锁 / 虚拟时钟驱动的泡泡堂核心战斗仿真引擎。
+ *
+ * 设计要点：
+ * - 单线程无锁、全原语数组索引：单核可稳定跑出数万 tick/s，多局并行直接按局分配到不同线程线性扩展；
+ * - 统一收口地形、火焰、服务端连锁引爆、像素碰撞与拐角滑动、拾取道具、受困/救援/补刀/超时死亡与阵营胜负判定；
+ * - 零分配 [observationView] 供高性能 AI / 进化评测 / RL 特征提取直接读取，危险时间图按帧懒计算；
+ * - 所有副作用通过零装箱 [BattleEventSink] 回调输出（无头模式传 `null` 实现零额外开销，在线模式挂 Netty 适配层）。
+ */
+class BattleSimulation(
+    val width: Int = SimConfig.DEFAULT_BOARD_COLS,
+    val height: Int = SimConfig.DEFAULT_BOARD_ROWS,
+    var mapId: Int = 0,
+    var config: SimConfig = SimConfig(),
+) {
+    val board: SimBoard = SimBoard(width = width, height = height, flameWindowMs = config.flameWindowMs)
+
+    val slots: Array<SimSlotState> = Array(MAX_SESSION_SLOTS) { SimSlotState(it) }
+
+    // 紧凑水泡池（运行期零分配）
+    private val bombPool: Array<SimBomb> = Array(MAX_ACTIVE_BOMBS) { SimBomb() }
+    var activeBombCount: Int = 0
+        private set
+
+    /** `cellIndex -> bombPool` 下标（`-1` 表示该格无活跃水泡），实现 O(1) 碰撞与连锁查询。 */
+    private val bombIndexAtCell: IntArray = IntArray(width * height) { -1 }
+    private val activeBombsBySlot: IntArray = IntArray(MAX_SESSION_SLOTS)
+    private val nextBotBombSeq: IntArray = IntArray(MAX_SESSION_SLOTS)
+
+    // 连锁引爆队列工作区（存 bombPool 内待引爆的水泡的 id / 坐标 / 威力，零分配）
+    private val chainRows = IntArray(MAX_ACTIVE_BOMBS)
+    private val chainCols = IntArray(MAX_ACTIVE_BOMBS)
+    private val chainPowers = IntArray(MAX_ACTIVE_BOMBS)
+    private val chainOwners = IntArray(MAX_ACTIVE_BOMBS)
+    private val chainIds = IntArray(MAX_ACTIVE_BOMBS)
+
+    var nowMs: Long = 0L
+        private set
+    var elapsedMs: Long = 0L
+        private set
+    var tickCount: Int = 0
+        private set
+
+    var phase: SimPhase = SimPhase.RUNNING
+        private set
+    var outcome: SimMatchOutcome? = null
+        private set
+    var pendingOutcome: SimMatchOutcome? = null
+        private set
+    private var resultDispatchAtMs: Long = Long.MAX_VALUE
+    private var outcomeFromDeathReport: Boolean = false
+
+    private var stateVersion: Long = 0L
+    private var dangerComputedVersion: Long = -1L
+
+    /** 复用只读观测视图（单局每帧 0 堆分配）。 */
+    private val reusableView = SimObservationView()
+
+    val isFinished: Boolean get() = phase == SimPhase.FINISHED
+
+    fun slot(slotId: Int): SimSlotState? = slots.getOrNull(slotId)
+
+    fun activeSlotCount(): Int {
+        var count = 0
+        for (s in slots) if (s.hasSeat) count++
+        return count
+    }
+
+    fun hasActiveBombAt(row: Int, col: Int): Boolean {
+        if (!board.inBounds(row, col)) return false
+        return bombIndexAtCell[board.cellIndex(row, col)] >= 0
+    }
+
+    fun activeBombCountForSlot(slotId: Int): Int =
+        if (slotId in 0 until MAX_SESSION_SLOTS) activeBombsBySlot[slotId] else 0
+
+    fun activeBombAt(index: Int): SimBomb = bombPool[index]
+
+    fun findBombById(bombId: Int): SimBomb? {
+        for (i in 0 until activeBombCount) {
+            val b = bombPool[i]
+            if (b.active && b.id == bombId) return b
+        }
+        return null
+    }
+
+    /** 重置整局状态（复用全部内部数组，适合 RL `reset()` 与批量评测高频复用）。 */
+    fun reset(
+        initialTiles: Array<InitialCellTile>,
+        precomputedItems: PrecomputedMapItems = PrecomputedMapItems.EMPTY,
+        slotSpecs: List<SimSlotSpec>,
+        mapId: Int = this.mapId,
+        config: SimConfig = this.config,
+        startNowMs: Long = 0L,
+    ) {
+        this.mapId = mapId
+        this.config = config
+        board.reset(initialTiles, precomputedItems)
+        clearBombs()
+        nextBotBombSeq.fill(0)
+
+        for (s in slots) s.resetEmpty()
+        for (spec in slotSpecs) {
+            val s = slots.getOrNull(spec.slotId) ?: continue
+            s.hasSeat = true
+            s.isSimulated = spec.isSimulated
+            s.teamId = spec.teamId
+            s.bomberId = spec.bomberId
+            s.isAlive = true
+            s.isTrapped = false
+            s.trappedUntilMs = 0L
+            s.stats = ActorBattleStats.fromBase(BattleAttrCatalog.bomberStats(spec.bomberId))
+            val (px, py) = if (spec.spawnPosX >= 0 && spec.spawnPosY >= 0) {
+                spec.spawnPosX to spec.spawnPosY
+            } else {
+                SimConfig.defaultSpawnPixel(spec.slotId)
+            }
+            s.posX = px
+            s.posY = py
+            s.gridRow = SimConfig.pixelToGridRow(py, height)
+            s.gridCol = SimConfig.pixelToGridCol(px, width)
+            s.action = BotMoveDirection.DOWN.idleAction
+            s.lastMoveDir = BotMoveDirection.DOWN
+            s.moveRemainderMilliPx = 0L
+            s.lastBombAtMs = startNowMs - config.minBombCooldownMs
+            s.intentMove = BotMoveDirection.NONE
+            s.intentPlaceBomb = false
+        }
+
+        nowMs = startNowMs
+        elapsedMs = 0L
+        tickCount = 0
+        phase = SimPhase.RUNNING
+        outcome = null
+        pendingOutcome = null
+        resultDispatchAtMs = Long.MAX_VALUE
+        outcomeFromDeathReport = false
+        invalidateDangerCache()
+    }
+
+    /** 对齐虚拟时钟（在线适配层或单元测试需要自定义起点时间时调用）。 */
+    fun syncClock(newNowMs: Long, resetElapsed: Boolean = false) {
+        nowMs = newNowMs
+        if (resetElapsed) elapsedMs = 0L
+        invalidateDangerCache()
+    }
+
+    /** 显式设置已过活跃对局时长（在线开局出场动画解锁后从 0 起算时使用）。 */
+    fun setElapsedMs(newElapsedMs: Long) {
+        elapsedMs = newElapsedMs.coerceAtLeast(0L)
+    }
+
+    fun clearBombs() {
+        for (i in 0 until activeBombCount) {
+            bombPool[i].clear()
+        }
+        activeBombCount = 0
+        bombIndexAtCell.fill(-1)
+        activeBombsBySlot.fill(0)
+        invalidateDangerCache()
+    }
+
+    fun clearDynamicState() {
+        clearBombs()
+        board.clearDynamicState()
+        invalidateDangerCache()
+    }
+
+    fun invalidateDangerCache() {
+        stateVersion++
+    }
+
+    // ========================================================================
+    // 零分配观测视图 & 意图注入
+    // ========================================================================
+
+    /**
+     * 获取指定槽位的零分配只读观测视图（复用内部视图对象）。
+     */
+    fun observationView(slotId: Int): BattleObservationView {
+        reusableView.selfSlotId = slotId
+        reusableView.selfTeamId = slots.getOrNull(slotId)?.teamId ?: 0
+        return reusableView
+    }
+
+    fun ensureDangerMapComputed(): IntArray {
+        if (dangerComputedVersion != stateVersion) {
+            board.computeDangerMapInto(bombPool, activeBombCount, nowMs)
+            dangerComputedVersion = stateVersion
+        }
+        return board.dangerBuf
+    }
+
+    fun setIntent(slotId: Int, move: BotMoveDirection, placeBomb: Boolean) {
+        val s = slots.getOrNull(slotId) ?: return
+        s.intentMove = move
+        s.intentPlaceBomb = placeBomb
+    }
+
+    fun setIntent(slotId: Int, intent: BotBattleIntent) {
+        val s = slots.getOrNull(slotId) ?: return
+        s.intentMove = intent.move
+        s.intentPlaceBomb = intent.placeBomb
+    }
+
+    fun clearIntents() {
+        for (s in slots) {
+            s.intentMove = BotMoveDirection.NONE
+            s.intentPlaceBomb = false
+        }
+    }
+
+    // ========================================================================
+    // 单步确定性仿真推进（无头高速主入口）
+    // ========================================================================
+
+    /**
+     * 同步推进一帧确定性仿真（虚拟时钟 `nowMs += dtMs`）：
+     * 1. 炸弹倒计时推进与服务端 BFS 连锁引爆（含火焰窗口、烧毁旧道具、炸箱揭晓隐藏道具）；
+     * 2. 对局超时与延迟结算派发；
+     * 3. 受困角色救援/补刀/超时死亡 + 踩火受困判定；
+     * 4. 全部受控角色物理移动（像素步进 + 拐角滑动）、吃道具/踩陷阱、碰触受困目标、放泡；
+     * 5. 阵营胜负判定（含缓冲期双灭升级平局）。
+     *
+     * @return 是否已进入 [SimPhase.FINISHED]。
+     */
+    fun step(dtMs: Long = SimConfig.DEFAULT_TICK_MS, sink: BattleEventSink? = null): Boolean {
+        if (phase == SimPhase.FINISHED) return true
+        val clampedDt = dtMs.coerceIn(1L, 200L)
+        nowMs += clampedDt
+        elapsedMs += clampedDt
+        tickCount++
+        invalidateDangerCache()
+
+        // 1. 炸弹推进与服务端连锁引爆
+        advanceBombs(sink)
+
+        // 2. 结算延迟到期或对局超时检查
+        if (checkPendingResultOrTimeout(sink)) return true
+
+        // 3 & 4. 受困/踩火与受控角色物理、交互、放泡
+        if (phase == SimPhase.RUNNING || phase == SimPhase.PENDING_RESULT) {
+            stepActorsInternal(clampedDt, sink)
+        }
+
+        // 5. 自动阵营胜负判定
+        if (config.enableAutoOutcome) {
+            evaluateMatchOutcome(sink)
+            if (phase == SimPhase.PENDING_RESULT && nowMs >= resultDispatchAtMs) {
+                finalizeMatch(sink)
+            }
+        }
+        return phase == SimPhase.FINISHED
+    }
+
+    /**
+     * 仅推进角色受困/踩火/物理移动/拾取/放泡步进（用于在线适配层与单步手动测试，不自动推进炸弹时钟）。
+     */
+    fun stepActorsAt(nowMs: Long, dtMs: Long, sink: BattleEventSink? = null) {
+        val clampedDt = dtMs.coerceIn(1L, 200L)
+        this.nowMs = nowMs
+        this.elapsedMs += clampedDt
+        this.tickCount++
+        invalidateDangerCache()
+        stepActorsInternal(clampedDt, sink)
+        if (config.enableAutoOutcome) {
+            evaluateMatchOutcome(sink)
+            if (phase == SimPhase.PENDING_RESULT && this.nowMs >= resultDispatchAtMs) {
+                finalizeMatch(sink)
+            }
+        }
+    }
+
+    /** 仅推进炸弹倒计时与连锁引爆（供在线层在 intro 锁定期间独立驱动炸弹）。 */
+    fun advanceBombsAt(nowMs: Long, sink: BattleEventSink? = null) {
+        this.nowMs = nowMs
+        invalidateDangerCache()
+        advanceBombs(sink)
+    }
+
+    private fun advanceBombs(sink: BattleEventSink?) {
+        if (activeBombCount <= 0) return
+
+        var chainHead = 0
+        var chainTail = 0
+        var i = 0
+        while (i < activeBombCount) {
+            val b = bombPool[i]
+            if (!b.active) {
+                removeBombAtPoolIndex(i)
+                continue
+            }
+            if (nowMs < b.expireAtMs) {
+                i++
+                continue
+            }
+            if (b.isMoving) {
+                b.isMoving = false
+                b.state = 1
+                b.expireAtMs = nowMs + b.landingFuseMs
+                sink?.onBombStateChanged(b.id, b.ownerSlotId, 1)
+                // 冲击即爆飞行泡（landingFuseMs == 0）：同帧紧接引爆
+                if (b.landingFuseMs == 0L) {
+                    if (chainTail < MAX_ACTIVE_BOMBS) {
+                        chainIds[chainTail] = b.id
+                        chainOwners[chainTail] = b.ownerSlotId
+                        chainRows[chainTail] = b.gridRow
+                        chainCols[chainTail] = b.gridCol
+                        chainPowers[chainTail] = b.power
+                        chainTail++
+                    }
+                    removeBombAtPoolIndex(i)
+                    continue
+                }
+                i++
+            } else {
+                if (chainTail < MAX_ACTIVE_BOMBS) {
+                    chainIds[chainTail] = b.id
+                    chainOwners[chainTail] = b.ownerSlotId
+                    chainRows[chainTail] = b.gridRow
+                    chainCols[chainTail] = b.gridCol
+                    chainPowers[chainTail] = b.power
+                    chainTail++
+                }
+                removeBombAtPoolIndex(i)
+            }
+        }
+
+        // BFS 连锁引爆（无递归、零堆分配）
+        while (chainHead < chainTail) {
+            val bombId = chainIds[chainHead]
+            val ownerSlot = chainOwners[chainHead]
+            val row = chainRows[chainHead]
+            val col = chainCols[chainHead]
+            val power = chainPowers[chainHead]
+            chainHead++
+
+            sink?.onBombStateChanged(bombId, ownerSlot, 0)
+            sink?.onBombExploded(bombId, ownerSlot, row, col, power)
+            val flameCount = board.explodeAt(
+                centerRow = row,
+                centerCol = col,
+                power = power,
+                nowMs = nowMs,
+                ownerSlotId = ownerSlot,
+                sink = sink,
+            )
+
+            if (config.enableChainDetonation && activeBombCount > 0) {
+                for (f in 0 until flameCount) {
+                    val cell = board.flameScratch[f]
+                    val hitIdx = bombIndexAtCell[cell]
+                    if (hitIdx >= 0 && chainTail < MAX_ACTIVE_BOMBS) {
+                        val hit = bombPool[hitIdx]
+                        chainIds[chainTail] = hit.id
+                        chainOwners[chainTail] = hit.ownerSlotId
+                        chainRows[chainTail] = hit.gridRow
+                        chainCols[chainTail] = hit.gridCol
+                        chainPowers[chainTail] = hit.power
+                        chainTail++
+                        removeBombAtPoolIndex(hitIdx)
+                    }
+                }
+            }
+        }
+
+        if (chainTail > 0) {
+            invalidateDangerCache()
+        }
+    }
+
+    private fun checkPendingResultOrTimeout(sink: BattleEventSink?): Boolean {
+        if (phase == SimPhase.PENDING_RESULT) {
+            if (nowMs >= resultDispatchAtMs) {
+                finalizeMatch(sink)
+                return true
+            }
+            return false
+        }
+        if (phase == SimPhase.RUNNING && config.matchTimeoutMs > 0L && elapsedMs >= config.matchTimeoutMs) {
+            triggerMatchOutcome(
+                outcome = SimMatchOutcome.Draw,
+                winnerSlotId = -1,
+                fromDeathReport = false,
+                sink = sink,
+            )
+            if (phase == SimPhase.PENDING_RESULT && nowMs >= resultDispatchAtMs) {
+                finalizeMatch(sink)
+                return true
+            }
+        }
+        return phase == SimPhase.FINISHED
+    }
+
+    private fun stepActorsInternal(dtMs: Long, sink: BattleEventSink?) {
+        stepTrappedAndFlamePhase(sink)
+        for (slot in slots) {
+            if (!slot.hasSeat || !slot.isSimulated || !slot.isAlive || slot.isTrapped) continue
+            stepSingleActorIntent(slot.slotId, dtMs, sink)
+        }
+    }
+
+    /** 检查所有受控角色的受困态推进（救援/补刀/超时死亡）与水柱命中受困。 */
+    fun stepTrappedAndFlamePhase(sink: BattleEventSink? = null) {
+        for (slot in slots) {
+            if (!slot.hasSeat || !slot.isSimulated || !slot.isAlive) continue
+            if (slot.isTrapped) {
+                handleTrappedActor(slot, sink)
+                continue
+            }
+            if (board.isCellOnFlame(slot.gridRow, slot.gridCol, nowMs)) {
+                val attacker = board.flameOwnerAt(slot.gridRow, slot.gridCol, nowMs)
+                trapActor(slot.slotId, slot.posX, slot.posY, attackerSlotId = attacker, sink = sink)
+            }
+        }
+    }
+
+    /** 按当前已注入的意图推进单个受控角色的移动、地面交互、碰触受困目标与放泡。 */
+    fun stepSingleActorIntent(slotId: Int, dtMs: Long, sink: BattleEventSink? = null) {
+        val slot = slots.getOrNull(slotId) ?: return
+        if (!slot.hasSeat || !slot.isSimulated || !slot.isAlive || slot.isTrapped) return
+        val clampedDt = dtMs.coerceIn(1L, 200L)
+        val dir = slot.intentMove
+        val stepPx = if (dir == BotMoveDirection.NONE) {
+            slot.moveRemainderMilliPx = 0L
+            0
+        } else {
+            val totalMilliPx = slot.moveRemainderMilliPx + slot.stats.speedPxPerSec * clampedDt
+            slot.moveRemainderMilliPx = totalMilliPx % 1000L
+            (totalMilliPx / 1000L).toInt()
+        }
+        applyMovement(slot, dir, stepPx, sink)
+        handleGroundInteractions(slot, sink)
+        handleTouchTrappedTargets(slot, sink)
+        if (slot.intentPlaceBomb) {
+            tryPlaceBotBomb(slot.slotId, sink)
+        }
+    }
+
+    private fun applyMovement(
+        slot: SimSlotState,
+        dir: BotMoveDirection,
+        stepPx: Int,
+        sink: BattleEventSink?,
+    ) {
+        val maxPosX = (width - 1) * SimConfig.CELL_PX
+        val maxPosY = (height - 1) * SimConfig.CELL_PX + (SimConfig.CELL_PX - 1)
+
+        var moved = false
+        var actualDir = dir
+        if (dir != BotMoveDirection.NONE && stepPx > 0) {
+            slot.lastMoveDir = dir
+            var remaining = stepPx
+            while (remaining > 0) {
+                val chunk = if (remaining > SimConfig.MAX_SUBSTEP_PX) SimConfig.MAX_SUBSTEP_PX else remaining
+                remaining -= chunk
+                val curX = slot.posX
+                val curY = slot.posY
+                val candX = (curX + dir.dx * chunk).coerceIn(SimConfig.MIN_POS_X, maxPosX)
+                val candY = (curY + dir.dy * chunk).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
+
+                if ((candX != curX || candY != curY) && canOccupy(curX, curY, candX, candY)) {
+                    slot.posX = candX
+                    slot.posY = candY
+                    actualDir = dir
+                    moved = true
+                } else {
+                    val nudgedDir = tryAlignOrNudgeInPlace(slot, dir, chunk, maxPosX, maxPosY)
+                    if (nudgedDir != null) {
+                        actualDir = nudgedDir
+                        moved = true
+                    } else {
+                        break
+                    }
+                }
+            }
+            if (moved) {
+                slot.lastMoveDir = actualDir
+            } else {
+                slot.moveRemainderMilliPx = 0L
+            }
+        }
+
+        val action = if (moved) actualDir.moveAction else slot.lastMoveDir.idleAction
+        slot.action = action
+        slot.gridRow = SimConfig.pixelToGridRow(slot.posY, height)
+        slot.gridCol = SimConfig.pixelToGridCol(slot.posX, width)
+        sink?.onActorMoved(slot.slotId, slot.posX, slot.posY, action)
+    }
+
+    /** 检查目标包围盒 `[nextX..nextX+39] × [nextY-39..nextY]` 是否可通行且未新踏入水泡格（全 O(1) 无锁）。 */
+    private fun canOccupy(curX: Int, curY: Int, nextX: Int, nextY: Int): Boolean {
+        val cell = SimConfig.CELL_PX
+        val curMinCol = curX / cell
+        val curMaxCol = (curX + cell - 1) / cell
+        val curMinRow = (curY - (cell - 1)) / cell
+        val curMaxRow = curY / cell
+
+        val nextMinCol = nextX / cell
+        val nextMaxCol = (nextX + cell - 1) / cell
+        val nextMinRow = (nextY - (cell - 1)) / cell
+        val nextMaxRow = nextY / cell
+
+        for (r in nextMinRow..nextMaxRow) {
+            for (c in nextMinCol..nextMaxCol) {
+                if (!board.isWalkable(r, c)) return false
+                val alreadyInCell = r in curMinRow..curMaxRow && c in curMinCol..curMaxCol
+                if (!alreadyInCell && hasActiveBombAt(r, c)) return false
+            }
+        }
+        return true
+    }
+
+    /** 零分配贴边对齐与拐角辅助（直接写入 `slot.posX / posY` 并返回实际滑动方向，失败返回 null）。 */
+    private fun tryAlignOrNudgeInPlace(
+        slot: SimSlotState,
+        dir: BotMoveDirection,
+        stepPx: Int,
+        maxPosX: Int,
+        maxPosY: Int,
+    ): BotMoveDirection? {
+        val curX = slot.posX
+        val curY = slot.posY
+        val cell = SimConfig.CELL_PX
+
+        // 1) 缩短步长紧贴墙边
+        for (d in stepPx - 1 downTo 1) {
+            val nx = (curX + dir.dx * d).coerceIn(SimConfig.MIN_POS_X, maxPosX)
+            val ny = (curY + dir.dy * d).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
+            if ((nx != curX || ny != curY) && canOccupy(curX, curY, nx, ny)) {
+                slot.posX = nx
+                slot.posY = ny
+                return dir
+            }
+        }
+
+        // 2) 拐角辅助：跨两格时，若其中一格前方通畅则向该格中心滑齐
+        if (dir.dx != 0) {
+            val topY = curY - (cell - 1)
+            val rem = topY % cell
+            if (rem != 0) {
+                val r0 = topY / cell
+                val r1 = curY / cell
+                val targetCol = (curX / cell) + dir.dx
+                val r0Open = board.isWalkable(r0, targetCol) && !hasActiveBombAt(r0, targetCol)
+                val r1Open = board.isWalkable(r1, targetCol) && !hasActiveBombAt(r1, targetCol)
+                val targetY = when {
+                    r0Open && !r1Open -> r0 * cell + (cell - 1)
+                    r1Open && !r0Open -> r1 * cell + (cell - 1)
+                    else -> -1
+                }
+                if (targetY >= 0) {
+                    val delta = (targetY - curY).coerceIn(-stepPx, stepPx)
+                    val ny = (curY + delta).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
+                    if (ny != curY && canOccupy(curX, curY, curX, ny)) {
+                        slot.posY = ny
+                        return if (ny < curY) BotMoveDirection.UP else BotMoveDirection.DOWN
+                    }
+                }
+            }
+        } else if (dir.dy != 0) {
+            val rem = curX % cell
+            if (rem != 0) {
+                val c0 = curX / cell
+                val c1 = (curX + cell - 1) / cell
+                val targetRow = ((curY - (cell - 1)) / cell) + dir.dy
+                val c0Open = board.isWalkable(targetRow, c0) && !hasActiveBombAt(targetRow, c0)
+                val c1Open = board.isWalkable(targetRow, c1) && !hasActiveBombAt(targetRow, c1)
+                val targetX = when {
+                    c0Open && !c1Open -> c0 * cell
+                    c1Open && !c0Open -> c1 * cell
+                    else -> -1
+                }
+                if (targetX >= 0) {
+                    val delta = (targetX - curX).coerceIn(-stepPx, stepPx)
+                    val nx = (curX + delta).coerceIn(SimConfig.MIN_POS_X, maxPosX)
+                    if (nx != curX && canOccupy(curX, curY, nx, curY)) {
+                        slot.posX = nx
+                        return if (nx < curX) BotMoveDirection.LEFT else BotMoveDirection.RIGHT
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun handleGroundInteractions(slot: SimSlotState, sink: BattleEventSink?) {
+        val r = slot.gridRow
+        val c = slot.gridCol
+        val itemSeq = board.itemSeqAt(r, c)
+        if (itemSeq >= 0) {
+            val itemType = board.itemTypeAt(r, c)
+            eatGroundItem(slot.slotId, r, c, itemSeq, itemType, sink)
+        }
+        if (board.obstacleTypeAt(r, c) >= 0) {
+            consumeObstacle(slot.slotId, r, c, sink)
+        }
+    }
+
+    private fun handleTouchTrappedTargets(actor: SimSlotState, sink: BattleEventSink?) {
+        for (target in slots) {
+            if (target.slotId == actor.slotId || !target.hasSeat || !target.isAlive || !target.isTrapped) continue
+            if (target.posX == 0 && target.posY == 0) continue
+            if (abs(target.posX - actor.posX) <= SimConfig.TOUCH_RADIUS_PX &&
+                abs(target.posY - actor.posY) <= SimConfig.TOUCH_RADIUS_PX
+            ) {
+                if (target.teamId == actor.teamId) {
+                    rescueActor(target.slotId, saverSlotId = actor.slotId, x = target.posX, y = target.posY, sink = sink)
+                } else {
+                    killActor(target.slotId, killerSlotId = actor.slotId, sink = sink)
+                }
+            }
+        }
+    }
+
+    private fun handleTrappedActor(actor: SimSlotState, sink: BattleEventSink?) {
+        for (other in slots) {
+            if (other.slotId == actor.slotId || !other.hasSeat || !other.isAlive || other.isTrapped) continue
+            if (other.posX == 0 && other.posY == 0) continue
+            if (abs(other.posX - actor.posX) <= SimConfig.TOUCH_RADIUS_PX &&
+                abs(other.posY - actor.posY) <= SimConfig.TOUCH_RADIUS_PX
+            ) {
+                if (other.teamId == actor.teamId) {
+                    rescueActor(actor.slotId, saverSlotId = other.slotId, x = actor.posX, y = actor.posY, sink = sink)
+                } else {
+                    killActor(actor.slotId, killerSlotId = other.slotId, sink = sink)
+                }
+                return
+            }
+        }
+        if (actor.trappedUntilMs in 1..nowMs) {
+            killActor(actor.slotId, killerSlotId = -1, sink = sink)
+        }
+    }
+
+    // ========================================================================
+    // 权威状态操作接口（供内部逻辑与在线协议适配器共用）
+    // ========================================================================
+
+    fun syncExternalPose(slotId: Int, posX: Int, posY: Int, action: Int) {
+        val s = slots.getOrNull(slotId) ?: return
+        s.posX = posX
+        s.posY = posY
+        s.action = action
+        s.gridRow = SimConfig.pixelToGridRow(posY, height)
+        s.gridCol = SimConfig.pixelToGridCol(posX, width)
+    }
+
+    fun syncExternalGrid(slotId: Int, row: Int, col: Int) {
+        val s = slots.getOrNull(slotId) ?: return
+        s.gridRow = row
+        s.gridCol = col
+    }
+
+    fun initSlotStats(slotId: Int, bomberId: Int) {
+        val s = slots.getOrNull(slotId) ?: return
+        s.bomberId = bomberId
+        s.stats = ActorBattleStats.fromBase(BattleAttrCatalog.bomberStats(bomberId))
+    }
+
+    fun tryPlaceBotBomb(slotId: Int, sink: BattleEventSink? = null): Int {
+        val s = slots.getOrNull(slotId) ?: return -1
+        if (phase == SimPhase.FINISHED || !s.hasSeat || !s.isAlive || s.isTrapped) return -1
+        if (nowMs - s.lastBombAtMs < config.minBombCooldownMs) return -1
+        if (activeBombsBySlot[slotId] >= s.stats.bombCapacity) return -1
+        val token = placeBotBomb(slotId, s.gridRow, s.gridCol, s.stats.bombPower, sink)
+        if (token >= 0) {
+            s.lastBombAtMs = nowMs
+        }
+        return token
+    }
+
+    fun placeBotBomb(
+        slotId: Int,
+        row: Int,
+        col: Int,
+        power: Int = 1,
+        sink: BattleEventSink? = null,
+    ): Int {
+        if (phase == SimPhase.FINISHED) return -1
+        val s = slots.getOrNull(slotId) ?: return -1
+        if (!s.hasSeat || !s.isSimulated || !s.isAlive || s.isTrapped) return -1
+        if (!board.inBounds(row, col) || !board.isWalkable(row, col)) return -1
+        if (hasActiveBombAt(row, col)) return -1
+        if (activeBombCount >= MAX_ACTIVE_BOMBS) return -1
+
+        val effPower = power.coerceIn(1, 15)
+        val token = slotId + 8 * nextBotBombSeq[slotId]++
+        addBombInternal(
+            bombId = token,
+            ownerSlotId = slotId,
+            row = row,
+            col = col,
+            power = effPower,
+            expireAtMs = nowMs + config.bombFuseMs,
+            landingFuseMs = config.defaultLandingFuseMs,
+            isMoving = false,
+            isRemote = false,
+            isSpecial = false,
+        )
+        sink?.onBombPlaced(slotId, token, row, col, effPower)
+        return token
+    }
+
+    /** 通用放泡登记（供在线真人/脚本/怪物水泡共用）。 */
+    fun registerBomb(
+        bombId: Int,
+        ownerSlotId: Int,
+        row: Int,
+        col: Int,
+        power: Int = 1,
+        fuseMs: Long = config.bombFuseMs,
+        landingFuseMs: Long = config.defaultLandingFuseMs,
+        isMoving: Boolean = false,
+        isRemote: Boolean = false,
+        isSpecial: Boolean = false,
+        expireAtOverrideMs: Long = -1L,
+    ): SimBomb? {
+        // 移除同 ID 旧泡防止重复
+        for (i in 0 until activeBombCount) {
+            if (bombPool[i].id == bombId) {
+                removeBombAtPoolIndex(i)
+                break
+            }
+        }
+        if (activeBombCount >= MAX_ACTIVE_BOMBS) return null
+        val expireAt = if (expireAtOverrideMs >= 0L) expireAtOverrideMs else nowMs + fuseMs.coerceAtLeast(0L)
+        return addBombInternal(
+            bombId = bombId,
+            ownerSlotId = ownerSlotId,
+            row = row,
+            col = col,
+            power = power.coerceAtLeast(1),
+            expireAtMs = expireAt,
+            landingFuseMs = landingFuseMs,
+            isMoving = isMoving,
+            isRemote = isRemote,
+            isSpecial = isSpecial,
+        )
+    }
+
+    private fun addBombInternal(
+        bombId: Int,
+        ownerSlotId: Int,
+        row: Int,
+        col: Int,
+        power: Int,
+        expireAtMs: Long,
+        landingFuseMs: Long,
+        isMoving: Boolean,
+        isRemote: Boolean,
+        isSpecial: Boolean,
+    ): SimBomb {
+        val idx = activeBombCount++
+        val b = bombPool[idx]
+        b.active = true
+        b.id = bombId
+        b.ownerSlotId = ownerSlotId
+        b.gridRow = row
+        b.gridCol = col
+        b.power = power
+        b.expireAtMs = expireAtMs
+        b.landingFuseMs = landingFuseMs
+        b.isMoving = isMoving
+        b.isRemote = isRemote
+        b.isSpecial = isSpecial
+        b.state = -1
+        if (board.inBounds(row, col)) {
+            bombIndexAtCell[board.cellIndex(row, col)] = idx
+        }
+        if (ownerSlotId in 0 until MAX_SESSION_SLOTS) {
+            activeBombsBySlot[ownerSlotId]++
+        }
+        invalidateDangerCache()
+        return b
+    }
+
+    fun removeBombByIdOrCell(bombId: Int, row: Int, col: Int): SimBomb? {
+        var foundIdx = -1
+        if (bombId != 0xFFFF) {
+            for (i in 0 until activeBombCount) {
+                if (bombPool[i].active && bombPool[i].id == bombId && bombPool[i].state != 0) {
+                    foundIdx = i
+                    break
+                }
+            }
+        }
+        if (foundIdx < 0 && board.inBounds(row, col)) {
+            val cellIdx = bombIndexAtCell[board.cellIndex(row, col)]
+            if (cellIdx >= 0 && bombPool[cellIdx].active && bombPool[cellIdx].state != 0) {
+                foundIdx = cellIdx
+            }
+        }
+        if (foundIdx < 0) return null
+        val src = bombPool[foundIdx]
+        val copy = SimBomb().apply {
+            active = false
+            id = src.id
+            ownerSlotId = src.ownerSlotId
+            gridRow = src.gridRow
+            gridCol = src.gridCol
+            power = src.power
+            expireAtMs = src.expireAtMs
+            landingFuseMs = src.landingFuseMs
+            isMoving = src.isMoving
+            isRemote = src.isRemote
+            isSpecial = src.isSpecial
+            state = 0
+        }
+        removeBombAtPoolIndex(foundIdx)
+        return copy
+    }
+
+    fun moveBomb(bombId: Int, toRow: Int, toCol: Int, moveDurationMs: Long): Boolean {
+        for (i in 0 until activeBombCount) {
+            val b = bombPool[i]
+            if (b.active && b.id == bombId) {
+                val oldRow = b.gridRow
+                val oldCol = b.gridCol
+                if (board.inBounds(oldRow, oldCol)) {
+                    val oldCell = board.cellIndex(oldRow, oldCol)
+                    if (bombIndexAtCell[oldCell] == i) {
+                        bombIndexAtCell[oldCell] = findRemainingBombAtCell(oldRow, oldCol, excludeIdx = i)
+                    }
+                }
+                b.gridRow = toRow
+                b.gridCol = toCol
+                b.isMoving = true
+                b.expireAtMs = nowMs + moveDurationMs.coerceIn(0L, 10_000L)
+                if (board.inBounds(toRow, toCol)) {
+                    bombIndexAtCell[board.cellIndex(toRow, toCol)] = i
+                }
+                invalidateDangerCache()
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun removeBombAtPoolIndex(idx: Int) {
+        val removed = bombPool[idx]
+        val removedRow = removed.gridRow
+        val removedCol = removed.gridCol
+        val removedOwner = removed.ownerSlotId
+        removed.clear()
+
+        val lastIdx = --activeBombCount
+        if (idx < lastIdx) {
+            val swapped = bombPool[lastIdx]
+            bombPool[lastIdx] = removed
+            bombPool[idx] = swapped
+            if (board.inBounds(swapped.gridRow, swapped.gridCol)) {
+                val swappedCell = board.cellIndex(swapped.gridRow, swapped.gridCol)
+                if (bombIndexAtCell[swappedCell] == lastIdx) {
+                    bombIndexAtCell[swappedCell] = idx
+                }
+            }
+        }
+
+        if (board.inBounds(removedRow, removedCol)) {
+            val cell = board.cellIndex(removedRow, removedCol)
+            if (bombIndexAtCell[cell] == idx || bombIndexAtCell[cell] == lastIdx) {
+                bombIndexAtCell[cell] = findRemainingBombAtCell(removedRow, removedCol, excludeIdx = -1)
+            }
+        }
+        if (removedOwner in 0 until MAX_SESSION_SLOTS && activeBombsBySlot[removedOwner] > 0) {
+            activeBombsBySlot[removedOwner]--
+        }
+        invalidateDangerCache()
+    }
+
+    private fun findRemainingBombAtCell(row: Int, col: Int, excludeIdx: Int): Int {
+        for (k in 0 until activeBombCount) {
+            if (k == excludeIdx) continue
+            val b = bombPool[k]
+            if (b.active && b.gridRow == row && b.gridCol == col) return k
+        }
+        return -1
+    }
+
+    fun eatGroundItem(
+        slotId: Int,
+        row: Int,
+        col: Int,
+        itemSeq: Int,
+        itemType: Int,
+        sink: BattleEventSink? = null,
+    ): Int {
+        val s = slots.getOrNull(slotId) ?: return -2
+        val removedType = board.removeGroundItemAt(row, col, itemSeq = itemSeq)
+        val effectiveType = when {
+            itemType >= 0 -> itemType
+            removedType >= 0 -> removedType
+            else -> board.resolveItemType(itemSeq)
+        }
+        if (effectiveType >= 0) {
+            s.stats.applyItem(effectiveType)
+        }
+        sink?.onItemPicked(slotId, row, col, itemSeq, effectiveType)
+        return effectiveType
+    }
+
+    fun consumeObstacle(slotId: Int, row: Int, col: Int, sink: BattleEventSink? = null): Boolean {
+        if (slotId !in 0 until MAX_SESSION_SLOTS) return false
+        board.removeObstacle(row, col)
+        sink?.onObstacleConsumed(slotId, row, col)
+        return true
+    }
+
+    fun trapActor(
+        slotId: Int,
+        x: Int = -1,
+        y: Int = -1,
+        attackerSlotId: Int = -1,
+        sink: BattleEventSink? = null,
+    ): Boolean {
+        if (phase == SimPhase.FINISHED) return false
+        val s = slots.getOrNull(slotId) ?: return false
+        if (!s.hasSeat || !s.isAlive || s.isTrapped) return false
+        s.isTrapped = true
+        s.trappedUntilMs = nowMs + config.trappedTimeoutMs
+        val tx = if (x >= 0) x else s.posX
+        val ty = if (y >= 0) y else s.posY
+        sink?.onActorTrapped(slotId, tx, ty, attackerSlotId)
+        return true
+    }
+
+    fun rescueActor(
+        slotId: Int,
+        saverSlotId: Int = -1,
+        x: Int = -1,
+        y: Int = -1,
+        sink: BattleEventSink? = null,
+    ): Boolean {
+        if (phase == SimPhase.FINISHED) return false
+        val s = slots.getOrNull(slotId) ?: return false
+        if (!s.hasSeat || !s.isAlive || !s.isTrapped) return false
+        s.isTrapped = false
+        s.trappedUntilMs = 0L
+        val rx = if (x >= 0) x else s.posX
+        val ry = if (y >= 0) y else s.posY
+        sink?.onActorRescued(slotId, saverSlotId, rx, ry)
+        return true
+    }
+
+    fun killActor(
+        slotId: Int,
+        killerSlotId: Int = -1,
+        sink: BattleEventSink? = null,
+    ): Boolean {
+        if (phase == SimPhase.FINISHED) return false
+        val s = slots.getOrNull(slotId) ?: return false
+        if (!s.hasSeat || !s.isAlive) return false
+        s.isAlive = false
+        s.isTrapped = false
+        s.trappedUntilMs = 0L
+        sink?.onActorDied(slotId, killerSlotId)
+        if (config.enableAutoOutcome) {
+            evaluateMatchOutcome(sink)
+        }
+        return true
+    }
+
+    fun reviveActor(slotId: Int): Boolean {
+        if (phase != SimPhase.RUNNING) return false
+        val s = slots.getOrNull(slotId) ?: return false
+        if (!s.hasSeat || s.isAlive) return false
+        s.isAlive = true
+        s.isTrapped = false
+        s.trappedUntilMs = 0L
+        return true
+    }
+
+    fun evaluateMatchOutcome(sink: BattleEventSink? = null) {
+        if (phase == SimPhase.FINISHED) return
+        var seatedCount = 0
+        var distinctTeamCount = 0
+        var firstTeam = Int.MIN_VALUE
+        var aliveTeamCount = 0
+        var aliveTeamId = Int.MIN_VALUE
+        var aliveTeamFirstSlot = -1
+
+        for (s in slots) {
+            if (!s.hasSeat) continue
+            seatedCount++
+            if (distinctTeamCount == 0) {
+                firstTeam = s.teamId
+                distinctTeamCount = 1
+            } else if (distinctTeamCount == 1 && s.teamId != firstTeam) {
+                distinctTeamCount = 2
+            }
+            if (s.isAlive) {
+                if (aliveTeamCount == 0) {
+                    aliveTeamId = s.teamId
+                    aliveTeamFirstSlot = s.slotId
+                    aliveTeamCount = 1
+                } else if (aliveTeamCount == 1 && s.teamId != aliveTeamId) {
+                    aliveTeamCount = 2
+                }
+            }
+        }
+        if (seatedCount == 0) return
+
+        val decided: SimMatchOutcome
+        val winnerSlot: Int
+        if (distinctTeamCount <= 1) {
+            if (aliveTeamCount > 0) return
+            decided = SimMatchOutcome.Draw
+            winnerSlot = -1
+        } else {
+            when (aliveTeamCount) {
+                0 -> {
+                    decided = SimMatchOutcome.Draw
+                    winnerSlot = -1
+                }
+                1 -> {
+                    decided = SimMatchOutcome.TeamWin(aliveTeamId)
+                    winnerSlot = aliveTeamFirstSlot
+                }
+                else -> return
+            }
+        }
+
+        if (phase == SimPhase.RUNNING) {
+            triggerMatchOutcome(decided, winnerSlot, fromDeathReport = true, sink = sink)
+        } else if (phase == SimPhase.PENDING_RESULT && outcomeFromDeathReport && decided == SimMatchOutcome.Draw) {
+            pendingOutcome = SimMatchOutcome.Draw
+        }
+    }
+
+    private fun triggerMatchOutcome(
+        outcome: SimMatchOutcome,
+        winnerSlotId: Int,
+        fromDeathReport: Boolean,
+        sink: BattleEventSink?,
+    ) {
+        if (phase != SimPhase.RUNNING) return
+        pendingOutcome = outcome
+        outcomeFromDeathReport = fromDeathReport
+        phase = SimPhase.PENDING_RESULT
+        resultDispatchAtMs = nowMs + config.gameOverDelayMs.coerceAtLeast(0L)
+        sink?.onMatchOutcomePending(outcome, winnerSlotId)
+    }
+
+    private fun finalizeMatch(sink: BattleEventSink?) {
+        if (phase == SimPhase.FINISHED) return
+        val finalOutcome = pendingOutcome ?: SimMatchOutcome.Draw
+        outcome = finalOutcome
+        phase = SimPhase.FINISHED
+        sink?.onMatchFinished(finalOutcome)
+    }
+
+    // ========================================================================
+    // 零分配内部观测视图实现
+    // ========================================================================
+
+    private inner class SimObservationView : BattleObservationView {
+        override var selfSlotId: Int = 0
+        override var selfTeamId: Int = 0
+
+        override val nowMs: Long get() = this@BattleSimulation.nowMs
+        override val elapsedMs: Long get() = this@BattleSimulation.elapsedMs
+        override val mapId: Int get() = this@BattleSimulation.mapId
+        override val boardRows: Int get() = this@BattleSimulation.height
+        override val boardCols: Int get() = this@BattleSimulation.width
+
+        override fun tileKindAt(row: Int, col: Int): TileKind = board.tileKindAt(row, col)
+
+        override fun hasBombAt(row: Int, col: Int): Boolean = this@BattleSimulation.hasActiveBombAt(row, col)
+
+        override fun dangerAt(row: Int, col: Int): Int {
+            if (!board.inBounds(row, col)) return 0
+            val buf = ensureDangerMapComputed()
+            return buf[board.cellIndex(row, col)]
+        }
+
+        override fun itemTypeAt(row: Int, col: Int): Int = board.itemTypeAt(row, col)
+
+        override fun itemCategoryAt(row: Int, col: Int): BattleItemCategory? = board.itemCategoryAt(row, col)
+
+        override fun slotHasSeat(slotId: Int): Boolean = slots.getOrNull(slotId)?.hasSeat ?: false
+        override fun slotTeamId(slotId: Int): Int = slots.getOrNull(slotId)?.teamId ?: -1
+        override fun slotIsAlive(slotId: Int): Boolean = slots.getOrNull(slotId)?.isAlive ?: false
+        override fun slotIsTrapped(slotId: Int): Boolean = slots.getOrNull(slotId)?.isTrapped ?: false
+        override fun slotPosX(slotId: Int): Int = slots.getOrNull(slotId)?.posX ?: 0
+        override fun slotPosY(slotId: Int): Int = slots.getOrNull(slotId)?.posY ?: 0
+        override fun slotGridRow(slotId: Int): Int = slots.getOrNull(slotId)?.gridRow ?: 0
+        override fun slotGridCol(slotId: Int): Int = slots.getOrNull(slotId)?.gridCol ?: 0
+        override fun slotBombCapacity(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.bombCapacity ?: 1
+        override fun slotActiveBombs(slotId: Int): Int = activeBombCountForSlot(slotId)
+        override fun slotBombPower(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.bombPower ?: 1
+        override fun slotSpeedPxPerSec(slotId: Int): Long = slots.getOrNull(slotId)?.stats?.speedPxPerSec ?: 140L
+
+        override val bombCount: Int get() = this@BattleSimulation.activeBombCount
+        override fun bombIdAt(index: Int): Int = bombPool[index].id
+        override fun bombOwnerAt(index: Int): Int = bombPool[index].ownerSlotId
+        override fun bombRowAt(index: Int): Int = bombPool[index].gridRow
+        override fun bombColAt(index: Int): Int = bombPool[index].gridCol
+        override fun bombPowerAt(index: Int): Int = bombPool[index].power
+        override fun bombRemainingMsAt(index: Int): Long = (bombPool[index].expireAtMs - nowMs).coerceAtLeast(0L)
+        override fun bombIsRemoteAt(index: Int): Boolean = bombPool[index].isRemote
+
+        override val groundItemCount: Int get() = board.activeItemCount
+        override fun groundItemSeqAt(index: Int): Int = board.activeItemSeqAt(index)
+        override fun groundItemRowAt(index: Int): Int = board.rowOf(board.activeItemCellAt(index))
+        override fun groundItemColAt(index: Int): Int = board.colOf(board.activeItemCellAt(index))
+        override fun groundItemTypeAt(index: Int): Int = board.activeItemTypeAt(index)
+        override fun groundItemCategoryAt(index: Int): BattleItemCategory =
+            BattleAttrCatalog.itemCategory(board.activeItemTypeAt(index))
+    }
+
+    companion object {
+        const val MAX_ACTIVE_BOMBS = 128
+
+        /** 从地图模板与随机种子直接构造一场纯确定性无头仿真。 */
+        fun fromMapTemplate(
+            template: MapTemplate?,
+            mapId: Int = 0,
+            slotSpecs: List<SimSlotSpec>,
+            randomSeed: Int = 0,
+            config: SimConfig = SimConfig(),
+            channelGrade: Int = 0,
+            isPracticeMode: Boolean = false,
+            startNowMs: Long = 0L,
+        ): BattleSimulation {
+            val w = template?.width ?: SimConfig.DEFAULT_BOARD_COLS
+            val h = template?.height ?: SimConfig.DEFAULT_BOARD_ROWS
+            val tiles = template?.copyInitialTileGrid() ?: Array(w * h) { InitialCellTile.EMPTY }
+            val precomputed = template?.let { tpl ->
+                MapItemGenerator.generate(
+                    template = tpl,
+                    randomSeed = randomSeed,
+                    channelGrade = channelGrade,
+                    isPracticeMode = isPracticeMode,
+                    activePlayerCount = slotSpecs.size.coerceAtLeast(1),
+                )
+            } ?: PrecomputedMapItems.EMPTY
+
+            // 自动填充未显式指定出生点的槽位坐标
+            val resolvedSpecs = slotSpecs.mapIndexed { idx, spec ->
+                if (spec.spawnPosX >= 0 && spec.spawnPosY >= 0) {
+                    spec
+                } else {
+                    val spawnCell = template?.spawnCell(idx)
+                    val (px, py) = spawnCell?.toBomberPixel() ?: SimConfig.defaultSpawnPixel(spec.slotId)
+                    spec.copy(spawnPosX = px, spawnPosY = py)
+                }
+            }
+
+            return BattleSimulation(width = w, height = h, mapId = mapId, config = config).apply {
+                reset(
+                    initialTiles = tiles,
+                    precomputedItems = precomputed,
+                    slotSpecs = resolvedSpecs,
+                    mapId = mapId,
+                    config = config,
+                    startNowMs = startNowMs,
+                )
+            }
+        }
+    }
+}

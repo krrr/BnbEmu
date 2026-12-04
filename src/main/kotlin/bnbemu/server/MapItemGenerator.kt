@@ -4,6 +4,7 @@ import bnbemu.data.BattleAttrCatalog
 import bnbemu.data.BattleItemSpec
 import bnbemu.data.MapTemplate
 import bnbemu.data.TileKind
+import java.util.concurrent.ConcurrentHashMap
 
 /** 单格或开局地面预计算道具条目。 */
 data class PrecomputedItemEntry(
@@ -56,6 +57,20 @@ object MapItemGenerator {
         val probability: Int,
     )
 
+    private data class PoolCacheKey(
+        val templateId: Int,
+        val channelGrade: Int,
+        val activePlayerCount: Int,
+    )
+
+    private class PreparedTemplateData(
+        val template: MapTemplate,
+        val fixedItems: List<ResolvedFixedItem>,
+        val pool: IntArray,
+    )
+
+    private val defaultPoolCache = ConcurrentHashMap<PoolCacheKey, PreparedTemplateData>()
+
     fun generate(
         template: MapTemplate,
         randomSeed: Int,
@@ -70,15 +85,33 @@ object MapItemGenerator {
         val cellCount = width * height
         if (cellCount <= 0 || itemSpecs.isEmpty()) return PrecomputedMapItems.EMPTY
 
-        val overrides = buildOverrides(template, channelGrade, itemTypeResolver)
-        val fixedItems = buildFixedItems(template, channelGrade, itemTypeResolver)
-        val pool = buildProbabilityPool(
-            template = template,
-            channelGrade = channelGrade,
-            activePlayerCount = activePlayerCount,
-            itemSpecs = itemSpecs,
-            overrides = overrides,
-        )
+        val prepared = if (itemSpecs === BattleAttrCatalog.itemSpecs && itemTypeResolver == BattleAttrCatalog::findItemType) {
+            val cacheKey = PoolCacheKey(
+                templateId = System.identityHashCode(template),
+                channelGrade = channelGrade,
+                activePlayerCount = activePlayerCount.coerceIn(1, 8),
+            )
+            val cached = defaultPoolCache[cacheKey]
+            if (cached != null && cached.template === template) {
+                cached
+            } else {
+                val overrides = buildOverrides(template, channelGrade, itemTypeResolver)
+                val fixed = buildFixedItems(template, channelGrade, itemTypeResolver)
+                val pool = buildProbabilityPool(template, channelGrade, activePlayerCount, itemSpecs, overrides)
+                PreparedTemplateData(template, fixed, pool).also {
+                    if (defaultPoolCache.size < 2048) {
+                        defaultPoolCache[cacheKey] = it
+                    }
+                }
+            }
+        } else {
+            val overrides = buildOverrides(template, channelGrade, itemTypeResolver)
+            val fixed = buildFixedItems(template, channelGrade, itemTypeResolver)
+            val pool = buildProbabilityPool(template, channelGrade, activePlayerCount, itemSpecs, overrides)
+            PreparedTemplateData(template, fixed, pool)
+        }
+        val fixedItems = prepared.fixedItems
+        val pool = prepared.pool
 
         var rngState = randomSeed
         var nextItemSeq = 0

@@ -1,11 +1,12 @@
 package bnbemu.server
 
 import bnbemu.server.bot.BotBattleRunner
-import bnbemu.server.bot.ObservedBomb
-import bnbemu.server.bot.ObservedItem
+import bnbemu.data.InitialCellTile
 import bnbemu.data.MapCatalog
-import bnbemu.data.TileKind
 import bnbemu.domain.MAX_SESSION_SLOTS
+import bnbemu.server.sim.BattleSimulation
+import bnbemu.server.sim.SimConfig
+import bnbemu.server.sim.SimSlotSpec
 import bnbemu.utils.debugMode
 import bnbemu.netty.ClientSocket
 import bnbemu.netty.PKT
@@ -263,12 +264,39 @@ class BattleSession(
             activePlayerCount = initialSlots.count { it.actor != BattleActor.None }.coerceAtLeast(1),
         )
     } ?: PrecomputedMapItems.EMPTY
-    val world: BattleWorldState = BattleWorldState.fromMapTemplate(
-        template = mapTemplate,
-        precomputedItems = precomputedItems,
-        defaultWidth = BotBattleRunner.BOARD_COLS,
-        defaultHeight = BotBattleRunner.BOARD_ROWS,
-    )
+
+    /** 底层纯确定性仿真内核（与无头模拟共用唯一物理、地形、火焰与道具成长实现）。 */
+    val sim: BattleSimulation = BattleSimulation(
+        width = mapTemplate?.width ?: SimConfig.DEFAULT_BOARD_COLS,
+        height = mapTemplate?.height ?: SimConfig.DEFAULT_BOARD_ROWS,
+        mapId = mapId,
+        config = SimConfig(
+            bombFuseMs = config.bombFuseMs,
+            matchTimeoutMs = config.matchTimeoutMs,
+            gameOverDelayMs = config.gameOverDelayMs,
+            enableChainDetonation = false,
+            enableAutoOutcome = false,
+        ),
+    ).apply {
+        val tiles = mapTemplate?.copyInitialTileGrid()
+            ?: Array(width * height) { InitialCellTile.EMPTY }
+        val specs = initialSlots.filter { it.hasSeat }.map { s ->
+            SimSlotSpec(
+                slotId = s.slotId,
+                teamId = s.teamId,
+                bomberId = 0,
+                isSimulated = s.actor is BattleActor.ServerBot,
+            )
+        }
+        reset(
+            initialTiles = tiles,
+            precomputedItems = precomputedItems,
+            slotSpecs = specs,
+            mapId = mapId,
+        )
+    }
+
+    val world: BattleWorldState = BattleWorldState.wrapping(sim)
     val boardWidth: Int get() = world.width
     val boardHeight: Int get() = world.height
 
@@ -1165,6 +1193,10 @@ class BattleSession(
         botRunner?.respondProbes(System.currentTimeMillis())
     }
 
+    /**
+     * 更新真人槽位在网络层的最新位置快照。
+     * 此处不直接写 [sim]，而由仿真 tick 起始的 [syncSimFromSession] 批量同步，以解耦异步网络 I/O 与单线程无锁物理内核。
+     */
     fun onHumanUdpMove(slotId: Int, posX: Int, posY: Int, action: Int) {
         if (isDestroyed || phase != Phase.RUNNING) return
         val state = slotStates.getOrNull(slotId) ?: return
@@ -1180,26 +1212,6 @@ class BattleSession(
     fun onBoxDestroyed(row: Int, col: Int) {
         if (isDestroyed) return
         world.onBoxDestroyed(row, col)
-    }
-
-    fun snapshotTiles(): List<TileKind> = world.snapshotTiles()
-
-    fun snapshotDangerMap(nowMs: Long): List<Int> {
-        val bombCopy = synchronized(bombs) { bombs.toList() }
-        val arr = world.computeDangerMap(bombCopy, nowMs)
-        return ArrayList<Int>(arr.size).apply {
-            for (v in arr) add(v)
-        }
-    }
-
-    fun snapshotGroundItems(): List<ObservedItem> = world.snapshotGroundItems().map { item ->
-        ObservedItem(
-            itemSeq = item.itemSeq,
-            gridRow = item.row,
-            gridCol = item.col,
-            itemType = item.itemType,
-            category = item.category,
-        )
     }
 
     /**
@@ -1297,25 +1309,101 @@ class BattleSession(
         bombs.count { it.ownerSlotId == slotId && it.state != 0 }
     }
 
-    fun snapshotBombs(nowMs: Long): List<ObservedBomb> = synchronized(bombs) {
-        bombs.filter { it.state != 0 }.map { b ->
-            ObservedBomb(
-                bombId = b.id,
-                ownerSlotId = b.ownerSlotId,
-                gridRow = b.gridX,
-                gridCol = b.gridY,
-                power = b.power,
-                remainingMs = (b.expireAt - nowMs).coerceAtLeast(0L),
-                isRemote = b.isRemote,
-            )
+    /** 将在线 [slotStates] 与 [bombs] 快照同步到 [sim]（供 [BotBattleRunner] 执行无重复物理步进）。 */
+    internal fun syncSimFromSession(nowMs: Long, elapsedMs: Long) {
+        sim.syncClock(nowMs)
+        sim.setElapsedMs(elapsedMs)
+        for (i in slotStates.indices) {
+            val src = slotStates[i]
+            val dst = sim.slots[i]
+            dst.hasSeat = src.hasSeat
+            dst.isSimulated = src.actor is BattleActor.ServerBot
+            dst.teamId = src.teamId
+            dst.isAlive = src.isAlive
+            dst.isTrapped = src.isTrapped
+            dst.trappedUntilMs = src.trappedUntilMs
+            dst.posX = src.posX
+            dst.posY = src.posY
+            dst.gridRow = src.gridX
+            dst.gridCol = src.gridY
+            dst.action = src.dir
         }
+        sim.clearBombs()
+        synchronized(bombs) {
+            for (b in bombs) {
+                if (b.state == 0) continue
+                sim.registerBomb(
+                    bombId = b.id,
+                    ownerSlotId = b.ownerSlotId,
+                    row = b.gridX,
+                    col = b.gridY,
+                    power = b.power,
+                    landingFuseMs = b.landingFuseMs,
+                    isMoving = b.isMoving,
+                    isRemote = b.isRemote,
+                    isSpecial = b.isSpecial,
+                    expireAtOverrideMs = b.expireAt,
+                )
+            }
+        }
+    }
+
+    /** 将 [sim] 中单个槽位的位移/受困状态回写至在线 [slotStates]。 */
+    internal fun syncSlotFromSim(slotId: Int) {
+        val src = sim.slot(slotId) ?: return
+        val dst = slotStates.getOrNull(slotId) ?: return
+        dst.posX = src.posX
+        dst.posY = src.posY
+        dst.gridX = src.gridRow
+        dst.gridY = src.gridCol
+        dst.dir = src.action
+        dst.isTrapped = src.isTrapped
+        dst.trappedUntilMs = src.trappedUntilMs
+    }
+
+    /** 将 [sim] 产生的 Bot 放泡事件同步登记到在线 [bombs] 并广播 S→C op 139 [SetBomberEvent]。 */
+    internal fun onSimBotBombPlaced(slotId: Int, bombToken: Int, gridRow: Int, gridCol: Int, power: Int, nowMs: Long) {
+        if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
+        val effectivePower = power.coerceIn(1, 15)
+        synchronized(bombs) {
+            if (bombs.none { it.id == bombToken }) {
+                bombs += Bomb(
+                    id = bombToken,
+                    ownerSlotId = slotId,
+                    pos = (gridCol shl 8) or gridRow,
+                    bombAttr = 0,
+                    isSpecial = false,
+                    gridX = gridRow,
+                    gridY = gridCol,
+                    expireAt = nowMs + config.bombFuseMs,
+                    power = effectivePower,
+                )
+            }
+        }
+        broadcast(
+            SetBomberEvent(
+                slotId = slotId,
+                originGridX = gridRow,
+                originGridY = gridCol,
+                bombToken = bombToken,
+                bombId = bombToken,
+                contextSlot = contextSlot,
+                bombFlags = effectivePower,
+            )
+        )
     }
 
     /**
      * 服务端 Bot 放泡：直接登记进 [bombs] 并向房间全体客户端广播 S→C op 139 [SetBomberEvent]。
      * 2.8s 后由 [onTick] 自动广播 op 138 state=0 引爆，与真人水泡共用同一状态机。
      */
-    fun placeBotBomb(slotId: Int, gridRow: Int, gridCol: Int, power: Int = 1): Int {
+    fun placeBotBomb(
+        slotId: Int,
+        gridRow: Int,
+        gridCol: Int,
+        power: Int = 1,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Int {
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return -1
         val state = slotStates.getOrNull(slotId) ?: return -1
         if (state.actor !is BattleActor.ServerBot || !state.isAlive || state.isTrapped) return -1
@@ -1335,7 +1423,7 @@ class BattleSession(
                 isSpecial = false,
                 gridX = gridRow,
                 gridY = gridCol,
-                expireAt = System.currentTimeMillis() + config.bombFuseMs,
+                expireAt = nowMs + config.bombFuseMs,
                 power = effectivePower,
             )
             bombs += bomb

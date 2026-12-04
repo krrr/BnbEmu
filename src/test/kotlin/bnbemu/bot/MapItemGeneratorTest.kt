@@ -32,8 +32,8 @@ import bnbemu.server.MapItemGenerator
 import bnbemu.server.PrecomputedItemEntry
 import bnbemu.server.PrecomputedMapItems
 import bnbemu.server.Room
+import bnbemu.server.bot.BattleObservationView
 import bnbemu.server.bot.BotBattleIntent
-import bnbemu.server.bot.BotBattleObservation
 import bnbemu.server.bot.BotBattleRunner
 import bnbemu.server.bot.BotBrain
 import bnbemu.server.bot.BotBrainRegistry
@@ -229,7 +229,7 @@ class MapItemGeneratorTest {
         BotBrainRegistry.register("test_headless_eat") {
             object : BotBrain {
                 override val id = "test_headless_eat"
-                override fun decideBattle(obs: BotBattleObservation): BotBattleIntent =
+                override fun decideBattle(obs: BattleObservationView): BotBattleIntent =
                     BotBattleIntent(move = BotMoveDirection.RIGHT)
             }
         }

@@ -29,13 +29,14 @@ import bnbemu.server.Room
 import bnbemu.server.RoomMode
 import bnbemu.server.SlotMatchState
 import bnbemu.server.SlotOccupant
+import bnbemu.server.bot.BattleObservationView
 import bnbemu.server.bot.BotBattleIntent
-import bnbemu.server.bot.BotBattleObservation
 import bnbemu.server.bot.BotBattleRunner
 import bnbemu.server.bot.BotBrain
 import bnbemu.server.bot.BotBrainRegistry
 import bnbemu.server.bot.BotMoveDirection
 import bnbemu.server.color
+import bnbemu.server.sim.SimConfig
 import bnbemu.server.state
 import bnbemu.service.PlayerService
 import io.netty.buffer.ByteBuf
@@ -298,8 +299,10 @@ class NormalPvpBotTest {
         BotBrainRegistry.register("test_scripted") {
             object : BotBrain {
                 override val id = "test_scripted"
-                override fun decideBattle(obs: BotBattleObservation): BotBattleIntent {
-                    obs.slots.firstOrNull { it.slotId == 0 }?.let { lastSeenHumanPos = it.posX to it.posY }
+                override fun decideBattle(obs: BattleObservationView): BotBattleIntent {
+                    if (obs.slotHasSeat(0)) {
+                        lastSeenHumanPos = obs.slotPosX(0) to obs.slotPosY(0)
+                    }
                     return nextIntent
                 }
             }
@@ -338,7 +341,7 @@ class NormalPvpBotTest {
         runner.init(t0)
         battle.onIntroFinished()
 
-        // 1) 真人 UDP 移动被正确同步并传递进 BotBattleObservation，且 Bot 发出合法步行动作 22 (RIGHT)
+        // 1) 真人 UDP 移动被正确同步并传递进 BattleObservationView，且 Bot 发出合法步行动作 22 (RIGHT)
         battle.onHumanUdpMove(slotId = 0, posX = 100, posY = 120, action = 22)
         runner.tick(nowMs = t0 + 30L, dtMs = 30L)
         assertEquals(100 to 120, lastSeenHumanPos)
@@ -440,7 +443,7 @@ class NormalPvpBotTest {
         BotBrainRegistry.register("test_idle") {
             object : BotBrain {
                 override val id = "test_idle"
-                override fun decideBattle(obs: BotBattleObservation): BotBattleIntent = BotBattleIntent()
+                override fun decideBattle(obs: BattleObservationView): BotBattleIntent = BotBattleIntent()
             }
         }
         val villageRef = MapCatalog.refByName("Village10")!!
@@ -496,7 +499,7 @@ class NormalPvpBotTest {
         BotBrainRegistry.register("test_push_right") {
             object : BotBrain {
                 override val id = "test_push_right"
-                override fun decideBattle(obs: BotBattleObservation): BotBattleIntent =
+                override fun decideBattle(obs: BattleObservationView): BotBattleIntent =
                     BotBattleIntent(move = BotMoveDirection.RIGHT, placeBomb = false)
             }
         }
@@ -557,7 +560,7 @@ class NormalPvpBotTest {
         BotBrainRegistry.register("test_intro_guard") {
             object : BotBrain {
                 override val id = "test_intro_guard"
-                override fun decideBattle(obs: BotBattleObservation): BotBattleIntent {
+                override fun decideBattle(obs: BattleObservationView): BotBattleIntent {
                     observedElapsed += obs.elapsedMs
                     return BotBattleIntent(move = BotMoveDirection.RIGHT, placeBomb = true)
                 }
@@ -639,7 +642,7 @@ class NormalPvpBotTest {
         BotBrainRegistry.register("test_right_only") {
             object : BotBrain {
                 override val id = "test_right_only"
-                override fun decideBattle(obs: BotBattleObservation): BotBattleIntent =
+                override fun decideBattle(obs: BattleObservationView): BotBattleIntent =
                     BotBattleIntent(move = BotMoveDirection.RIGHT, placeBomb = false)
             }
         }
@@ -679,43 +682,37 @@ class NormalPvpBotTest {
         val rows = 13
         val cols = 15
         // 构造一个最右侧只有 (2, 13) <-> (2, 14) 两格通畅的死胡同（复现 bot1.pcapng 的边界场景）
-        val tiles = MutableList(rows * cols) { bnbemu.data.TileKind.WALL }
-        tiles[2 * cols + 13] = bnbemu.data.TileKind.EMPTY
-        tiles[2 * cols + 14] = bnbemu.data.TileKind.EMPTY
+        val sim = bnbemu.server.sim.BattleSimulation(width = cols, height = rows)
+        val wallTile = bnbemu.data.InitialCellTile(kind = bnbemu.data.TileKind.WALL)
+        val initialTiles = Array(rows * cols) { wallTile }.apply {
+            this[2 * cols + 13] = bnbemu.data.InitialCellTile.EMPTY
+            this[2 * cols + 14] = bnbemu.data.InitialCellTile.EMPTY
+        }
+        sim.reset(
+            initialTiles = initialTiles,
+            slotSpecs = listOf(
+                bnbemu.server.sim.SimSlotSpec(
+                    slotId = 1,
+                    teamId = 1,
+                    spawnPosX = 13 * 40,
+                    spawnPosY = 2 * 40 + 39,
+                ),
+            ),
+            startNowMs = 10_000L,
+        )
 
         var posX = 13 * 40 // 520, 对齐 (2, 13)
-        val posY = 2 * 40 + 39 // 119
         val dirs = mutableListOf<BotMoveDirection>()
         var elapsed = 0L
 
         // 以 33ms 步长模拟 1 秒：从 520 走到 560 之前（跨过 540 半格线时）绝不可提前掉头
         repeat(30) {
-            val gridCol = BotBattleRunner.pixelToGridCol(posX, cols)
-            val obs = BotBattleObservation(
-                nowMs = 10_000L + elapsed,
-                elapsedMs = elapsed,
-                mapId = 1,
-                selfSlotId = 1,
-                selfTeamId = 1,
-                slots = listOf(
-                    bnbemu.server.bot.ObservedSlot(
-                        slotId = 1,
-                        teamId = 1,
-                        isSelf = true,
-                        isAlive = true,
-                        isTrapped = false,
-                        posX = posX,
-                        posY = posY,
-                        gridRow = 2,
-                        gridCol = gridCol,
-                    ),
-                ),
-                bombs = emptyList(),
-                boardRows = rows,
-                boardCols = cols,
-                tiles = tiles,
-            )
-            val intent = brain.decideBattle(obs)
+            val gridCol = SimConfig.pixelToGridCol(posX, cols)
+            sim.syncClock(10_000L + elapsed)
+            sim.setElapsedMs(elapsed)
+            sim.slots[1].posX = posX
+            sim.slots[1].gridCol = gridCol
+            val intent = brain.decideBattle(sim.observationView(1))
             dirs += intent.move
             posX = (posX + intent.move.dx * 4).coerceIn(520, 560)
             elapsed += 33L
@@ -746,7 +743,7 @@ class NormalPvpBotTest {
         BotBrainRegistry.register("test_nudge_right") {
             object : BotBrain {
                 override val id = "test_nudge_right"
-                override fun decideBattle(obs: BotBattleObservation): BotBattleIntent =
+                override fun decideBattle(obs: BattleObservationView): BotBattleIntent =
                     BotBattleIntent(move = BotMoveDirection.RIGHT)
             }
         }

@@ -19,8 +19,8 @@ import bnbemu.packet.lobby.SESSION_TYPE_NORMAL
 import bnbemu.repository.InMemoryPlayerRepository
 import bnbemu.server.Room
 import bnbemu.server.SlotMatchState
+import bnbemu.server.bot.BattleObservationView
 import bnbemu.server.bot.BotBattleIntent
-import bnbemu.server.bot.BotBattleObservation
 import bnbemu.server.bot.BotBattleRunner
 import bnbemu.server.bot.BotBrain
 import bnbemu.server.bot.BotBrainRegistry
@@ -129,7 +129,7 @@ class BotWorldInteractionTest {
         BotBrainRegistry.register("test_walk_bush") {
             object : BotBrain {
                 override val id = "test_walk_bush"
-                override fun decideBattle(obs: BotBattleObservation): BotBattleIntent =
+                override fun decideBattle(obs: BattleObservationView): BotBattleIntent =
                     BotBattleIntent(move = moveDir)
             }
         }
@@ -179,7 +179,7 @@ class BotWorldInteractionTest {
         BotBrainRegistry.register("test_stand_still") {
             object : BotBrain {
                 override val id = "test_stand_still"
-                override fun decideBattle(obs: BotBattleObservation): BotBattleIntent = BotBattleIntent()
+                override fun decideBattle(obs: BattleObservationView): BotBattleIntent = BotBattleIntent()
             }
         }
 
@@ -228,8 +228,8 @@ class BotWorldInteractionTest {
         BotBrainRegistry.register("test_eat_item") {
             object : BotBrain {
                 override val id = "test_eat_item"
-                override fun decideBattle(obs: BotBattleObservation): BotBattleIntent {
-                    observedItemsCount = obs.groundItems.size
+                override fun decideBattle(obs: BattleObservationView): BotBattleIntent {
+                    observedItemsCount = obs.groundItemCount
                     return BotBattleIntent(move = BotMoveDirection.RIGHT)
                 }
             }
@@ -293,7 +293,7 @@ class BotWorldInteractionTest {
         BotBrainRegistry.register("test_static_touch") {
             object : BotBrain {
                 override val id = "test_static_touch"
-                override fun decideBattle(obs: BotBattleObservation): BotBattleIntent = BotBattleIntent()
+                override fun decideBattle(obs: BattleObservationView): BotBattleIntent = BotBattleIntent()
             }
         }
 
