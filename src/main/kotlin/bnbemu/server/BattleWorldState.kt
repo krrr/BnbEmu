@@ -114,32 +114,13 @@ class BattleWorldState internal constructor(
         }
     }
 
-    /** 保留空实现兼容旧调用方（[SimBoard] 火焰过期为 O(1) 时间戳比对，无需清理遍历）。 */
-    fun pruneExpiredFlames(nowMs: Long) {
-        // no-op: SimBoard checks `nowMs <= flameExpireAt[idx]` in O(1)
-    }
-
     fun isCellOnFlame(row: Int, col: Int, nowMs: Long): Boolean = synchronized(lock) {
         board.isCellOnFlame(row, col, nowMs)
     }
 
-    fun computeDangerMap(bombs: List<Bomb>, nowMs: Long): IntArray = synchronized(lock) {
-        val active = bombs.filter { it.state != 0 && board.inBounds(it.gridX, it.gridY) }
-        val tmp = Array(active.size) { i ->
-            val src = active[i]
-            SimBomb().apply {
-                this.active = true
-                this.id = src.id
-                this.ownerSlotId = src.ownerSlotId
-                this.gridRow = src.gridX
-                this.gridCol = src.gridY
-                this.power = src.power
-                this.expireAtMs = src.expireAt
-                this.isRemote = src.isRemote
-                this.state = src.state
-            }
-        }
-        board.computeDangerMapInto(tmp, tmp.size, nowMs).copyOf()
+    fun computeDangerMap(bombs: List<SimBomb>, nowMs: Long): IntArray = synchronized(lock) {
+        val active = bombs.filter { it.active && it.state != 0 && board.inBounds(it.gridRow, it.gridCol) }
+        board.computeDangerMapInto(active.toTypedArray(), active.size, nowMs).copyOf()
     }
 
     // ========================================================================

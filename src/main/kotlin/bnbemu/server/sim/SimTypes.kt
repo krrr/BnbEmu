@@ -203,14 +203,33 @@ class SimBomb {
     var ownerSlotId: Int = 0
     var gridRow: Int = 0
     var gridCol: Int = 0
+    /** 水泡爆炸威力（格数）。 */
     var power: Int = 1
     var expireAtMs: Long = 0L
+    /** 飞行/滑行落地后的续命引信 (ms)；常规踢/抛泡 2000ms，海豹系冲击即爆泡置 0ms（落地即同 tick 引爆）。 */
     var landingFuseMs: Long = 2_000L
     var isMoving: Boolean = false
+    /** 是否为遥控水泡（C→S op 106 `bombFlags & 0x40`），用于危险时间图识别。 */
     var isRemote: Boolean = false
     var isSpecial: Boolean = false
     /** `-1` = 飞行/初始， `1` = 落地静止， `0` = 引爆。 */
     var state: Int = -1
+
+    /** 返回与对象池解耦的独立副本（供锁外查询或移除后返回，避免后续复用覆写）。 */
+    fun copy(): SimBomb = SimBomb().also { dst ->
+        dst.active = active
+        dst.id = id
+        dst.ownerSlotId = ownerSlotId
+        dst.gridRow = gridRow
+        dst.gridCol = gridCol
+        dst.power = power
+        dst.expireAtMs = expireAtMs
+        dst.landingFuseMs = landingFuseMs
+        dst.isMoving = isMoving
+        dst.isRemote = isRemote
+        dst.isSpecial = isSpecial
+        dst.state = state
+    }
 
     fun clear() {
         active = false

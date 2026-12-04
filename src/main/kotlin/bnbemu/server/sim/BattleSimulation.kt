@@ -32,8 +32,8 @@ class BattleSimulation(
 
     val slots: Array<SimSlotState> = Array(MAX_SESSION_SLOTS) { SimSlotState(it) }
 
-    // 紧凑水泡池（运行期零分配）
-    private val bombPool: Array<SimBomb> = Array(MAX_ACTIVE_BOMBS) { SimBomb() }
+    // 紧凑水泡池（默认 128 槽运行期零分配，极端场景按需倍增至 MAX_ACTIVE_BOMBS）
+    private var bombPool: Array<SimBomb> = Array(DEFAULT_BOMB_CAPACITY) { SimBomb() }
     var activeBombCount: Int = 0
         private set
 
@@ -43,11 +43,11 @@ class BattleSimulation(
     private val nextBotBombSeq: IntArray = IntArray(MAX_SESSION_SLOTS)
 
     // 连锁引爆队列工作区（存 bombPool 内待引爆的水泡的 id / 坐标 / 威力，零分配）
-    private val chainRows = IntArray(MAX_ACTIVE_BOMBS)
-    private val chainCols = IntArray(MAX_ACTIVE_BOMBS)
-    private val chainPowers = IntArray(MAX_ACTIVE_BOMBS)
-    private val chainOwners = IntArray(MAX_ACTIVE_BOMBS)
-    private val chainIds = IntArray(MAX_ACTIVE_BOMBS)
+    private var chainRows = IntArray(DEFAULT_BOMB_CAPACITY)
+    private var chainCols = IntArray(DEFAULT_BOMB_CAPACITY)
+    private var chainPowers = IntArray(DEFAULT_BOMB_CAPACITY)
+    private var chainOwners = IntArray(DEFAULT_BOMB_CAPACITY)
+    private var chainIds = IntArray(DEFAULT_BOMB_CAPACITY)
 
     var nowMs: Long = 0L
         private set
@@ -97,6 +97,13 @@ class BattleSimulation(
             if (b.active && b.id == bombId) return b
         }
         return null
+    }
+
+    fun copyActiveBombs(): List<SimBomb> = ArrayList<SimBomb>(activeBombCount).apply {
+        for (i in 0 until activeBombCount) {
+            val b = bombPool[i]
+            if (b.active) add(b.copy())
+        }
     }
 
     /** 重置整局状态（复用全部内部数组，适合 RL `reset()` 与批量评测高频复用）。 */
@@ -316,7 +323,7 @@ class BattleSimulation(
                 sink?.onBombStateChanged(b.id, b.ownerSlotId, 1)
                 // 冲击即爆飞行泡（landingFuseMs == 0）：同帧紧接引爆
                 if (b.landingFuseMs == 0L) {
-                    if (chainTail < MAX_ACTIVE_BOMBS) {
+                    if (chainTail < chainIds.size) {
                         chainIds[chainTail] = b.id
                         chainOwners[chainTail] = b.ownerSlotId
                         chainRows[chainTail] = b.gridRow
@@ -329,7 +336,7 @@ class BattleSimulation(
                 }
                 i++
             } else {
-                if (chainTail < MAX_ACTIVE_BOMBS) {
+                if (chainTail < chainIds.size) {
                     chainIds[chainTail] = b.id
                     chainOwners[chainTail] = b.ownerSlotId
                     chainRows[chainTail] = b.gridRow
@@ -365,7 +372,7 @@ class BattleSimulation(
                 for (f in 0 until flameCount) {
                     val cell = board.flameScratch[f]
                     val hitIdx = bombIndexAtCell[cell]
-                    if (hitIdx >= 0 && chainTail < MAX_ACTIVE_BOMBS) {
+                    if (hitIdx >= 0 && chainTail < chainIds.size) {
                         val hit = bombPool[hitIdx]
                         chainIds[chainTail] = hit.id
                         chainOwners[chainTail] = hit.ownerSlotId
@@ -697,7 +704,7 @@ class BattleSimulation(
         if (!s.hasSeat || !s.isSimulated || !s.isAlive || s.isTrapped) return -1
         if (!board.inBounds(row, col) || !board.isWalkable(row, col)) return -1
         if (hasActiveBombAt(row, col)) return -1
-        if (activeBombCount >= MAX_ACTIVE_BOMBS) return -1
+        if (activeBombCount >= bombPool.size && !ensureBombCapacity()) return -1
 
         val effPower = power.coerceIn(1, 15)
         val token = slotId + 8 * nextBotBombSeq[slotId]++
@@ -738,7 +745,7 @@ class BattleSimulation(
                 break
             }
         }
-        if (activeBombCount >= MAX_ACTIVE_BOMBS) return null
+        if (activeBombCount >= bombPool.size && !ensureBombCapacity()) return null
         val expireAt = if (expireAtOverrideMs >= 0L) expireAtOverrideMs else nowMs + fuseMs.coerceAtLeast(0L)
         return addBombInternal(
             bombId = bombId,
@@ -752,6 +759,19 @@ class BattleSimulation(
             isRemote = isRemote,
             isSpecial = isSpecial,
         )
+    }
+
+    private fun ensureBombCapacity(): Boolean {
+        val current = bombPool.size
+        if (current >= MAX_ACTIVE_BOMBS) return false
+        val newCap = (current * 2).coerceAtMost(MAX_ACTIVE_BOMBS)
+        bombPool = Array(newCap) { idx -> if (idx < current) bombPool[idx] else SimBomb() }
+        chainRows = IntArray(newCap)
+        chainCols = IntArray(newCap)
+        chainPowers = IntArray(newCap)
+        chainOwners = IntArray(newCap)
+        chainIds = IntArray(newCap)
+        return true
     }
 
     private fun addBombInternal(
@@ -807,26 +827,21 @@ class BattleSimulation(
             }
         }
         if (foundIdx < 0) return null
-        val src = bombPool[foundIdx]
-        val copy = SimBomb().apply {
+        val copy = bombPool[foundIdx].copy().apply {
             active = false
-            id = src.id
-            ownerSlotId = src.ownerSlotId
-            gridRow = src.gridRow
-            gridCol = src.gridCol
-            power = src.power
-            expireAtMs = src.expireAtMs
-            landingFuseMs = src.landingFuseMs
-            isMoving = src.isMoving
-            isRemote = src.isRemote
-            isSpecial = src.isSpecial
             state = 0
         }
         removeBombAtPoolIndex(foundIdx)
         return copy
     }
 
-    fun moveBomb(bombId: Int, toRow: Int, toCol: Int, moveDurationMs: Long): Boolean {
+    fun moveBomb(
+        bombId: Int,
+        toRow: Int,
+        toCol: Int,
+        moveDurationMs: Long,
+        nowMs: Long = this.nowMs,
+    ): Boolean {
         for (i in 0 until activeBombCount) {
             val b = bombPool[i]
             if (b.active && b.id == bombId) {
@@ -1125,7 +1140,8 @@ class BattleSimulation(
     }
 
     companion object {
-        const val MAX_ACTIVE_BOMBS = 128
+        const val DEFAULT_BOMB_CAPACITY = 128
+        const val MAX_ACTIVE_BOMBS = 1024
 
         /** 从地图模板与随机种子直接构造一场纯确定性无头仿真。 */
         fun fromMapTemplate(

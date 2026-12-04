@@ -6,8 +6,8 @@ import bnbemu.handler.battle.SetBomberEventReq
 import bnbemu.packet.battle.SetBombState
 import bnbemu.packet.battle.bombFlagLaunched
 import bnbemu.server.BattleSession
-import bnbemu.server.Bomb
 import bnbemu.server.Room
+import bnbemu.server.sim.SimBomb
 import bnbemu.service.PlayerService
 import io.netty.buffer.Unpooled
 import io.netty.channel.embedded.EmbeddedChannel
@@ -43,13 +43,15 @@ class DartDetonationTest {
         isMoving: Boolean = false,
         targetBattle: BattleSession = battle,
     ) {
-        synchronized(targetBattle.bombs) {
-            targetBattle.bombs += Bomb(id, 0, 0, 0, isSpecial, isMoving = isMoving).apply {
-                gridX = x
-                gridY = y
-                state = 1
-            }
-        }
+        targetBattle.addBomb(
+            slotId = 0,
+            gridX = x,
+            gridY = y,
+            isSpecial = isSpecial,
+            bombId = id,
+            broadcastInitialState = false,
+            isMoving = isMoving,
+        )
     }
 
     private fun encode(pkt: PKT): ByteArray {
@@ -97,13 +99,13 @@ class DartDetonationTest {
         return ByteArray(buf.readableBytes()).also { buf.readBytes(it) }
     }
 
-    private fun awaitBomb(targetBattle: BattleSession, bombId: Int): Bomb {
+    private fun awaitBomb(targetBattle: BattleSession, bombId: Int): SimBomb {
         val deadline = System.nanoTime() + 1_000_000_000L
         while (System.nanoTime() < deadline) {
             targetBattle.getBomb(bombId)?.let { return it }
             Thread.sleep(5)
         }
-        error("BattleSession.addBomb 异步注册未生效: bombId=$bombId")
+        error("BattleSession.addBomb 注册未生效: bombId=$bombId")
     }
 
     @Test
@@ -120,7 +122,7 @@ class DartDetonationTest {
         assertEquals(6, state.gridX)
         assertEquals(5, state.gridY)
         assertEquals(96, state.delayMs)
-        assertFalse(battle.bombs.any { it.id == 540 }, "引爆后立刻移出 bombs, 防 onTick 2.8s 二次引爆")
+        assertTrue(battle.getBomb(540) == null, "引爆后立刻移出活跃水泡池, 防 onTick 2.8s 二次引爆")
     }
 
     @Test
@@ -137,14 +139,14 @@ class DartDetonationTest {
     fun missDoesNotDetonate() {
         addBomb(542, 6, 5)
         assertFalse(battle.onBombHit(540, 6, 4, 96, broadcast = false), "命中格无水泡时不应引爆")
-        assertTrue(battle.bombs.any { it.id == 542 }, "未命中的水泡必须留在 bombs 里等 2.8s 定时")
+        assertNotNull(battle.getBomb(542), "未命中的水泡必须留在活跃水泡池里等 2.8s 定时")
     }
 
     @Test
     fun outOfRangeGridIgnored() {
         addBomb(544, 6, 5)
         assertFalse(battle.onBombHit(540, 200, 5, 96, broadcast = false))
-        assertTrue(battle.bombs.any { it.id == 544 })
+        assertNotNull(battle.getBomb(544))
     }
 
     @Test
@@ -163,7 +165,7 @@ class DartDetonationTest {
         assertEquals(0, buf.readableBytes())
         assertNotNull(battle.dartDetonationState(545))
         assertEquals(96, battle.dartDetonationState(545)!!.delayMs)
-        assertFalse(battle.bombs.any { it.id == 545 })
+        assertTrue(battle.getBomb(545) == null)
     }
 
     private fun withHumanClient(
@@ -192,7 +194,7 @@ class DartDetonationTest {
         with(BombHitReq) { buf.handle(cs) }
 
         assertEquals(0, buf.readableBytes())
-        assertFalse(activeBattle.bombs.any { it.id == 543 }, "命中后必须立即从 bombs 移除")
+        assertTrue(activeBattle.getBomb(543) == null, "命中后必须立即从活跃水泡池移除")
         val sent = ch.outboundMessages().toList()
         assertEquals(1, sent.size, "delay=0 也必须向发送者本人回发一包 op138 state=0")
         val pkt = sent[0] as PKT
@@ -223,7 +225,7 @@ class DartDetonationTest {
         with(BombHitReq) { hitBuf.handle(cs) }
 
         assertEquals(0, hitBuf.readableBytes())
-        assertFalse(activeBattle.bombs.any { it.id == 40 }, "半路撞图钉应按 bombId 命中并从 bombs 移除")
+        assertTrue(activeBattle.getBomb(40) == null, "半路撞图钉应按 bombId 命中并从活跃水泡池移除")
         assertFalse(activeBattle.launchedBombActivationPending(40), "提前引爆必须取消待执行的落地激活排程")
         assertFalse(activeBattle.activateLaunchedBomb(40), "取消后不得再补发 state=1")
 
@@ -242,7 +244,7 @@ class DartDetonationTest {
         with(BombHitReq) { hitBuf.handle(cs) }
 
         assertEquals(0, hitBuf.readableBytes())
-        assertFalse(activeBattle.bombs.any { it.id == 547 }, "滑行泡半路早爆应按 bombId 命中并从 bombs 移除")
+        assertTrue(activeBattle.getBomb(547) == null, "滑行泡半路早爆应按 bombId 命中并从活跃水泡池移除")
         val sent = ch.outboundMessages().toList()
         assertEquals(1, sent.size)
         assertEquals(encode(SetBombState(547, state = 0)).toHexString(), encode(sent[0] as PKT).toHexString())
@@ -271,8 +273,8 @@ class DartDetonationTest {
         with(BombHitReq) { hitBuf.handle(cs) }
 
         assertEquals(0, hitBuf.readableBytes())
-        assertFalse(activeBattle.bombs.any { it.id == 40 }, "必须先按 id 命中半路早爆的发射泡 40")
-        assertTrue(activeBattle.bombs.any { it.id == 41 }, "途经格上另一颗静止泡 41 不得被误炸")
+        assertTrue(activeBattle.getBomb(40) == null, "必须先按 id 命中半路早爆的发射泡 40")
+        assertNotNull(activeBattle.getBomb(41), "途经格上另一颗静止泡 41 不得被误炸")
         assertFalse(activeBattle.launchedBombActivationPending(40))
         val sent = ch.outboundMessages().toList()
         assertEquals(1, sent.size)
@@ -287,7 +289,7 @@ class DartDetonationTest {
         with(BombHitReq) { hitBuf.handle(cs) }
 
         assertEquals(0, hitBuf.readableBytes())
-        assertFalse(activeBattle.bombs.any { it.id == 42 }, "op139 未确认前的 0xFFFF 早爆必须按坐标兜底清理")
+        assertTrue(activeBattle.getBomb(42) == null, "op139 未确认前的 0xFFFF 早爆必须按坐标兜底清理")
         val sent = ch.outboundMessages().toList()
         assertEquals(1, sent.size)
         assertEquals(encode(SetBombState(42, state = 0)).toHexString(), encode(sent[0] as PKT).toHexString())

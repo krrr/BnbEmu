@@ -94,14 +94,13 @@ class MapScriptBombTest {
     private fun pangLand15Id(): Int =
         (0 until 2000).firstOrNull { MapCatalog.ref(it)?.name == "PangLand15" } ?: 0
 
-    /** BattleSession 的登记走 EventLoop, 测试这边等到可见为止。 */
     private fun awaitBombs(count: Int) {
         val deadline = System.currentTimeMillis() + 5_000
         while (System.currentTimeMillis() < deadline) {
-            if (synchronized(battle.bombs) { battle.bombs.size } >= count) return
+            if (battle.activeBombCount >= count) return
             Thread.sleep(5)
         }
-        fail<Unit>("等不到 $count 颗泡 (实际 ${synchronized(battle.bombs) { battle.bombs.size }})")
+        fail<Unit>("等不到 $count 颗泡 (实际 ${battle.activeBombCount})")
     }
 
     // ------------------------------------------------------------------
@@ -205,15 +204,15 @@ class MapScriptBombTest {
         )
         awaitBombs(3)
 
-        val bombs = synchronized(battle.bombs) { battle.bombs.toList() }
+        val bombs = battle.activeBombs()
         assertEquals(3, bombs.size, "每格一颗泡")
         bombs.forEach {
             assertEquals(MAP_SCRIPT_SLOT, it.ownerSlotId, "炮台泡归属槽 8")
             assertFalse(it.isSpecial, "炮台泡不是发射型 (不走 sub_4598AB)")
         }
         assertEquals(
-            cells.toSet(), bombs.map { it.gridX to it.gridY }.toSet(),
-            "服务端内部 gridX = 行, gridY = 列 (与 op108/op124 的 0..12 判定同一套)"
+            cells.toSet(), bombs.map { it.gridRow to it.gridCol }.toSet(),
+            "服务端内部 gridRow = 行, gridCol = 列 (与 op108/op124 的 0..12 判定同一套)"
         )
         assertTrue(bombs.all { it.id in MAP_SCRIPT_BOMB_ID_FIRST..MAP_SCRIPT_BOMB_ID_LAST },
             "bombId 必须落在 600..999 (客户端 CMapPublicValue 的动态段)")
@@ -246,7 +245,7 @@ class MapScriptBombTest {
         }
         awaitBombs(400)
 
-        val ids = synchronized(battle.bombs) { battle.bombs.map { it.id } }
+        val ids = battle.activeBombs().map { it.id }
         assertEquals((MAP_SCRIPT_BOMB_ID_FIRST..MAP_SCRIPT_BOMB_ID_LAST).toSet(), ids.toSet(),
             "600..999 整段循环用满")
 
@@ -256,11 +255,10 @@ class MapScriptBombTest {
             power = 1, sourceX = 0, sourceY = 0, initialState = 0,
             cells = listOf(1 to 1),
         )
-        Thread.sleep(200)
-        val after = synchronized(battle.bombs) { battle.bombs.toList() }
+        val after = battle.activeBombs()
         assertEquals(400, after.size, "id 回卷复用 600, 顶掉旧的同 id 泡")
         assertEquals(1, after.count { it.id == MAP_SCRIPT_BOMB_ID_FIRST }, "回卷到 600")
-        assertEquals(1 to 1, after.last().let { it.gridX to it.gridY }, "顶替的是新落点那颗")
+        assertEquals(1 to 1, battle.getBomb(MAP_SCRIPT_BOMB_ID_FIRST)!!.let { it.gridRow to it.gridCol }, "顶替的是新落点那颗")
 
         // 玩家泡的 id 来自 bombToken (slotId + 8*k), 不该被炮台 id 顶到
         val playerBombId = battle.addBomb(
@@ -278,10 +276,10 @@ class MapScriptBombTest {
             cells = listOf(13 to 0, 0 to 15, 5 to 5),
         )
         awaitBombs(1)
-        val bombs = synchronized(battle.bombs) { battle.bombs.toList() }
+        val bombs = battle.activeBombs()
         assertEquals(1, bombs.size, "越界格必须被丢弃, 只留 (row=5,col=5)")
-        assertEquals(5, bombs[0].gridX, "gridX 存的是行")
-        assertEquals(5, bombs[0].gridY, "gridY 存的是列")
+        assertEquals(5, bombs[0].gridRow, "gridRow 存的是行")
+        assertEquals(5, bombs[0].gridCol, "gridCol 存的是列")
     }
 
     @Test
@@ -295,8 +293,7 @@ class MapScriptBombTest {
                 power = 1, sourceX = 0, sourceY = 0, initialState = 0,
                 cells = listOf(5 to 5),
             )
-            Thread.sleep(200)   // 给 EventLoop 机会把「不该有的」错误泡插进来
-            assertTrue(synchronized(battle.bombs) { battle.bombs.isEmpty() }, "不在本局的连接不得造泡")
+            assertEquals(0, battle.activeBombCount, "不在本局的连接不得造泡")
         } finally {
             ch2.finishAndReleaseAll()
         }

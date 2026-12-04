@@ -3,7 +3,6 @@ package bnbemu.netty
 import bnbemu.handler.battle.BombKickThrowReq
 import bnbemu.packet.battle.BombKickThrow
 import bnbemu.server.BattleSession
-import bnbemu.server.Bomb
 import bnbemu.domain.PlayerProfile
 import bnbemu.server.Room
 import bnbemu.service.PlayerService
@@ -176,21 +175,16 @@ class BombMoveTest {
     @Test
     fun testBombStateUpdatedOnMove() {
         val activeBattle = room.startGame()
-        synchronized(activeBattle.bombs) {
-            activeBattle.bombs += Bomb(id = 20, ownerSlotId = 0, pos = 0, bombAttr = 0, isSpecial = false).apply {
-                gridX = 2
-                gridY = 3
-            }
-        }
+        activeBattle.addBomb(slotId = 0, gridX = 2, gridY = 3, bombId = 20, broadcastInitialState = false)
 
         activeBattle.onBombMove(0, 6, 20, 2, 3, 2, 4, 1000)
 
         val bomb = activeBattle.getBomb(20)
         assertNotNull(bomb)
         bomb!!
-        assertEquals(2, bomb.gridX, "服务端水泡位置必须跟进到目标格")
-        assertEquals(4, bomb.gridY)
-        assertTrue(bomb.isMoving, "滑行期间 isMoving=true, 到点由 Bomb.updateState 续时再引爆")
+        assertEquals(2, bomb.gridRow, "服务端水泡位置必须跟进到目标格")
+        assertEquals(4, bomb.gridCol)
+        assertTrue(bomb.isMoving, "滑行期间 isMoving=true, 到点由 BattleSimulation.advanceBombs 续时再引爆")
     }
 
     @Test

@@ -36,11 +36,12 @@ import bnbemu.packet.battle.SetBomberEvent
 import bnbemu.packet.lobby.SESSION_TYPE_MONSTER
 import bnbemu.server.BATTLE_CONTEXT_MONSTER
 import bnbemu.server.BattleSession
-import bnbemu.server.Bomb
 import bnbemu.server.FLAG_CHIEF
 import bnbemu.server.FLAG_CLOSED
 import bnbemu.server.MonsterBattleController
 import bnbemu.server.Room
+import bnbemu.server.sim.BattleEventSink
+import bnbemu.server.sim.BattleSimulation
 import bnbemu.server.state
 import bnbemu.service.PlayerService
 import io.netty.buffer.ByteBuf
@@ -509,7 +510,7 @@ class MonsterBattleTest {
             assertEquals(1, b138.Decode1); assertEquals(bombId, b138.Decode2)
             assertEquals(0, b138.Decode1); assertEquals(0, b138.Decode4)
         } finally { b138.release() }
-        assertTrue(room.battle!!.bombs.isEmpty(), "Instant directional beam leaves no fuse in bombs")
+        assertEquals(0, room.battle!!.activeBombCount, "Instant directional beam leaves no fuse in bombs")
     }
 
     @Test
@@ -539,7 +540,7 @@ class MonsterBattleTest {
             assertEquals(3, b139.Decode1, "rectDistance")
             assertEquals(0, b139.readableBytes())
         } finally { b139.release() }
-        assertEquals(1, room.battle!!.bombs.count { it.id == bombId && it.ownerSlotId == MONSTER_BOMB_SLOT })
+        assertEquals(1, room.battle!!.activeBombs().count { it.id == bombId && it.ownerSlotId == MONSTER_BOMB_SLOT })
 
         // Out-of-bounds cell (row 13 on 13-row board) must be rejected
         ch.outboundMessages().clear()
@@ -616,7 +617,7 @@ class MonsterBattleTest {
             assertEquals(1, b139.Decode1, "MonSeal uses square explosion")
             assertEquals(1, b139.Decode1, "MonSeal power does not add +1")
         } finally { b139.release() }
-        assertTrue(room.battle!!.bombs.isEmpty())
+        assertEquals(0, room.battle!!.activeBombCount)
     }
 
     @Test
@@ -637,7 +638,7 @@ class MonsterBattleTest {
                 handleHex("a5295c5b5a5f", MonsterAttackReq)
                 val packets = drain()
                 assertEquals(listOf(139, 138), packets.map(::opcodeOf), "Explode once without repeating S151 death")
-                assertTrue(room.battle!!.bombs.isEmpty())
+                assertEquals(0, room.battle!!.activeBombCount)
                 ch.outboundMessages().clear()
 
                 // Duplicate impact rejected
@@ -655,13 +656,49 @@ class MonsterBattleTest {
 
     @Test
     fun `impact-fused seal bomb lands with state 1 before immediate state 0 ignition`() {
-        val instant = Bomb(1, MONSTER_BOMB_SLOT, 0, 1, false, isMoving = true, expireAt = 100L, landingFuseMs = 0L)
-        assertTrue(instant.updateState(100L)); assertEquals(1, instant.state)
-        assertTrue(instant.updateState(100L)); assertEquals(0, instant.state)
+        val sim = BattleSimulation()
+        sim.registerBomb(
+            bombId = 1,
+            ownerSlotId = MONSTER_BOMB_SLOT,
+            row = 3,
+            col = 3,
+            isMoving = true,
+            landingFuseMs = 0L,
+            expireAtOverrideMs = 100L,
+        )
+        sim.registerBomb(
+            bombId = 2,
+            ownerSlotId = 0,
+            row = 5,
+            col = 5,
+            isMoving = true,
+            landingFuseMs = 2000L,
+            expireAtOverrideMs = 100L,
+        )
 
-        val normal = Bomb(2, 0, 0, 0, false, isMoving = true, expireAt = 100L)
-        assertTrue(normal.updateState(100L)); assertEquals(1, normal.state)
-        assertFalse(normal.updateState(101L)); assertEquals(2100L, normal.expireAt)
+        val events = mutableListOf<Pair<Int, Int>>()
+        val sink = object : BattleEventSink {
+            override fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {
+                events += bombId to newState
+            }
+        }
+
+        sim.advanceBombsAt(100L, sink)
+        assertEquals(
+            listOf(1 to 1, 2 to 1, 1 to 0),
+            events,
+            "冲击即爆泡必须先 state=1 落地再同 tick state=0 引爆，普通滑行泡仅 state=1 续命"
+        )
+        assertNull(sim.findBombById(1))
+        val normal = sim.findBombById(2)!!
+        assertFalse(normal.isMoving)
+        assertEquals(1, normal.state)
+        assertEquals(2100L, normal.expireAtMs)
+
+        events.clear()
+        sim.advanceBombsAt(101L, sink)
+        assertTrue(events.isEmpty())
+        assertNotNull(sim.findBombById(2))
     }
 
     // ========================================================================
@@ -731,7 +768,7 @@ class MonsterBattleTest {
             assertEquals(2, out.Decode1); assertEquals(3, out.Decode1); assertEquals(1500, out.Decode4)
             assertEquals(0, out.readableBytes())
         } finally { out.release() }
-        assertTrue(room.battle!!.bombs.isEmpty())
+        assertEquals(0, room.battle!!.activeBombCount)
     }
 
     @Test

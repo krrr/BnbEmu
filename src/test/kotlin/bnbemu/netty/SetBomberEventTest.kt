@@ -5,8 +5,8 @@ import bnbemu.packet.battle.SetBomberEvent
 import bnbemu.packet.battle.SetBombState
 import bnbemu.domain.PlayerProfile
 import bnbemu.server.BattleSession
-import bnbemu.server.Bomb
 import bnbemu.server.Room
+import bnbemu.server.sim.SimBomb
 import bnbemu.service.PlayerService
 import io.netty.buffer.Unpooled
 import io.netty.channel.embedded.EmbeddedChannel
@@ -60,14 +60,13 @@ class SetBomberEventTest {
         return ByteArray(buf.readableBytes()).also { buf.readBytes(it) }
     }
 
-    /** BattleSession.addBomb 在共享 EventLoop 上异步注册, 等它落地后再断言, 避免竞态。 */
-    private fun awaitBomb(battle: BattleSession, bombToken: Int): Bomb {
+    private fun awaitBomb(battle: BattleSession, bombToken: Int): SimBomb {
         val deadline = System.nanoTime() + 1_000_000_000L
         while (System.nanoTime() < deadline) {
             battle.getBomb(bombToken)?.let { return it }
             Thread.sleep(5)
         }
-        error("BattleSession.addBomb 异步注册未生效: bombToken=$bombToken")
+        error("BattleSession.addBomb 注册未生效: bombToken=$bombToken")
     }
 
     /**
@@ -137,8 +136,8 @@ class SetBomberEventTest {
             assertEquals(10, battle.slotState(0)!!.gridX)
             assertEquals(1, battle.slotState(0)!!.gridY)
             val bomb = awaitBomb(battle, 40)
-            assertEquals(10, bomb.gridX, "服务端水泡必须注册在落点 X")
-            assertEquals(12, bomb.gridY, "服务端水泡必须注册在落点 Y, 不是炮口 (10,1)")
+            assertEquals(10, bomb.gridRow, "服务端水泡必须注册在落点 X")
+            assertEquals(12, bomb.gridCol, "服务端水泡必须注册在落点 Y, 不是炮口 (10,1)")
             assertTrue(bomb.isSpecial, "0x20 才是 isSpecial 判据, 旧的 flag0 != 0 判错了")
         }
     }
@@ -154,15 +153,15 @@ class SetBomberEventTest {
             assertEquals(1, battle.slotState(0)!!.gridX, "角色槽位记炮口 (1,10)")
             assertEquals(10, battle.slotState(0)!!.gridY)
             val bomb = awaitBomb(battle, 60)
-            assertEquals(8, bomb.gridX, "服务端水泡登记落点 (8,10)")
-            assertEquals(10, bomb.gridY)
+            assertEquals(8, bomb.gridRow, "服务端水泡登记落点 (8,10)")
+            assertEquals(10, bomb.gridCol)
             assertTrue(bomb.isSpecial)
         }
     }
 
     @Test
     fun testEarlyDetonationSkipsActivation() {
-        // 射到钉子/飞镖提前引爆 (onObjectHit 立刻从 bombs 移除) → 延时到点不得再发激活包
+        // 射到钉子/飞镖提前引爆 (onObjectHit 立刻从活跃水泡池移除) → 延时到点不得再发激活包
         runBombRequest(tankBombBody, beforePackets = { battle ->
             assertTrue(
                 battle.onBombHit(targetObjectId = 999, gridX = 10, gridY = 12, delayMs = 0, broadcast = false),
@@ -184,8 +183,8 @@ class SetBomberEventTest {
             assertEquals(24, replies[0].size, "普通放泡不得多写扩展字节")
             assertEquals(plainBombReply.toHexString(), replies[0].toHexString(), "11B 定长路径必须保持原样")
             assertFalse(awaitBomb(battle, 40).isSpecial, "普通水泡不是发射型, 不需要 state=1 激活")
-            assertEquals(10, awaitBomb(battle, 40).gridX)
-            assertEquals(1, awaitBomb(battle, 40).gridY)
+            assertEquals(10, awaitBomb(battle, 40).gridRow)
+            assertEquals(1, awaitBomb(battle, 40).gridCol)
         }
     }
 

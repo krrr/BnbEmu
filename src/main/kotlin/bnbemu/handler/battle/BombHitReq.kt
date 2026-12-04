@@ -35,7 +35,7 @@ import org.tinylog.kotlin.Logger
 //       但同时将 bomb+240 置 1 锁住 CBombBag::AllocBomb (sub_44C056) 槽位, 必须收到服务端回发的
 //       S→C op138 SetBombState(bombId, state=0) (sub_534B18) 才会清 bomb+240 解锁 (且见 bomb+8==0 不重复引爆)。
 //       因此无论 delayMs > 0 还是 delayMs == 0，都必须给包含发送者在内的全体客户端广播 op138 state=0。
-//     - 服务端查找策略: 先按 targetObjectId 精确匹配 BattleSession.bombs 中的活跃水泡,
+//     - 服务端查找策略: 先按 targetObjectId 精确匹配 BattleSimulation 活跃水泡池,
 //       未命中 (如 op139 尚未确认的 0xFFFF 早爆泡) 再按 gridX/gridY 兜底。
 //   * ⚠️ 真端 TS 的 OnPlayEmotion: 108 → 118 (转发给除发送者之外的人) 是另一版本语义;
 //     EN v18 客户端没有表情走 108 的发包点, 故 opcode_recv.yaml 的 PlayEmotionReq 已注释。

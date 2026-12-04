@@ -1,7 +1,6 @@
 package bnbemu.packet.battle
 
 import bnbemu.netty.PKT
-import bnbemu.server.Bomb
 
 // 局内炸弹状态/引爆 (S→C op 138 in EN / op 353 in TW_5)
 // EN 结构 (CA.exe 0x5481BD):
@@ -22,17 +21,6 @@ fun SetBombStateBatch(bombIds: List<Int>, state: Int = 0, param: Int = 0) = PKT 
         Encode1(state)
         if (state == 0) {
             Encode4(param)
-        }
-    }
-}
-
-fun SetBombState(bombs: List<Bomb>) = PKT {
-    Encode1(bombs.size)
-    bombs.forEach { bomb ->
-        Encode2(bomb.id)
-        Encode1(bomb.state)
-        if (bomb.state == 0) {
-            Encode4(0)
         }
     }
 }

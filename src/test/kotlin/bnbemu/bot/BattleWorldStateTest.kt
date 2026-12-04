@@ -3,8 +3,8 @@ package bnbemu.bot
 import bnbemu.data.InitialCellTile
 import bnbemu.data.TileKind
 import bnbemu.server.BattleWorldState
-import bnbemu.server.Bomb
 import bnbemu.server.sim.SimBoard
+import bnbemu.server.sim.SimBomb
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -52,16 +52,34 @@ class BattleWorldStateTest {
         assertTrue(world.cellIndex(6, 3) in cells)
     }
 
+    private fun simBomb(
+        id: Int,
+        ownerSlotId: Int,
+        row: Int,
+        col: Int,
+        expireAtMs: Long,
+        power: Int,
+    ): SimBomb = SimBomb().apply {
+        this.active = true
+        this.id = id
+        this.ownerSlotId = ownerSlotId
+        this.gridRow = row
+        this.gridCol = col
+        this.expireAtMs = expireAtMs
+        this.power = power
+        this.state = 1
+    }
+
     @Test
     fun `computeDangerMap propagates chain-reaction explosion times across linked bombs`() {
         val world = buildWorld()
         val now = 10_000L
         // 泡 A 在 (3,1) 500ms 后炸，威力 2 → 覆盖 (3,3)
-        val bombA = Bomb(id = 1, ownerSlotId = 0, pos = 0, bombAttr = 0, isSpecial = false, gridX = 3, gridY = 1, expireAt = now + 500L, power = 2)
+        val bombA = simBomb(id = 1, ownerSlotId = 0, row = 3, col = 1, expireAtMs = now + 500L, power = 2)
         // 泡 B 在 (3,3) 2400ms 后炸，威力 2 → 覆盖 (3,5)，但会被泡 A 连锁引爆，因此危险时间应收敛到 500ms
-        val bombB = Bomb(id = 2, ownerSlotId = 1, pos = 0, bombAttr = 0, isSpecial = false, gridX = 3, gridY = 3, expireAt = now + 2400L, power = 2)
+        val bombB = simBomb(id = 2, ownerSlotId = 1, row = 3, col = 3, expireAtMs = now + 2400L, power = 2)
         // 泡 C 在 (5,5) 独立 1800ms 后炸，不受连锁影响
-        val bombC = Bomb(id = 3, ownerSlotId = 1, pos = 0, bombAttr = 0, isSpecial = false, gridX = 5, gridY = 5, expireAt = now + 1800L, power = 1)
+        val bombC = simBomb(id = 3, ownerSlotId = 1, row = 5, col = 5, expireAtMs = now + 1800L, power = 1)
 
         val danger = world.computeDangerMap(listOf(bombA, bombB, bombC), now)
 

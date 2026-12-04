@@ -9,7 +9,6 @@ import bnbemu.handler.battle.PushMovableBoxReq
 import bnbemu.handler.battle.SetBomberEventReq
 import bnbemu.domain.PlayerProfile
 import bnbemu.server.BattleSession
-import bnbemu.server.Bomb
 import bnbemu.server.Room
 import bnbemu.service.PlayerService
 import io.netty.buffer.Unpooled
@@ -129,16 +128,8 @@ class BattleSessionLifecycleTest {
     fun `destroyed battle cancels pending scheduled tasks without leaking packets`() {
         room.battleConfig.launchedBombActivationDelayMs = 80L
         val battle = room.startGame()
-        synchronized(battle.bombs) {
-            battle.bombs += Bomb(40, 0, 0, 0, true).apply {
-                gridX = 3
-                gridY = 3
-            }
-            battle.bombs += Bomb(41, 0, 0, 0, false).apply {
-                gridX = 5
-                gridY = 5
-            }
-        }
+        battle.addBomb(slotId = 0, gridX = 3, gridY = 3, isSpecial = true, bombId = 40, broadcastInitialState = false)
+        battle.addBomb(slotId = 0, gridX = 5, gridY = 5, isSpecial = false, bombId = 41, broadcastInitialState = false)
         battle.scheduleLaunchedBombActivation(40)
         battle.onBombHit(targetObjectId = 41, gridX = 5, gridY = 5, delayMs = 80, broadcast = true)
         assertTrue(battle.launchedBombActivationPending(40))

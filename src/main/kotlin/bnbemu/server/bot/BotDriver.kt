@@ -57,7 +57,7 @@ class BotBattleRunner(
         }
 
         override fun onBombPlaced(slotId: Int, bombId: Int, row: Int, col: Int, power: Int) {
-            battle.onSimBotBombPlaced(slotId, bombId, row, col, power, battle.sim.nowMs)
+            battle.broadcastBotBombPlaced(slotId, bombId, row, col, power)
         }
 
         override fun onItemPicked(slotId: Int, row: Int, col: Int, itemSeq: Int, itemType: Int) {
