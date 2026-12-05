@@ -23,8 +23,10 @@ import bnbemu.netty.PKT
 //
 // 封包體 (抓包 178B: cap/practice_s2c_op136_178B_0.bin; 180B 檔多 2B opcode):
 //   - Encode4: clockBaseMs    伺服器 timeGetTime() 毫秒 (真端 m_GameClock.m_dwStartTime)。
-//                             客戶端只拿它「啟動」時鐘: epoch = timeGetTime() - ping/2,
-//                             值本身寫進 CGameClock+5 後全文件無人讀取。
+//                             客戶端用它「啟動」時鐘: epoch = timeGetTime() - ping/2；
+//                             同時寫進 CGameClock+5，op 172 處理器 0x00533DCC 會用
+//                             `包內 timeMs - clockBaseMs` 反算地圖事件的相對啟動時刻，
+//                             所以 op 172 的 timeMs 必須與本欄共用同一時間基準。
 //   - Encode4: sessionKey     真端 = 局次 serial ^ version (每局 serial++)。
 //                             客戶端 0x0054C3E8 用**低 8 位**校驗局內包: 包內字節 == key ^ user+12
 //                             (0x00686084 讀 CUser+12 的賬號值)。EN 抓包為 0。
@@ -88,8 +90,14 @@ data class GameStartPeer(
     val endpoints: List<UdpEndpoint> = emptyList(),
 )
 
-/** 對應真端 timeGetTime(): 單調遞增毫秒 (JVM 起點任意, 客戶端不消費該值)。 */
-private fun monotonicMs(): Int = (System.nanoTime() / 1_000_000L).toInt()
+/**
+ * 對應真端 timeGetTime(): 單調遞增毫秒 (JVM 起點任意)。
+ *
+ * 公開給開局handler/對局會話复用：op 136 把本值寫進 CGameClock+5，op 172 處理器
+ * (`0x00533DCC`) 會用 `timeMs - clockBaseMs` 得到 CGOItemBird 的啟動時刻；
+ * 兩邊各取一次 monotonically increasing 值會讓減法變成巨大無符號數，飛機永不起飛。
+ */
+fun serverClockMs(): Int = (System.nanoTime() / 1_000_000L).toInt()
 
 /**
  * S→C op 136: GameStart (開局令)。
@@ -97,7 +105,7 @@ private fun monotonicMs(): Int = (System.nanoTime() / 1_000_000L).toInt()
  * [peers] 是必填的參戰名冊 (與 op 112 的 `slotConfigs` 同一批槽位), 沒有預設值:
  * 空名冊會讓客戶端把所有人從名冊裡刪掉, 猜一個默認值只會製造更難查的錯位。
  *
- * @param clockBaseMs    伺服器毫秒時鐘 (客戶端只用來啟動 CGameClock, 值本身不讀)
+ * @param clockBaseMs    伺服器毫秒時鐘 (寫入 CGameClock+5；op 172 的 timeMs 必須與它同基準)
  * @param sessionKey     局次密鑰 (serial ^ version; 局內包低 8 位校驗, 純 TCP 部署填 0)
  * @param timerASec      秒級時長 A (真端 ghostStart / 疑似對局時限; 客戶端不消費)
  * @param timerBSec      秒級時長 B (真端 ghostFreq; 客戶端不消費)
@@ -107,7 +115,7 @@ private fun monotonicMs(): Int = (System.nanoTime() / 1_000_000L).toInt()
  * @param peers          參戰槽位及其 UDP 對端地址 (按槽號升序, 不重排)
  */
 fun GameStart(
-    clockBaseMs: Int = monotonicMs(),
+    clockBaseMs: Int = serverClockMs(),
     sessionKey: Int = 0,
     timerASec: Int = 0,
     timerBSec: Int = 0,

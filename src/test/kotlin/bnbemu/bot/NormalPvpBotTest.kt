@@ -251,12 +251,12 @@ class NormalPvpBotTest {
         assertEquals(listOf(111), out.map { it.first })
         assertEquals(Room.START_ERR_NEED_OPPONENT_TEAM, out[0].second.Decode1)
 
-        // 4) 切对抗色 -> 成功开局：[111(0), 112, 100(slot0), 100(slot1), 136(带 UDP 端口)]
+        // 4) 切对抗色 -> 成功开局：[111(0), 112, 100(slot0), 100(slot1), 136(带 UDP 端口), 175(飞机空投配置)]
         room.setSlotColor(botSlot, colorIdx = 3)
         drainPackets()
         sendStartGame(mapId = 176, themeId = 29)
         out = drainPackets()
-        assertEquals(listOf(111, 112, 100, 100, 136), out.map { it.first })
+        assertEquals(listOf(111, 112, 100, 100, 136, 175), out.map { it.first })
         assertEquals(0, out[0].second.Decode1)
 
         // 核对 op 112: gameOptions = 0 (普通房), slotCount = 2, 队伍按颜色 0 / 3

@@ -1,0 +1,24 @@
+{
+  "schema": "bnbemu/airdrop_items@1",
+  "source": {
+    "consumer": "S→C op 175 SetDynamicItemTable（EN 客户端的 SendAirplaneItemProb 等价包）",
+    "note": "每个列表的条目按真端文件顺序排列，weight 是「重复次数」而不是百分比；客户端把每条 itemType 重复 weight 次填进 CItemMan+0x26484 的 100 槽池子，飞机每投一件 rand()%100 抽一件。所以每个列表的权重合计应为 100。",
+    "name_resolution": "name 经 CItemAttr::GetItemidx（CA.exe sub_65E897）解析成 ItemAttr 记录下标；解析不到时真端下发 -1、客户端 sub_6789E1 判定非法后跳过，本实现同样丢弃并告警。"
+  },
+  "airplane": [
+    { "name": "Item/ItemBomb", "weight": 50 },
+    { "name": "Item/ItemFire", "weight": 40 },
+    { "name": "Item/ItemRoller", "weight": 5 },
+    { "name": "Item/ItemMaxPower", "weight": 5 }
+  ],
+  "mission": [
+    { "name": "Item/ItemKart0", "weight": 60 },
+    { "name": "Nitro", "weight": 10 },
+    { "name": "Item/ItemFuel", "weight": 10 },
+    { "name": "RedDevil", "weight": 10 },
+    { "name": "Item/ItemBomb", "weight": 5 },
+    { "name": "Item/ItemFire", "weight": 3 },
+    { "name": "Item/ItemRoller", "weight": 1 },
+    { "name": "Item/ItemMaxPower", "weight": 1 }
+  ]
+}

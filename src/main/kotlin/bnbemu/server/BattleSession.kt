@@ -1,6 +1,7 @@
 package bnbemu.server
 
 import bnbemu.server.bot.BotBattleRunner
+import bnbemu.data.BattleAttrCatalog
 import bnbemu.data.MapCatalog
 import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.server.sim.BattleEventSink
@@ -12,7 +13,8 @@ import bnbemu.server.sim.SimSlotState
 import bnbemu.utils.debugMode
 import bnbemu.netty.ClientSocket
 import bnbemu.netty.PKT
-import bnbemu.packet.battle.Airplane
+import bnbemu.packet.battle.AirplaneDropTarget
+import bnbemu.packet.battle.airplaneDropSourcePixel
 import bnbemu.packet.battle.BOMBER_STATE_DISMOUNT
 import bnbemu.packet.battle.BOMBER_STATE_FREE
 import bnbemu.packet.battle.BOMBER_STATE_SAVED
@@ -21,6 +23,7 @@ import bnbemu.packet.battle.BombKickThrow
 import bnbemu.packet.battle.BomberDeathList
 import bnbemu.packet.battle.BomberDie
 import bnbemu.packet.battle.DrillResult
+import bnbemu.packet.battle.DropItemWithArc
 import bnbemu.packet.battle.DynamicItemDrop
 import bnbemu.packet.battle.EatItemResult
 import bnbemu.packet.battle.EatObstacleResult
@@ -32,6 +35,8 @@ import bnbemu.packet.battle.MAP_SCRIPT_BOMB_ID_FIRST
 import bnbemu.packet.battle.MAP_SCRIPT_BOMB_ID_LAST
 import bnbemu.packet.battle.MAP_SCRIPT_SLOT
 import bnbemu.packet.battle.MONSTER_BOMB_SLOT
+import bnbemu.packet.battle.MapEventEntry
+import bnbemu.packet.battle.MapEventSync
 import bnbemu.packet.battle.MapScriptBomb
 import bnbemu.packet.battle.MovableBoxMove
 import bnbemu.packet.battle.ReviveBomber
@@ -39,6 +44,7 @@ import bnbemu.packet.battle.SetBombState
 import bnbemu.packet.battle.SetBombStateBatch
 import bnbemu.packet.battle.SetBomberEvent
 import bnbemu.packet.battle.SetBomberState
+import bnbemu.packet.battle.serverClockMs
 import bnbemu.packet.battle.WINNER_TEAM_AI
 import bnbemu.packet.battle.WINNER_TEAM_DRAW
 import bnbemu.packet.battle.WINNER_TEAM_HUMAN
@@ -73,6 +79,23 @@ import java.util.concurrent.TimeUnit
 //
 // 抓包实证：真实服 op139（`cap/practice_s2c_op139_24B_*.bin`）第 1 栏恒 0，与本项目当前玩法一致。
 // 有请求包可回显的（op106 → op139、op110 → op143）仍原样回显客户端给的值，不要用这里的常量覆盖。
+/**
+ * 飞机事件在客户端事件链里的事件 id，恒 `1`。
+ *
+ * `CGameContext` 构造函数（`CA.exe 0x00536B05`）会 `malloc(0x110)` 一个 `CGOItemBird` 并用
+ * `sub_5360E2` 塞进事件链 `+0x3D558`；该对象 ctor（`0x00472526`）把 `+0x104`（`+0x104/4 = 65`，
+ * 即 `sub_47201F` 读的事件 id）写成 **1**。整条链里只有这一个事件，所以 op 172 的 eventId 只能是 1。
+ */
+const val AIRPLANE_EVENT_ID = 1
+
+/**
+ * 飞机起飞所用的行号（op172 条目 `dropRow`）。
+ *
+ * 客户端 `0x00472619` 用 `Y = 40 * dropRow - 40` 作为飞机起飞纵坐标；抓包样本填 0
+ * 会让飞机从 Y=-40 起飞、大半截在画面外。
+ */
+const val AIRPLANE_FLY_ROW = 3
+
 const val BATTLE_CONTEXT_NORMAL = 0
 const val BATTLE_CONTEXT_SPECIAL_STAGE = 1
 const val BATTLE_CONTEXT_MONSTER = 2
@@ -207,7 +230,7 @@ class BattleSlotState internal constructor(
  * 维护局内所有战斗状态与定时任务：
  * - [onTick] 主循环（水泡倒计时、服务端 Bot 步进、对局超时检测）
  * - 水泡注册 / 移动（op 107 → op 141）/ 飞镖命中引爆（op 108 → op 138）/ 发射泡延时激活
- * - 推箱子去重（op 109 → op 142）、电钻（op 124 → op 156）、飞机道具冷却
+ * - 推箱子去重（op 109 → op 142）、电钻（op 124 → op 156）、飞机空投（op 132 → op 173）
  * - 参战槽位生命状态、死亡上报（op 154 action=5）、只剩一队（op 112 action=0x60）与按阵营胜负结算（op 169/150 → op 155）
  */
 class BattleSession(
@@ -224,6 +247,13 @@ class BattleSession(
     val mapId: Int = 0,
     val randomSeed: Int = 0,
     val channelGrade: Int = 0,
+    /**
+     * 本局 op 136 下發給客戶端的 CGameClock 基準 (`clockBaseMs`)。
+     *
+     * op 172 處理器 (`0x00533DCC`) 用 `包內 timeMs - clockBaseMs` 得到 CGOItemBird 的
+     * 相對啟動時刻，所以這裡必須與 op 136 用**同一份**值，不能用「對局已進行毫秒」單獨發。
+     */
+    val gameClockBaseMs: Int = serverClockMs(),
     val isPracticeMode: Boolean = false,
     initialSlots: Array<BattleSlotInit> = Array(MAX_SESSION_SLOTS) { BattleSlotInit(it) },
     private val broadcastAll: (Array<out PKT>) -> Unit = {},
@@ -421,7 +451,6 @@ class BattleSession(
 
     private var nextBombId = 0
     private var nextMonsterBombId = MONSTER_BOMB_ID_FIRST
-    var lastAirplaneTime = 0L
 
     /** 活跃水泡数量（只读，底层权威存储位于 [sim]）。 */
     val activeBombCount: Int
@@ -563,17 +592,93 @@ class BattleSession(
         }
     }
 
-    // CGameSession::OnRequestAirplane
-    fun onRequestAirplane(items: List<AirplaneItem>): Boolean {
+    /**
+     * 局内飞机空投（`C→S op 132 AirplaneDropReq` → `S→C op 172` 起飞 + 逐件 `S→C op 173` 落地）。
+     *
+     * 客户端 `CGameStage_StepTicks → sub_551626` 按 S→C op 175 下发的「首次投弹时刻 + 间隔」
+     * 自己驱动飞机（`rand()&7` 命中时调 `sub_54FFC6`），挑好落点与道具后**只发包、不在本地
+     * 生成任何东西**。所以服务端要做两件事：
+     * 1. **让飞机出现**：回一包 `S→C op 172 MapEventSync`（eventId 恒 `1`）。客户端
+     *    `0x00559FA1 → 0x00533DBE → 0x0047299C` 拿它去激活事件链里那唯一的 `CGOItemBird`
+     *    （`CGameContext` 构造时塞进去的，`+0x104` 字段在 ctor 里写死 `1`）：加载动画
+     *    `Game/AirPlane1`、播 `Wave/Game/AirPlane1`、置可见/激活。**不发这一包，飞机永远不出现**
+     *    （这也是旧实现的第二个缺口 —— 旧代码只把 op 132 当回显处理，从来没发过 172）。
+     *    载荷的两个会话字段与 op 132 前两栏是**同一对 getter**（`sub_532BC3` / `sub_687C57`），
+     *    所以直接把这个客户端自己上报的那一对学下来透传即可，服务端不必（也无法）另行推算。
+     *    ⚠️ `timeMs` 必须用 [gameClockBaseMs]（与 op 136 首栏同一份值）加上对局已进行的毫秒：
+     *    客户端 `0x00533DCC` 会做 `timeMs - CGameClock+5` 得到 CGOItemBird 的相对启动时刻
+     * 2. **让道具落地**：每件分配动态序号 `600..999` 并逐件广播 `S→C op 173 DropItemWithArc`，
+     *    含发包者本人（他本地没有任何道具实例）。落点按客户端 `sub_56133D(map, row, col, 1, 0)`
+     *    的同一口径过滤（地板 + 该格没东西），不满足就不发——不发客户端也不会报错。
+     *
+     * 不去重、不限速：飞机节奏完全由客户端的时间轴 + `rand()` 决定，服务端只做转发。
+     *
+     * @return 真正落地的件数（便于测试/调试）
+     */
+    fun onAirplaneDrop(
+        client: ClientSocket,
+        sessionA: Int,
+        sessionB: Int,
+        targets: List<AirplaneDropTarget>,
+    ): Int {
         assertInEventLoop()
-        if (isDestroyed) return false
+        if (isDestroyed || gameOverSent) return 0
+        if (!isActiveClient(client)) return 0
+
         val now = nowMs()
-        if (lastAirplaneTime + 7000 > now) return false
-        val scheduledTime = now + 2000
-        lastAirplaneTime = scheduledTime
-        broadcast(Airplane(scheduledTime.toInt(), items))
-        return true
+        val accepted = targets.filter { target ->
+            BattleAttrCatalog.itemSpec(target.itemType) != null && isAirplaneDropCellFree(target.row, target.col)
+        }
+        if (accepted.size != targets.size) {
+            Logger.debug("[BattleSession] op132 空投: ${targets.size - accepted.size} 件非法道具/占格, 丢弃")
+        }
+        if (accepted.isEmpty()) return 0
+
+        // 先让飞机起飞（op 172），再让道具落下（op 173）—— 客户端的事件激活会把鸟置为可见，
+        // 视/音都由它自己播；这条包只发给请求者本人（会话字段是**每客户端**的值，别家对不上会整包丢弃）。
+        client send MapEventSync(
+            sessionA = sessionA,
+            sessionB = sessionB,
+            eventId = AIRPLANE_EVENT_ID,
+            // CGameClock 的時鐘基準必須與 op 136 完全一致；客戶端 0x00533DCC 會反減回去。
+            timeMs = gameClockBaseMs + (now - matchStartTimeMs).toInt(),
+            entries = listOf(
+                MapEventEntry(
+                    // 抓包同形：itemType/itemSeq 留 0（真实落物走 op173），秒计数作为 dropCol
+                    // 超出地图宽度，正好抑制鸟自身的本地抛物生成。
+                    dropRow = AIRPLANE_FLY_ROW,
+                    dropCol = ((now - matchStartTimeMs) / 1000L).toInt(),
+                ),
+            ),
+        )
+
+        var dropped = 0
+        for (target in accepted) {
+            val seq = allocateDynamicItemSeq()
+            if (!sim.board.addGroundItem(seq, target.row, target.col, target.itemType, now)) continue
+            val (sourceX, sourceY) = airplaneDropSourcePixel(target.col)
+            broadcast(
+                DropItemWithArc(
+                    itemType = target.itemType,
+                    itemSeq = seq,
+                    sourceX = sourceX,
+                    sourceY = sourceY,
+                    row = target.row,
+                    col = target.col,
+                )
+            )
+            dropped++
+        }
+        Logger.debug("[BattleSession] 飞机空投 $dropped 件 → S→C op172(起飞) + op173×$dropped")
+        return dropped
     }
+
+    /** 对齐客户端 `sub_56133D(map, row, col, 1, 0)`：地板、无方块、无地面道具、无地面障碍。 */
+    private fun isAirplaneDropCellFree(row: Int, col: Int): Boolean =
+        sim.board.inBounds(row, col) &&
+            sim.board.isWalkable(row, col) &&
+            sim.board.itemSeqAt(row, col) < 0 &&
+            sim.board.obstacleTypeAt(row, col) < 0
 
     // 完全相同的推箱动作 (同 boxSeq + 同 src/dst) 在 [BattleConfig.movableBoxDedupeWindowMs] 窗口内只广播一次。
     //

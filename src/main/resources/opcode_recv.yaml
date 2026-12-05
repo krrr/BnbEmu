@@ -68,11 +68,11 @@ MonsterBoardLoadedReq: 131
 MonsterCreateReq: 136
 MonsterDestroyReq: 137
 MonsterDropItemReq: 141
+AirplaneDropReq: 132
 # 原佔位 LapInfoReq: 155 無實作，真實 EN op 155 為機器人雷射 (sub_58DCC7)
 MonsterLaserReq: 155
 MonsterKickReq: 168
 MonsterHitReq: 169
-#AirplaneReq: 156
 NpcEventReq: 156
 CreateObjReq: 158
 DestroyObjReq: 159

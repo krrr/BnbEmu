@@ -37,16 +37,46 @@
         - **开局就绪通知（Ready Ack）**：当客户端收到 `GameStart (op 136)` 完成本地棋盘与槽位初始化后，于 `CA.exe 0x00553E5F` 自动发送 **C→S op 149**（`slotId = -1 (0xFF)`, `token = userId (7215)`, `action = 0`, `param = -1`，混淆字节 `A5 96 CA 4F BA 5A 69 35 AC 6A`）。此包为对局加载就绪同步包，**绝非放置炸弹**。
         - **局内异常回退与状态上报**：客户端在 `0x0044BD9B -> 0x0044BE31` (收到 op 139 时未找到匹配待确认水泡)、`0x0054A58A` (Action 1: 炸弹计数不一致)、`0x0054A678` (Action 2: 放置炸弹失败回退)、`0x0054BFF7` (Action 3: 碰撞校验不一致)、`0x0054A6E7` (Action 4: 引爆炸弹失败回退)、`0x00549DDF` (Action 10: 特殊道具/事件) 等处发送 **C→S op 149**，作为状态同步/异常回退通知。
         - **局内操作包（C→S op 112）**：局内本地玩家移动、使用道具（Action 0x20）与踢水泡（Action 0x40）等在 `0x0054C8B3` 构造并发送 **C→S op 112**。
-- **对局期周期性 S→C op 172 = MapEventSync（地图事件/波时间轴同步），不是 ItemThrow**：
-  真实服务器对局中每 ~400ms 发一次，body = `E2(sessionA) E2(sessionB) E1(eventId) E4(timeMs) E1(count) + count×[E1 a E2 b E1 c E1 d]`
-  （抓包 13 样本：sessionA=176、sessionB=29、eventId=1、timeMs=401/801/…/5203、count=1、条目 `(0,0,0,秒计数)`）。
-  客户端链路：局内分发器 `0x0055A76D` 表项 0 → `0x0055A7B0` → 处理器 `0x00559FA1`
-  （先校验 sessionA == `[session->0x30CC]->+0x3E080`、sessionB == `0x00687C57` 返回值，不符整包丢弃）
-  → `CGameContext::OnEvent 0x00533DBE`（按 `[event+0x104]` 匹配事件链表 `+0x3D558`）
-  → `0x0047299C` 播放 `"Wave/"` + 波文件名（飞机事件默认 `"Game/AirPlane1"`）。
-  **结论：与道具抛掷、与 AI 行动都无关**；客户端 AI 完全本地运行（`.?AVCAIPlayer@@` / `.?AVCAIGoal*@@`），
-  服务端不需要任何周期广播。包定义见 `packet/room/MapEventSync.kt`，复现脚本 `tools/rev_op172.py`。
-  另注：**C→S op 172 是另一回事**（`BomberActionAckReq`，2B 空确认），勿混淆。
+- **S→C op 172 = MapEventSync（地图事件激活）：飞机"出现"的唯一开关**：
+  - 客户端处理链：局内分发器 `0x0055A76D` 表项 → `0x00559FA1`（读 `E2 sessionA / E2 sessionB /
+    E1 eventId / E4 timeMs / E1 count / count×[E1 itemType, E2 itemSeq, E1 dropRow, E1 dropCol]`）→ 两个会话字段校验
+    （`sub_532BC3` / `sub_687C57`，**与 C→S op 132 前两栏是同一对 getter**，值对不上整包静默丢弃）
+    → `CGameContext::OnEvent 0x00533DBE`（按 `[event+0x104]` 匹配事件链 `+0x3D558`）
+    → `0x0047299C` 激活事件。
+  - **事件链里只有一个事件**：`CGameContext` 构造（`0x00536B05`）时 `malloc(0x110)` 建一个
+    `CGOItemBird`（"道具鸟" = 空投飞机）塞进 `+0x3D558`，其 ctor（`0x00472526`）把 `+0x104`
+    （`sub_47201F` 读的事件 id）写成 **1**。所以 **op 172 的 `eventId` 只能是 1**。
+  - `0x0047299C` 做三件事：① `vtable+5` = `sub_457972` → `sub_47F7E0(动画管理器, "Game/AirPlane1")`
+    加载**飞机动画**；② 组 `"Wave/" + 名字` 交给 `0x767920` 播**音效**；③ 置计数/条目并把对象激活。
+  - ⚠️ **EN 客户端三份发行包都没有 `Game/AirPlane1` 动画，也没有 `Wave/Game/AirPlane1` 音效**
+    （实测 `resource/fx/_idd_manifest.json`：`Game/` 下只有 `SmallBird00..04`，`Wave/` 下只有
+    `Npc_SmallBird`；`reference/原版客户端`、`reference/国服最新客户端` 的 fx 包同样没有；且
+    `Wave/*.bin` 全是 OggS **音频**，不是画面）。`sub_47F7E0` 查不到就返回 0，鸟没有动画 →
+    **无论服务端发什么都不会画出飞机**。本项目在 `resource/fx/` 下补了一份别名资源
+    `Game/AirPlane1.bin`（内容 = `Bonus/Airplane1.bin`，8 帧 152×120 的真飞机动画，
+    sha256 完全相同），打包器会自动把它作为明文条目加进 idx；要生效必须用启动器重建客户端资源。
+  - ⚠️ **timeMs 必须与 op136 首栏 `clockBaseMs` 同一时间基准**：`0x00533DCC` 会算
+    `timeMs - [CGameClock+5]`（+5 就是 op136 写入的 `clockBaseMs`）作为鸟的相对启动时刻，
+    `0x004725FE/0x00472604` 再用**无符号** `cmp/jb` 判断「是否到起飞时刻」。所以服务端要发
+    `clockBaseMs + 对局已进行毫秒`；若只发「对局已进行毫秒」，减法溢出成巨大无符号数
+    （本机实测 clockBase≈3600 万 vs elapsed≈5.8 万 → 约 42.9 亿），飞机永远不起飞。
+    实现上 `StartGameReq` 只取一次 `serverClockMs()`，同时传给 `GameStart(clockBaseMs=...)`、
+    `Room.startGame(gameClockBaseMs=...)` → `BattleSession.gameClockBaseMs` → op172 的 `timeMs`。
+  - ⚠️ **起飞高度由条目的 `dropRow`（第 3 个 E1）决定**：`0x00472B60` 把它写进 `CGOItemBird+0xD8`，
+    `0x00472619` 读出后算 `Y = 40*dropRow - 40`（`imul 0x28; sub 0x28`），`0x00472635` 再把 X
+    固定在地图右边缘 `地图宽度*40`。抓包样本 `dropRow=0` → Y=-40，飞机大半在画面外；
+    本项目用 `AIRPLANE_FLY_ROW=4` → Y=120，152×120 的贴图完整进入 13 行地图的上半屏。
+    同一字段还是鸟自身抛物落地的行号，`dropCol`（第 4 个 E1）是列号；本项目真实落物走 op173，
+    故 `itemType/itemSeq` 留 0、`dropCol` 沿用抓包的秒计数（大于图宽，顺带抑制鸟的本地生成）。
+  - 服务端策略：收到 `C→S op 132` 且至少有一件能落地时，**先把该客户端自己上报的那一对
+    session 值原样回一包 op 172**（`eventId=1`、`timeMs`=上述同域时刻、`count=1`、
+    条目 `(itemType=0, itemSeq=0, dropRow=4, dropCol=对局秒数)`），再逐件发 op 173。会话字段是
+    **每客户端**的值，所以这条包只发给请求者本人（发给别人必被丢弃）。"飞机表现不对"的四层原因：
+    ① 旧实现从不发 op 172；② 缺少动画资源；③ timeMs 与 op136 时钟基准不同域；④ dropRow=0 导致起飞过高。
+  - ⚠️ 不要恢复"每 ~400ms 周期广播 op 172"：真实服那套节拍只是维持事件时间轴，本项目改成
+    **一次空投 = 一次激活**（每次激活都会重新播一遍波/重置鸟的状态）。
+  - 复现脚本 `tools/rev_op172.py`（分发表 + 处理器反汇编 + 抓包样本解码）。
+
 - **局内放置水泡与引爆完整闭环（C→S op 106 SetBomberEventReq / S→C op 139 SetBomberEvent）**：
     1. **客户端放置水泡请求（C→S op 106，按标志位变长）**：玩家或 AI 放泡时（`0x006375A1` / `0x00534CCA`），先由 `CBombBag::0x0044C056` 在本地水泡池 `[esi+0x3c]` 分配待确认水泡（`+0xc0=1, +0x90=-1`），通过 `0x0044BFE0` 生成全局唯一 `bombToken = slotId + 8*k`（存入 `bomb+0x13c`，第 1 轮恰等于 `slotId`，第 2 轮为 `slotId+8`），再经 `CGameMsgCache::0x005391AB -> 0x00539A4B` 发送 **C→S op 106**。
        - 定长 11B = `E2(sessionId) E1(slotId) E4(bombToken) E1(originGridX) E1(originGridY) E1(reservedField) E1(bombFlags)`；`sessionId` 是 `sub_532BC3(gameSession)` 的场次 id（op139 开头校验，必须原样回显），`reservedField` 是客户端 `v6+36` 保留栏（接收侧读出即丢弃），`bombFlags` 低 4 位 = 威力、`0x80/0x40/0x20` 是 `0x00539A4B` 按队列状态置位的特性位。
@@ -318,6 +348,51 @@
   `itemSeq` 与 `MonsterDropItem` 共用 `CItemMan` 动态池 `600..999`），见 `handler/battle/LucciTileHitReq.kt`、
   `packet/battle/DynamicItemDrop.kt`。
   详见`handler/battle/MapScriptBombReq.kt`、`packet/battle/MapScriptBomb.kt`。
+
+- **局内飞机空投（S→C op 175 配置表 / C→S op 132 上报 → S→C op 173 逐件落地）**：
+  真端 `FxServer.exe` 的 `CGameSession::SendAirplaneItemProb`（`:36914`）在 `LaunchGameStage` 末尾发
+  「两个时间 dword + 一张 `道具名 权重` 表」；EN 客户端把这张表搬到了 **op 175
+  `SetDynamicItemTable`**，并把原来那份「回应」升级成 **op 173 `DropItemWithArc`**（一件道具带抛物线落地）。
+  旧实现（`Airplane=376` / `AirplaneItemProb=375` / `C→S 156 AirplaneReq`）是 TW 版编号，
+  EN 局内分发器 `0x0055A4D8` 里根本没有 375/376 分支，C→S 156 在 EN 是怪物模式的 NPC 事件
+  （`handler/room/NpcEventReq.kt`），所以这套包在 EN 客户端下**一个都不生效**。
+  1. **S→C op 175 `SetDynamicItemTable`（`0x0054D0A6`）**：
+     `E4 firstDropMs`（→ `CGameStage+0x30FC`）+ `E4 intervalMs`（→ `+0x3108`）+ `E1 missionPercent`
+     （→ `+0x36CC`）+ `E1 count` + `count × [E1 itemType, E1 weight]`。
+     handler 里两个 dword 有 `< 1000 → ×1000` 的**单位归一**（`0x0054AB56` 是 `imul`，不是钳位），
+     随后把每条 `itemType` 重复 `weight` 次填进 `CItemMan+0x26484` 那个 **100 槽**池子（`0x0065E879`）。
+     所以：地图头 +44/+48 既有毫秒值（600 张图 60000/22000）也有秒值（几十张 30/30），**原值直传**即可。
+     ⚠️ **这两个 dword 是时间轴不是概率**（真端源码沿用 `m_dwAirplaneItemProb` 旧名误导）：
+     驱动者是 `CGameStage_StepTicks → sub_551626`（`0x00551626`），逐帧判定
+     「`firstDropMs` 与 `intervalMs` 都非 0 → `elapsed > firstDropMs` → 距上次 ≥ `intervalMs` →
+     `(rand() & 7) == 0`」才调 `sub_54FFC6`。**不发这包 == 两者都是 0 == 全局永不投弹**。
+  2. **C→S op 132 `AirplaneDropReq`（发包点唯一：`sub_54FFC6` `0x0054FFC6`）**：
+     `E2 sessionA`（= `sub_532BC3`，CGameContext 槽号）+ `E2 sessionB`（`sub_687C57`）
+     + `E1 count` + `count × [E1 itemType, E1 row, E1 col]`（**线序 item → 行 → 列**）。
+     客户端做的事：`sub_53755D` 按行分桶枚举可落点（行 2..rows-1，`sub_5345B3` 过滤）→ 随机一行
+     → 打乱后取 `rand()%min(len-1,2)+1` 件（**一次最多 2 件**）→ 每件 `sub_65E286` 从 op175 建的池子里
+     `rand()%100` 抽一件（抽到 `-1` 中止）→ 发包。**全函数没有本地生成任何道具**。
+  3. **S→C op 173 `DropItemWithArc`（`0x00548130`）**：
+     `E1 itemType` + `E2 itemSeq` + `E4 sourceX` + `E4 sourceY` + `E1 row` + `E1 col` →
+     `if (!sub_56133D(map, row, col, 1, 0)) CGameMap_SpawnGroundItem(map, srcX, srcY, row, col, itemSeq, itemType, 10)`。
+     `CGOItem_Init`（`0x00471728`）里 `sourceX/Y == -1` 表示「原地生成」（无飞行），给真实像素才走抛物线；
+     格子上已有东西/不是地板时客户端**静默丢弃这一件**，所以服务端必须自己按「地板 + 空格」过滤。
+     ⚠️ 服务端必须逐件回包，**含发包者本人**（他本地没有道具），不回包 = 屏幕上一个东西都没有。
+  4. **实现**：`packet/battle/DynamicItemTable.kt`（op 175 + `airplaneTimeAxis`）、
+     `packet/battle/DropItemWithArc.kt`（op 173 + 抛物线起点 `airplaneDropSourcePixel`，取目标列正上方
+     棋盘外 40px —— 真端此处无抓包可证，客户端只要求 ≠ -1）、
+     `handler/battle/AirplaneDropReq.kt`（op 132 解码）、`server/BattleSession.onAirplaneDrop`
+     （按 `SimBoard` 判定落点、分配动态 `itemSeq 600..999`、逐件广播）、
+     `data/AirplaneItemTable.kt` + `resources/data/airdrop_items.json`（真端工作目录 `iteminfo.txt` 的 JSON 版，kaml 解析、schema=`bnbemu/airdrop_items@1`，两份列表都解析，
+     只下发列表一；列表二是客户端本地表，服务端填不了）。
+     开局在 `StartGameReq` 的 `op 136` 之后补发 op 175。
+  5. **地图是 0/0 的 64 张图**（Cemetery01~20、Tomb01~18、ExTomb、SnowyFields01、Bula06~20、
+     MonRobot16~18、MonSeal98）真端本来就没有飞机；单机版给 `BattleConfig.airplaneFallbackFirstDropMs`
+     /`airplaneFallbackIntervalMs`（默认 60000/22000，与另外 600 张图同值）兜底，否则练习房常驻的
+     Cemetery03/04 永远看不到空投；**两项都设成 0 即完全按地图数据**。
+  6. 回归测试 `src/test/kotlin/bnbemu/netty/AirplaneDropTest.kt` 15 项（opcode 绑定 / 三个包逐字段
+     编解码 / op 132 正负样本 / airdrop_items.json 解析与 ItemAttr 下标解析（含坏数据 fail-fast）/ 时间轴兜底规则 /
+     开局 op 175 取值 / 落地注册与广播 / 非法格与非法道具丢弃 / 外来连接不得投放）。
 
 - 局内包第 1 栏 E2「context 槽号」= **客户端 CGameContext 在 CGameStage 里的下标（0/1/2）**，不是房间号：
   客户端在构造时写死（`sub_536B05` 的第 2 参 → `+254080`，`sub_532BC3` 读它），

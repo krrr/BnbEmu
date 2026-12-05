@@ -31,8 +31,12 @@ data class MapHeader(
     val ghostStart: Int,        // +32
     val ghostFreq: Int,         // +36
     val arg68: Int,             // +40
-    val airplaneItemProb: Int,  // +44  SendAirplaneItemProb 用，不是时长
-    val arg76: Int,             // +48
+    // --- 飞机空投时间轴（S→C op 175 的前两个 dword，客户端 CGameStage+0x30FC / +0x3108）---
+    // 单位混用是地图数据本来的样子：600 张图写 60000/22000（毫秒），几十张写 30/30（秒）——
+    // 客户端 `S2C_Op175_SetDynamicItemTable` 见到 <1000 的值会 ×1000 统一成毫秒。原值直传即可。
+    // 两个值只要有一个是 0，客户端 `sub_551626` 就直接 return（64 张图是 0/0，本来就没有飞机）。
+    val airplaneFirstDrop: Int, // +44  首次投弹时刻
+    val airplaneInterval: Int,  // +48  投弹间隔
     val missionType: Int,       // +52  > 0 即任务图
     val lapTileCount: Int,      // +56
     val lapTime: Int,           // +60
@@ -202,8 +206,8 @@ data class MapTemplate(
                 ghostStart = r.int(),
                 ghostFreq = r.int(),
                 arg68 = r.int(),
-                airplaneItemProb = r.int(),
-                arg76 = r.int(),
+                airplaneFirstDrop = r.int(),
+                airplaneInterval = r.int(),
                 missionType = r.int(),
                 lapTileCount = r.int(),
                 lapTime = r.int(),

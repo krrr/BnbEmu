@@ -17,6 +17,7 @@ import bnbemu.netty.PKT
 import bnbemu.packet.ClientStage
 import bnbemu.packet.battle.BackToRoom
 import bnbemu.packet.battle.GameResultSlotSnapshot
+import bnbemu.packet.battle.serverClockMs
 import bnbemu.packet.battle.WINNER_TEAM_AI
 import bnbemu.packet.battle.WINNER_TEAM_HUMAN
 import bnbemu.packet.lobby.SESSION_TYPE_BATTLE
@@ -481,6 +482,13 @@ class Room(
         spawnPixels: Map<Int, Pair<Int, Int>> = emptyMap(),
         randomSeed: Int = Random.nextInt(0x7FFFFFFF),
         channelGrade: Int = 0,
+        /**
+         * 本局 op 136 首欄寫給客戶端的時鐘基準；op 172 的 timeMs 必須用它換算。
+         *
+         * 正常開局由 StartGameReq 传入与 op 136 完全相同的那份值；測試/頭less 路径
+         * 用 [serverClockMs] 兜底，不影響 Only-Bot 對局。
+         */
+        gameClockBaseMs: Int = serverClockMs(),
     ): BattleSession {
         assertInEventLoop()
         battle?.destroy()
@@ -521,6 +529,7 @@ class Room(
             mapId = loadedMapId,
             randomSeed = randomSeed,
             channelGrade = channelGrade,
+            gameClockBaseMs = gameClockBaseMs,
             isPracticeMode = (mode == RoomMode.PRACTICE),
             initialSlots = initialSlots,
             broadcastAll = { packets -> BC(*packets) },

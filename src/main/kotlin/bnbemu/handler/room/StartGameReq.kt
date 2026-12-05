@@ -1,5 +1,6 @@
 package bnbemu.handler.room
 
+import bnbemu.data.AirplaneItemTable
 import bnbemu.data.MapCatalog
 import bnbemu.domain.CharacterType
 import bnbemu.netty.BattleUdpBridge
@@ -8,11 +9,13 @@ import bnbemu.netty.Decode2
 import bnbemu.netty.Decode4
 import bnbemu.netty.PKT
 import bnbemu.netty.PKTHandler
+import bnbemu.packet.battle.DynamicItemTable
 import bnbemu.packet.battle.GameStart
 import bnbemu.packet.battle.GameStartMapInfo
 import bnbemu.packet.battle.GameStartPeer
 import bnbemu.packet.battle.GameStartSlotConfig
 import bnbemu.packet.battle.RANDOM_CHARACTER_ID
+import bnbemu.packet.battle.serverClockMs
 import bnbemu.packet.battle.UdpEndpoint
 import bnbemu.packet.battle.assignSpawnPositions
 import bnbemu.packet.lobby.SESSION_TYPE_BATTLE
@@ -183,6 +186,9 @@ val StartGameReq = PKTHandler { c ->
     }
 
     val randomSeed = Random.nextInt(0x7FFFFFFF)
+    // op 136 clockBaseMs 与 op 172 timeMs 必须同源：客户端 0x00533DCC 做 `timeMs - clockBaseMs`
+    // 反算 CGOItemBird 的启动时刻。两处各取一次时钟会让结果溢出成巨大无符号数，飞机永不起飞。
+    val gameClockBaseMs = serverClockMs()
     val startPackets = mutableListOf<PKT>(
         StartGameResult(),
         GameStartMapInfo(
@@ -216,11 +222,20 @@ val StartGameReq = PKTHandler { c ->
 
     // op 136 開局令: 時鐘 + 局次密鑰 + UDP 對端表
     startPackets += GameStart(
+        clockBaseMs = gameClockBaseMs,
         timerASec = timerASec,
         timerBSec = 0,
         localEndpoint = localUdpEndpoint,
         peerTimeoutSec = peerTimeoutSec,
         peers = peers,
+    )
+
+    // S→C op 175 飞机空投配置
+    startPackets += DynamicItemTable(
+        firstDropMs = mapTemplate?.header?.airplaneFirstDrop ?: 0,
+        intervalMs = mapTemplate?.header?.airplaneInterval ?: 0,
+        missionPercent = mapTemplate?.header?.missionType ?: 0,
+        entries = AirplaneItemTable.airplaneDrops,
     )
 
     if (room.uniqueClients.any()) {
@@ -234,6 +249,7 @@ val StartGameReq = PKTHandler { c ->
         loadedMapId = effectiveMapId,
         spawnPixels = spawnPixels,
         randomSeed = randomSeed,
+        gameClockBaseMs = gameClockBaseMs,
     )
 
     // 怪物模式第 1 小关：GameStart (op 136) 已在 CGameStage 内完成建怪并注册进 CNetObjectMan，

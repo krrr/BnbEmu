@@ -16,14 +16,26 @@ import bnbemu.netty.PKT
 //         "Game/AirPlane1" (0x0089377C), 对应 .?AVCAirPlaneEvent@@ / .?AVCMapActionAirplane@@。
 //
 // body = E2(sessionA) E2(sessionB) E1(eventId) E4(timeMs) E1(count)
-//        + count × [E1 a + E2 b + E1 c + E1 d]
+//        + count × [E1 itemType + E2 itemSeq + E1 dropRow + E1 dropCol]
 //   - sessionA: 必须等于 [session->0x30CC]->+0x3E080 (getter 0x00532BC3); 抓包恒 176
 //   - sessionB: 必须等于 0x00687C57 的返回值 (经 0x4DC798 读取会话+0x1F4); 抓包恒 29
 //   - eventId : 事件 id; 抓包恒 1
-//   - timeMs  : 事件时钟 = 对局已进行的毫秒数 (13 样本 401/801/1201/1601/2002/.../5203)
-//   - count   : 条目数, 处理器用 0x0055EAAD 校验不超过地图容量; 抓包恒 1
-//   - 条目    : 抓包 13 样本恒为 (0, 0, 0, 秒计数), 末字节每秒 +1
+//   - timeMs  : 事件时钟，必须与 op136 GameStart 首栏 clockBaseMs 同一时间基准：
+//               0x00533DCC 会算 `timeMs - CGameClock+5` 得到 CGOItemBird 的相对启动时刻，
+//               即本项目发 `clockBaseMs + 对局已进行毫秒`。抓包样本 401/801/... 只对应当时
+//               服务器的 clockBase，不能脱离 op136 基准照抄成「对局已进行毫秒」。
+//   - count   : 条目数, 处理器用 0x0055EAAD 校验不超过地图列数; 抓包恒 1
+//   - 条目字段按**客户端消费方式**命名（0x004725DA 的 CGOItemBird::Tick）：
+//       · itemType / itemSeq : 鸟自身抛物落地时生成的道具类型 / 序号（本项目实际落物走 op173）
+//       · dropRow            : 落点行；同时决定起飞纵坐标 `Y = 40*dropRow - 40` (0x00472621)
+//       · dropCol            : 落点列；鸟飞到该列附近时触发自身抛物落地
+//     抓包 13 样本恒为 (0, 0, 0, 秒计数)，末字节每秒 +1。
 //
+// ⚠️ 用途订正 (2026-12): 这条包是**空投飞机出现的唯一开关**。事件链里只有 CGameContext
+//    构造时塞进去的那一个 CGOItemBird (事件 id 恒 1)，激活它会加载 "Game/AirPlane1" 动画并
+//    播 "Wave/Game/AirPlane1" 音效 —— 不发它飞机永远不出现。见 docs/agents-notes-battle.md。
+//    服务端在收到 C→S op 132 且至少一件道具能落地时回一包 (两个 session 字段原样取该客户端
+//    上报的值: 与 op 132 前两栏同一对 getter sub_532BC3 / sub_687C57)。
 // ⚠️ 命名订正: 旧名 ItemThrow / "AI 道具抛掷" 是错的。客户端 AI 完全在本地运行
 //    (CAIPlayer / CAIGoal* 系列, 如 .?AVCAIGoalBomb@@), 与本包无关; 对局推进也不需要
 //    服务端周期广播本包。真实服务器用它驱动地图事件(飞机波)的时间轴。
@@ -42,17 +54,27 @@ fun MapEventSync(
     Encode1(entries.size)
 
     entries.forEach { entry ->
-        Encode1(entry.a)
-        Encode2(entry.b)
-        Encode1(entry.c)
-        Encode1(entry.d)
+        Encode1(entry.itemType)
+        Encode2(entry.itemSeq)
+        Encode1(entry.dropRow)
+        Encode1(entry.dropCol)
     }
 }
 
-// 条目字段语义尚未钉死: 抓包 13 样本恒为 (a=0, b=0, c=0, d=秒计数)。
+/**
+ * op172 单条地图事件参数（线序 = E1 itemType / E2 itemSeq / E1 dropRow / E1 dropCol）。
+ *
+ * 字段名按客户端 `CGOItemBird::Tick` (`0x004725DA`) 的实际用途命名：
+ * - [itemType] / [itemSeq]：鸟自身抛物落地时 `CGameMap_SpawnGroundItem` 用的道具类型与序号；
+ *   本项目的真实空投道具由 op173 生成，这两栏保持 0 即可。
+ * - [dropRow]：落点行号，**同时决定起飞高度**：客户端 `0x00472619` 读它并算 `40*dropRow - 40`；
+ *   设 0 会让飞机跑到画面上方（Y=-40）。
+ * - [dropCol]：落点列号；鸟飞过该列时才会触发自身抛物落地。抓包里是每秒 +1 的秒计数，
+ *   通常大于地图宽度，正好抑制这条本地生成路径。
+ */
 class MapEventEntry(
-    val a: Int = 0,
-    val b: Int = 0,
-    val c: Int = 0,
-    val d: Int = 0
+    val itemType: Int = 0,
+    val itemSeq: Int = 0,
+    val dropRow: Int = 0,
+    val dropCol: Int = 0,
 )
