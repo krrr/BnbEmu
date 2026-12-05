@@ -68,6 +68,7 @@ import bnbemu.netty.PKT
 //   E2(y)
 // 追加: state 3 需要 1 字节 saverSlot；state 5 则是 E1(count) + count × [E1 slot, E2 x, E2 y]。
 
+const val BOMBER_STATE_DISMOUNT = 1    // 受击下马：需要目标当前坐标 (x, y)，触发 sub_460A4A 脱骑与 50 帧无敌
 const val BOMBER_STATE_TRAPPED = 2       // 困住（气泡视觉）：需要目标当前坐标 (x, y)
 const val BOMBER_STATE_SAVED = 3         // 被救脱困：需要坐标 + 1 字节 saver
 const val BOMBER_STATE_DEATH_LIST = 5    // 死亡名单（官方服务端真正用的那条）

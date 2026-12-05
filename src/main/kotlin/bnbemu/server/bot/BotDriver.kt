@@ -70,6 +70,10 @@ class BotBattleRunner(
             battle.trapBomber(slotId, posX, posY)
         }
 
+        override fun onActorDismounted(slotId: Int, posX: Int, posY: Int) {
+            battle.dismountBomber(slotId, posX, posY)
+        }
+
         override fun onActorRescued(slotId: Int, saverSlotId: Int, posX: Int, posY: Int) {
             battle.freeBomber(slotId, saverSlot = saverSlotId, x = posX, y = posY)
         }

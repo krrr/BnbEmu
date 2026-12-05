@@ -275,9 +275,32 @@ class BattleWorldState internal constructor(
     fun applyItemToSlot(slotId: Int, itemType: Int): ActorBattleStats? {
         if (slotId !in 0 until MAX_SESSION_SLOTS) return null
         return if (sim != null) {
-            sim.slot(slotId)?.stats?.apply { applyItem(itemType) }?.copy()
+            sim.applyItemToSlot(slotId, itemType)
         } else {
             standaloneSlotStats!![slotId].apply { applyItem(itemType) }.copy()
+        }
+    }
+
+    fun isRiding(slotId: Int): Boolean =
+        if (sim != null) {
+            sim.isRiding(slotId)
+        } else {
+            standaloneSlotStats?.getOrNull(slotId)?.isRiding ?: false
+        }
+
+    fun vehicleItemType(slotId: Int): Int =
+        if (sim != null) {
+            sim.vehicleItemType(slotId)
+        } else {
+            standaloneSlotStats?.getOrNull(slotId)?.vehicleItemType ?: -1
+        }
+
+    fun setRiding(slotId: Int, riding: Boolean, vehicleItemType: Int = -1) {
+        if (slotId !in 0 until MAX_SESSION_SLOTS) return
+        if (sim != null) {
+            sim.setRiding(slotId, riding, vehicleItemType)
+        } else {
+            standaloneSlotStats!![slotId].vehicleItemType = if (riding) vehicleItemType else -1
         }
     }
 

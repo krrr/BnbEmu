@@ -46,6 +46,19 @@ enum class BattleItemCategory {
     OTHER,
 }
 
+/** 载具属性定义（源自 `resource/fx/Attr/ItemAttr.bin` 头部 `ShipAttr` 段，对应 CA.exe `CShipAttr` / `sub_660974`）。 */
+data class ShipSpec(
+    val shipId: Int,
+    val name: String,
+    val tier: Int,
+    val speedLevel: Int,
+    val trackSpeedLevel: Int,
+    val cannotEatItem: Boolean,
+    val canPassBox: Boolean,
+    val isKart: Boolean,
+    val isTank: Boolean,
+)
+
 /** 局内道具属性定义（源自 `resource/fx/Attr/ItemAttr.bin`，对应 CA.exe `sub_660974`）。 */
 data class BattleItemSpec(
     val itemType: Int,
@@ -78,7 +91,13 @@ object BattleAttrCatalog {
 
     val bomberStatsByIndex: List<BomberBaseStats> by lazy { loadBomberAttrs() }
 
-    val itemSpecs: List<BattleItemSpec> by lazy { loadItemAttrs() }
+    private val parsedItemAttrTable: Pair<List<ShipSpec>, List<BattleItemSpec>> by lazy { loadItemAttrTable() }
+
+    val shipSpecs: List<ShipSpec> get() = parsedItemAttrTable.first
+
+    private val shipSpecsById: Map<Int, ShipSpec> by lazy { shipSpecs.associateBy { it.shipId } }
+
+    val itemSpecs: List<BattleItemSpec> get() = parsedItemAttrTable.second
 
     fun bomberStats(bomberId: Int): BomberBaseStats =
         bomberStatsByIndex.getOrNull(bomberId) ?: BomberBaseStats.DEFAULT
@@ -87,6 +106,17 @@ object BattleAttrCatalog {
 
     fun itemCategory(itemType: Int): BattleItemCategory =
         itemSpec(itemType)?.category ?: BattleItemCategory.OTHER
+
+    fun isVehicleItem(itemType: Int): Boolean =
+        itemCategory(itemType) == BattleItemCategory.VEHICLE
+
+    fun shipSpec(shipId: Int): ShipSpec? = shipSpecsById[shipId]
+
+    fun shipSpecForItem(itemType: Int): ShipSpec? {
+        val spec = itemSpec(itemType) ?: return null
+        if (spec.category != BattleItemCategory.VEHICLE) return null
+        return shipSpecsById[spec.param0]
+    }
 
     /**
      * 按 `CA.exe sub_65E897` 规则将地图 `.bin` 中的道具名解析为 `ItemAttr` 下标（`-1` 表示未命中）：
@@ -142,19 +172,48 @@ object BattleAttrCatalog {
         return out
     }
 
-    internal fun parseItemAttrs(data: ByteArray): List<BattleItemSpec> {
+    internal fun parseItemAttrs(data: ByteArray): List<BattleItemSpec> =
+        parseItemAttrTable(data).second
+
+    internal fun parseItemAttrTable(data: ByteArray): Pair<List<ShipSpec>, List<BattleItemSpec>> {
         val r = MapBinReader(data)
         require(r.remaining >= 12) { "ItemAttr.bin 截断: len=${data.size}" }
         r.int() // header field 0
         r.int() // header field 1
         val shipCount = r.int()
         require(shipCount in 0..256) { "ItemAttr.bin shipCount 非法: $shipCount" }
+        val ships = ArrayList<ShipSpec>(shipCount)
         repeat(shipCount) {
-            r.int() // shipId
+            val shipId = r.int()
             val slen = r.int()
             require(slen in 1..64 && r.remaining >= slen + 32) { "ItemAttr.bin ship 条目截断" }
-            r.bytes(slen)
-            repeat(8) { r.int() }
+            val name = String(r.bytes(slen), StandardCharsets.ISO_8859_1)
+            val tier = r.int()
+            val speedLevel = r.int().coerceIn(1, 12)
+            val trackSpeedLevel = r.int().coerceIn(0, 12)
+            var cannotEatItem = false
+            var canPassBox = false
+            var isKart = false
+            var isTank = false
+            repeat(5) {
+                when (r.int()) {
+                    1 -> cannotEatItem = true
+                    2 -> canPassBox = true
+                    4 -> isKart = true
+                    5 -> isTank = true
+                }
+            }
+            ships += ShipSpec(
+                shipId = shipId,
+                name = name,
+                tier = tier,
+                speedLevel = speedLevel,
+                trackSpeedLevel = trackSpeedLevel,
+                cannotEatItem = cannotEatItem,
+                canPassBox = canPassBox,
+                isKart = isKart,
+                isTank = isTank,
+            )
         }
 
         val out = mutableListOf<BattleItemSpec>()
@@ -182,7 +241,7 @@ object BattleAttrCatalog {
             )
             idx++
         }
-        return out
+        return ships to out
     }
 
     private fun classifyItem(action: Int, param0: Int, name: String): BattleItemCategory = when (action) {
@@ -212,10 +271,10 @@ object BattleAttrCatalog {
         }
     }
 
-    private fun loadItemAttrs(): List<BattleItemSpec> {
+    private fun loadItemAttrTable(): Pair<List<ShipSpec>, List<BattleItemSpec>> {
         val data = DataResource.bytes(ITEM_ATTR_PATH)
-        return parseItemAttrs(data).also {
-            Logger.info("[Attr] 载入 ItemAttr ${it.size} 条局内道具定义")
+        return parseItemAttrTable(data).also { (ships, items) ->
+            Logger.info("[Attr] 载入 ItemAttr ${ships.size} 条载具定义 / ${items.size} 条局内道具定义")
         }
     }
 }

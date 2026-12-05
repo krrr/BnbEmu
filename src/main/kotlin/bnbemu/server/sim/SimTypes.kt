@@ -3,6 +3,7 @@ package bnbemu.server.sim
 import bnbemu.data.BattleAttrCatalog
 import bnbemu.data.BattleItemCategory
 import bnbemu.data.BomberBaseStats
+import bnbemu.data.ShipSpec
 import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.server.bot.BotMoveDirection
 
@@ -18,6 +19,8 @@ data class SimConfig(
     val flameWindowMs: Long = 570L,
     /** 角色被水泡困住后超时自动阵亡时长（ms）。 */
     val trappedTimeoutMs: Long = 5_000L,
+    /** 骑乘受击下马后的短暂无敌时长（ms，对齐 CA.exe `m_nShipRideCount = -50` 帧 × 30ms）。 */
+    val dismountInvulnMs: Long = 1_500L,
     /** 同一槽位两次放泡的最小冷却间隔（ms）。 */
     val minBombCooldownMs: Long = 350L,
     /** 飞/踢水泡落地后的续命引信（ms）。 */
@@ -100,9 +103,25 @@ data class ActorBattleStats(
     var canPunch: Boolean = false,
     var hasShield: Boolean = false,
     var needleCount: Int = 0,
+    var vehicleItemType: Int = -1,
 ) {
+    val isRiding: Boolean
+        get() = vehicleItemType >= 0
+
+    val activeShipSpec: ShipSpec?
+        get() = if (vehicleItemType >= 0) BattleAttrCatalog.shipSpecForItem(vehicleItemType) else null
+
+    val effectiveSpeedLevel: Int
+        get() = activeShipSpec?.speedLevel ?: speedLevel
+
     val speedPxPerSec: Long
-        get() = BattleAttrCatalog.speedLevelToPxPerSec(speedLevel)
+        get() = BattleAttrCatalog.speedLevelToPxPerSec(effectiveSpeedLevel)
+
+    val canPassBox: Boolean
+        get() = activeShipSpec?.canPassBox ?: false
+
+    val cannotEatItem: Boolean
+        get() = activeShipSpec?.cannotEatItem ?: false
 
     fun resetFromBase(base: BomberBaseStats) {
         bombCapacity = base.initBomb
@@ -112,6 +131,7 @@ data class ActorBattleStats(
         canPunch = false
         hasShield = false
         needleCount = 0
+        vehicleItemType = -1
     }
 
     fun applyItem(itemType: Int) {
@@ -131,7 +151,7 @@ data class ActorBattleStats(
             }
             BattleItemCategory.NEEDLE -> needleCount = (needleCount + 1).coerceAtMost(9)
             BattleItemCategory.SHIELD -> hasShield = true
-            BattleItemCategory.VEHICLE,
+            BattleItemCategory.VEHICLE -> vehicleItemType = itemType
             BattleItemCategory.LUCCI,
             BattleItemCategory.SPECIAL,
             BattleItemCategory.OTHER -> Unit
@@ -160,6 +180,7 @@ class SimSlotState(val slotId: Int) {
     var isAlive: Boolean = false
     var isTrapped: Boolean = false
     var trappedUntilMs: Long = 0L
+    var dismountInvulnUntilMs: Long = 0L
     var posX: Int = 0
     var posY: Int = 0
     var gridRow: Int = 0
@@ -169,6 +190,12 @@ class SimSlotState(val slotId: Int) {
     var moveRemainderMilliPx: Long = 0L
     var lastBombAtMs: Long = Long.MIN_VALUE / 4
     var stats: ActorBattleStats = ActorBattleStats.fromBase()
+
+    val isRiding: Boolean
+        get() = stats.isRiding
+
+    val vehicleItemType: Int
+        get() = stats.vehicleItemType
 
     /** 本帧待执行的意图（无分配写入）。 */
     var intentMove: BotMoveDirection = BotMoveDirection.NONE
@@ -182,6 +209,7 @@ class SimSlotState(val slotId: Int) {
         isAlive = false
         isTrapped = false
         trappedUntilMs = 0L
+        dismountInvulnUntilMs = 0L
         posX = 0
         posY = 0
         gridRow = 0
@@ -253,6 +281,7 @@ interface BattleEventSink {
     fun onItemPicked(slotId: Int, row: Int, col: Int, itemSeq: Int, itemType: Int) {}
     fun onObstacleConsumed(slotId: Int, row: Int, col: Int) {}
     fun onActorTrapped(slotId: Int, posX: Int, posY: Int, attackerSlotId: Int) {}
+    fun onActorDismounted(slotId: Int, posX: Int, posY: Int) {}
     fun onActorRescued(slotId: Int, saverSlotId: Int, posX: Int, posY: Int) {}
     fun onActorDied(slotId: Int, killerSlotId: Int) {}
     fun onMatchOutcomePending(outcome: SimMatchOutcome, winnerSlotId: Int) {}

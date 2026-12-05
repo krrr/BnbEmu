@@ -68,6 +68,9 @@ val BomberActionReq = PKTHandler { c ->
             if (debugMode) Logger.debug("[op112] slot=$slotId action=0x00 itemType=$itemType pocketUsed=$pocketUsed bagUsed=$bagUsed")
         }
 
+        // 骑乘受击下马 (CA.exe 0x0054BE12 -> sub_460A4A): E1(slot|0x10) E2(x) E2(y) ...
+        0x10 -> Room.current?.battle?.onHumanDismount(slotId, posX, posY)
+
         // "只剩一支队伍" 上报 → 结算。slotId 是存活方, 决定玩家胜还是 AI 胜。
         // 客户端每帧重发, BattleSession 内部用 gameOverSent 去重。
         0x60 -> Room.current?.battle?.onLastTeamStanding(slotId)

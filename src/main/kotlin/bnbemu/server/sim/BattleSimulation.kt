@@ -131,6 +131,7 @@ class BattleSimulation(
             s.isAlive = true
             s.isTrapped = false
             s.trappedUntilMs = 0L
+            s.dismountInvulnUntilMs = 0L
             s.stats = ActorBattleStats.fromBase(BattleAttrCatalog.bomberStats(spec.bomberId))
             val (px, py) = if (spec.spawnPosX >= 0 && spec.spawnPosY >= 0) {
                 spec.spawnPosX to spec.spawnPosY
@@ -431,6 +432,11 @@ class BattleSimulation(
                 continue
             }
             if (board.isCellOnFlame(slot.gridRow, slot.gridCol, nowMs)) {
+                if (nowMs < slot.dismountInvulnUntilMs) continue
+                if (slot.isRiding) {
+                    dismountActor(slot.slotId, slot.posX, slot.posY, sink = sink)
+                    continue
+                }
                 val attacker = board.flameOwnerAt(slot.gridRow, slot.gridCol, nowMs)
                 trapActor(slot.slotId, slot.posX, slot.posY, attackerSlotId = attacker, sink = sink)
             }
@@ -467,6 +473,7 @@ class BattleSimulation(
     ) {
         val maxPosX = (width - 1) * SimConfig.CELL_PX
         val maxPosY = (height - 1) * SimConfig.CELL_PX + (SimConfig.CELL_PX - 1)
+        val canPassBox = slot.stats.canPassBox
 
         var moved = false
         var actualDir = dir
@@ -481,13 +488,13 @@ class BattleSimulation(
                 val candX = (curX + dir.dx * chunk).coerceIn(SimConfig.MIN_POS_X, maxPosX)
                 val candY = (curY + dir.dy * chunk).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
 
-                if ((candX != curX || candY != curY) && canOccupy(curX, curY, candX, candY)) {
+                if ((candX != curX || candY != curY) && canOccupy(curX, curY, candX, candY, canPassBox)) {
                     slot.posX = candX
                     slot.posY = candY
                     actualDir = dir
                     moved = true
                 } else {
-                    val nudgedDir = tryAlignOrNudgeInPlace(slot, dir, chunk, maxPosX, maxPosY)
+                    val nudgedDir = tryAlignOrNudgeInPlace(slot, dir, chunk, maxPosX, maxPosY, canPassBox)
                     if (nudgedDir != null) {
                         actualDir = nudgedDir
                         moved = true
@@ -503,15 +510,19 @@ class BattleSimulation(
             }
         }
 
-        val action = if (moved) actualDir.moveAction else slot.lastMoveDir.idleAction
+        val riding = slot.isRiding
+        val action = if (moved) actualDir.moveActionFor(riding) else slot.lastMoveDir.idleActionFor(riding)
         slot.action = action
         slot.gridRow = SimConfig.pixelToGridRow(slot.posY, height)
         slot.gridCol = SimConfig.pixelToGridCol(slot.posX, width)
         sink?.onActorMoved(slot.slotId, slot.posX, slot.posY, action)
     }
 
+    private fun isPassableCell(row: Int, col: Int, canPassBox: Boolean): Boolean =
+        board.isWalkable(row, col) || (canPassBox && board.isDestructible(row, col))
+
     /** 检查目标包围盒 `[nextX..nextX+39] × [nextY-39..nextY]` 是否可通行且未新踏入水泡格（全 O(1) 无锁）。 */
-    private fun canOccupy(curX: Int, curY: Int, nextX: Int, nextY: Int): Boolean {
+    private fun canOccupy(curX: Int, curY: Int, nextX: Int, nextY: Int, canPassBox: Boolean): Boolean {
         val cell = SimConfig.CELL_PX
         val curMinCol = curX / cell
         val curMaxCol = (curX + cell - 1) / cell
@@ -525,8 +536,10 @@ class BattleSimulation(
 
         for (r in nextMinRow..nextMaxRow) {
             for (c in nextMinCol..nextMaxCol) {
-                if (!board.isWalkable(r, c)) return false
                 val alreadyInCell = r in curMinRow..curMaxRow && c in curMinCol..curMaxCol
+                if (!isPassableCell(r, c, canPassBox) && !(alreadyInCell && board.isDestructible(r, c))) {
+                    return false
+                }
                 if (!alreadyInCell && hasActiveBombAt(r, c)) return false
             }
         }
@@ -540,6 +553,7 @@ class BattleSimulation(
         stepPx: Int,
         maxPosX: Int,
         maxPosY: Int,
+        canPassBox: Boolean,
     ): BotMoveDirection? {
         val curX = slot.posX
         val curY = slot.posY
@@ -549,7 +563,7 @@ class BattleSimulation(
         for (d in stepPx - 1 downTo 1) {
             val nx = (curX + dir.dx * d).coerceIn(SimConfig.MIN_POS_X, maxPosX)
             val ny = (curY + dir.dy * d).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
-            if ((nx != curX || ny != curY) && canOccupy(curX, curY, nx, ny)) {
+            if ((nx != curX || ny != curY) && canOccupy(curX, curY, nx, ny, canPassBox)) {
                 slot.posX = nx
                 slot.posY = ny
                 return dir
@@ -564,8 +578,8 @@ class BattleSimulation(
                 val r0 = topY / cell
                 val r1 = curY / cell
                 val targetCol = (curX / cell) + dir.dx
-                val r0Open = board.isWalkable(r0, targetCol) && !hasActiveBombAt(r0, targetCol)
-                val r1Open = board.isWalkable(r1, targetCol) && !hasActiveBombAt(r1, targetCol)
+                val r0Open = isPassableCell(r0, targetCol, canPassBox) && !hasActiveBombAt(r0, targetCol)
+                val r1Open = isPassableCell(r1, targetCol, canPassBox) && !hasActiveBombAt(r1, targetCol)
                 val targetY = when {
                     r0Open && !r1Open -> r0 * cell + (cell - 1)
                     r1Open && !r0Open -> r1 * cell + (cell - 1)
@@ -574,7 +588,7 @@ class BattleSimulation(
                 if (targetY >= 0) {
                     val delta = (targetY - curY).coerceIn(-stepPx, stepPx)
                     val ny = (curY + delta).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
-                    if (ny != curY && canOccupy(curX, curY, curX, ny)) {
+                    if (ny != curY && canOccupy(curX, curY, curX, ny, canPassBox)) {
                         slot.posY = ny
                         return if (ny < curY) BotMoveDirection.UP else BotMoveDirection.DOWN
                     }
@@ -586,8 +600,8 @@ class BattleSimulation(
                 val c0 = curX / cell
                 val c1 = (curX + cell - 1) / cell
                 val targetRow = ((curY - (cell - 1)) / cell) + dir.dy
-                val c0Open = board.isWalkable(targetRow, c0) && !hasActiveBombAt(targetRow, c0)
-                val c1Open = board.isWalkable(targetRow, c1) && !hasActiveBombAt(targetRow, c1)
+                val c0Open = isPassableCell(targetRow, c0, canPassBox) && !hasActiveBombAt(targetRow, c0)
+                val c1Open = isPassableCell(targetRow, c1, canPassBox) && !hasActiveBombAt(targetRow, c1)
                 val targetX = when {
                     c0Open && !c1Open -> c0 * cell
                     c1Open && !c0Open -> c1 * cell
@@ -596,7 +610,7 @@ class BattleSimulation(
                 if (targetX >= 0) {
                     val delta = (targetX - curX).coerceIn(-stepPx, stepPx)
                     val nx = (curX + delta).coerceIn(SimConfig.MIN_POS_X, maxPosX)
-                    if (nx != curX && canOccupy(curX, curY, nx, curY)) {
+                    if (nx != curX && canOccupy(curX, curY, nx, curY, canPassBox)) {
                         slot.posX = nx
                         return if (nx < curX) BotMoveDirection.LEFT else BotMoveDirection.RIGHT
                     }
@@ -609,12 +623,19 @@ class BattleSimulation(
     private fun handleGroundInteractions(slot: SimSlotState, sink: BattleEventSink?) {
         val r = slot.gridRow
         val c = slot.gridCol
-        val itemSeq = board.itemSeqAt(r, c)
-        if (itemSeq >= 0) {
-            val itemType = board.itemTypeAt(r, c)
-            eatGroundItem(slot.slotId, r, c, itemSeq, itemType, sink)
+        if (!slot.stats.cannotEatItem) {
+            val itemSeq = board.itemSeqAt(r, c)
+            if (itemSeq >= 0) {
+                val itemType = board.itemTypeAt(r, c)
+                val blockedByDismount = itemType >= 0 &&
+                    BattleAttrCatalog.isVehicleItem(itemType) &&
+                    nowMs < slot.dismountInvulnUntilMs
+                if (!blockedByDismount) {
+                    eatGroundItem(slot.slotId, r, c, itemSeq, itemType, sink)
+                }
+            }
         }
-        if (board.obstacleTypeAt(r, c) >= 0) {
+        if (!slot.stats.canPassBox && board.obstacleTypeAt(r, c) >= 0) {
             consumeObstacle(slot.slotId, r, c, sink)
         }
     }
@@ -677,7 +698,46 @@ class BattleSimulation(
     fun initSlotStats(slotId: Int, bomberId: Int) {
         val s = slots.getOrNull(slotId) ?: return
         s.bomberId = bomberId
+        s.dismountInvulnUntilMs = 0L
         s.stats = ActorBattleStats.fromBase(BattleAttrCatalog.bomberStats(bomberId))
+    }
+
+    fun isRiding(slotId: Int): Boolean = slots.getOrNull(slotId)?.isRiding ?: false
+
+    fun vehicleItemType(slotId: Int): Int = slots.getOrNull(slotId)?.vehicleItemType ?: -1
+
+    fun applyItemToSlot(slotId: Int, itemType: Int): ActorBattleStats? {
+        val s = slots.getOrNull(slotId) ?: return null
+        if (itemType >= 0) {
+            s.stats.applyItem(itemType)
+        }
+        return s.stats.copy()
+    }
+
+    fun setRiding(slotId: Int, riding: Boolean, vehicleItemType: Int = -1) {
+        val s = slots.getOrNull(slotId) ?: return
+        s.stats.vehicleItemType = if (riding) vehicleItemType else -1
+        if (!riding) {
+            s.dismountInvulnUntilMs = 0L
+        }
+    }
+
+    fun dismountActor(
+        slotId: Int,
+        x: Int = -1,
+        y: Int = -1,
+        invulnMs: Long = config.dismountInvulnMs,
+        sink: BattleEventSink? = null,
+    ): Boolean {
+        if (phase == SimPhase.FINISHED) return false
+        val s = slots.getOrNull(slotId) ?: return false
+        if (!s.hasSeat || !s.isAlive || !s.isRiding) return false
+        s.stats.vehicleItemType = -1
+        s.dismountInvulnUntilMs = if (invulnMs > 0L) nowMs + invulnMs else 0L
+        val dx = if (x >= 0) x else s.posX
+        val dy = if (y >= 0) y else s.posY
+        sink?.onActorDismounted(slotId, dx, dy)
+        return true
     }
 
     fun tryPlaceBotBomb(slotId: Int, sink: BattleEventSink? = null): Int {
@@ -949,6 +1009,8 @@ class BattleSimulation(
         if (!s.hasSeat || !s.isAlive || s.isTrapped) return false
         s.isTrapped = true
         s.trappedUntilMs = nowMs + config.trappedTimeoutMs
+        s.stats.vehicleItemType = -1
+        s.dismountInvulnUntilMs = 0L
         val tx = if (x >= 0) x else s.posX
         val ty = if (y >= 0) y else s.posY
         sink?.onActorTrapped(slotId, tx, ty, attackerSlotId)
@@ -984,6 +1046,8 @@ class BattleSimulation(
         s.isAlive = false
         s.isTrapped = false
         s.trappedUntilMs = 0L
+        s.stats.vehicleItemType = -1
+        s.dismountInvulnUntilMs = 0L
         sink?.onActorDied(slotId, killerSlotId)
         if (config.enableAutoOutcome) {
             evaluateMatchOutcome(sink)
@@ -998,6 +1062,8 @@ class BattleSimulation(
         s.isAlive = true
         s.isTrapped = false
         s.trappedUntilMs = 0L
+        s.stats.vehicleItemType = -1
+        s.dismountInvulnUntilMs = 0L
         return true
     }
 
@@ -1120,6 +1186,8 @@ class BattleSimulation(
         override fun slotActiveBombs(slotId: Int): Int = activeBombCountForSlot(slotId)
         override fun slotBombPower(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.bombPower ?: 1
         override fun slotSpeedPxPerSec(slotId: Int): Long = slots.getOrNull(slotId)?.stats?.speedPxPerSec ?: 140L
+        override fun slotIsRiding(slotId: Int): Boolean = slots.getOrNull(slotId)?.isRiding ?: false
+        override fun slotVehicleItemType(slotId: Int): Int = slots.getOrNull(slotId)?.vehicleItemType ?: -1
 
         override val bombCount: Int get() = this@BattleSimulation.activeBombCount
         override fun bombIdAt(index: Int): Int = bombPool[index].id

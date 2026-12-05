@@ -14,6 +14,7 @@ import bnbemu.utils.debugMode
 import bnbemu.netty.ClientSocket
 import bnbemu.netty.PKT
 import bnbemu.packet.battle.Airplane
+import bnbemu.packet.battle.BOMBER_STATE_DISMOUNT
 import bnbemu.packet.battle.BOMBER_STATE_FREE
 import bnbemu.packet.battle.BOMBER_STATE_SAVED
 import bnbemu.packet.battle.BOMBER_STATE_TRAPPED
@@ -1096,6 +1097,23 @@ class BattleSession(
     }
 
     /**
+     * 让骑乘中的槽位受击下马（op146 state=1，客户端 `0x54DEAA -> sub_460A4A`），进入 ~50 帧脱骑无敌。
+     */
+    fun dismountBomber(slotId: Int, x: Int = -1, y: Int = -1): Boolean {
+        assertInEventLoop()
+        if (isDestroyed || slotId !in slotStates.indices) return false
+        val slot = slotStates[slotId]
+        if (!slot.hasSeat) return false
+        if (x < 0 || y < 0) {
+            Logger.warn("[BattleSession] 无法下马 slot=$slotId: 没有坐标")
+            return false
+        }
+        broadcast(SetBomberState(slotId, BOMBER_STATE_DISMOUNT, x, y))
+        Logger.debug("[BattleSession] 下马 slot=$slotId: state=1 x=$x y=$y")
+        return true
+    }
+
+    /**
      * 让某个槽位从泡泡里出来。两种 state：
      *   · 12（默认）= 脱困但不改坐标 —— 实测角色留在原地，最安全；
      *   · 3（传了 saverSlot）= "被某人救下"，会在格子上放特效，但**必须带坐标**，否则瞬移。
@@ -1350,8 +1368,22 @@ class BattleSession(
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
         val state = slotStates.getOrNull(slotId) ?: return
         if (!state.hasSeat || !state.isAlive) return
+        world.setRiding(slotId, riding = false)
         state.isTrapped = true
         state.trappedUntilMs = nowMs + BotBattleRunner.TRAPPED_TIMEOUT_MS
+    }
+
+    /** 同步真人骑乘受击下马（C→S op 112 `action = 0x10`，CA.exe `0x0054BE12 -> sub_460A4A`）。 */
+    fun onHumanDismount(slotId: Int, posX: Int, posY: Int) {
+        assertInEventLoop()
+        if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
+        val state = slotStates.getOrNull(slotId) ?: return
+        if (!state.hasSeat || !state.isAlive) return
+        if (!world.isRiding(slotId)) return
+        world.setRiding(slotId, riding = false)
+        if (posX >= 0 && posY >= 0) {
+            dismountBomber(slotId, posX, posY)
+        }
     }
 
     /** 同步真人脱困/被救上报（C→S op 154 `action = 3`）。 */

@@ -7,17 +7,40 @@ import bnbemu.domain.PlayerProfile
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 角色移动方向（映射到 CA.exe `CBomber` 步行/待机动作编号）：
+ * 角色移动方向（映射到 CA.exe `CBomber` 步行/骑乘/待机动作编号）：
  * - 方向序号（`sub_45B831` / `sub_4618B1`）：`0=LEFT, 1=UP, 2=RIGHT, 3=DOWN`
- * - 步行动作（`20..23`）：`20 + dir`（注意 `4..11` 为骑乘态，非骑乘时 `sub_4618B1` 会整包丢弃）
- * - 待机动作（`12..15`）：`12 + dir`（`sub_463F17` 停步时 `action - 8`）
+ * - 步行动作（`20..23` / `12..15`）：移动 `20 + dir`，待机 `12 + dir`
+ * - 骑乘动作（`4..7` / `8..11`）：移动 `4 + dir`，待机 `8 + dir`（`sub_4618B1` 要求当前态与包内 action 同在或同不在 `4..11`，否则整包丢弃）
  */
-enum class BotMoveDirection(val dx: Int, val dy: Int, val moveAction: Int, val idleAction: Int) {
-    NONE(0, 0, moveAction = 15, idleAction = 15),
-    LEFT(-1, 0, moveAction = 20, idleAction = 12),
-    UP(0, -1, moveAction = 21, idleAction = 13),
-    RIGHT(1, 0, moveAction = 22, idleAction = 14),
-    DOWN(0, 1, moveAction = 23, idleAction = 15),
+enum class BotMoveDirection(
+    val dx: Int,
+    val dy: Int,
+    val dirIndex: Int,
+    val moveAction: Int,
+    val idleAction: Int,
+) {
+    NONE(0, 0, dirIndex = 3, moveAction = 15, idleAction = 15),
+    LEFT(-1, 0, dirIndex = 0, moveAction = 20, idleAction = 12),
+    UP(0, -1, dirIndex = 1, moveAction = 21, idleAction = 13),
+    RIGHT(1, 0, dirIndex = 2, moveAction = 22, idleAction = 14),
+    DOWN(0, 1, dirIndex = 3, moveAction = 23, idleAction = 15);
+
+    fun moveActionFor(riding: Boolean): Int =
+        if (this == NONE) idleActionFor(riding) else (if (riding) RIDE_MOVE_BASE else WALK_MOVE_BASE) + dirIndex
+
+    fun idleActionFor(riding: Boolean): Int =
+        (if (riding) RIDE_IDLE_BASE else WALK_IDLE_BASE) + dirIndex
+
+    companion object {
+        const val RIDE_MOVE_BASE = 4
+        const val RIDE_IDLE_BASE = 8
+        const val WALK_IDLE_BASE = 12
+        const val WALK_MOVE_BASE = 20
+
+        fun isRideAction(action: Int): Boolean = action in 4..11
+
+        fun isWalkAction(action: Int): Boolean = action in 12..15 || action in 20..23
+    }
 }
 
 /**
@@ -82,6 +105,8 @@ interface BattleObservationView {
     fun slotActiveBombs(slotId: Int): Int
     fun slotBombPower(slotId: Int): Int
     fun slotSpeedPxPerSec(slotId: Int): Long
+    fun slotIsRiding(slotId: Int): Boolean = false
+    fun slotVehicleItemType(slotId: Int): Int = -1
 
     val selfHasSeat: Boolean get() = slotHasSeat(selfSlotId)
     val selfIsAlive: Boolean get() = slotIsAlive(selfSlotId)
@@ -94,6 +119,8 @@ interface BattleObservationView {
     val selfActiveBombs: Int get() = slotActiveBombs(selfSlotId)
     val selfBombPower: Int get() = slotBombPower(selfSlotId)
     val selfSpeedPxPerSec: Long get() = slotSpeedPxPerSec(selfSlotId)
+    val selfIsRiding: Boolean get() = slotIsRiding(selfSlotId)
+    val selfVehicleItemType: Int get() = slotVehicleItemType(selfSlotId)
 
     // ---- 活跃水泡零分配遍历 ----
 
