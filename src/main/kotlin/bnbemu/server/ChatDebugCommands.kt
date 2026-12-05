@@ -81,12 +81,13 @@ object ChatDebugCommands {
         fun battleOrFail(): BattleSession =
             battle ?: throw IllegalStateException("not in a battle (no active room)")
 
-        /** 校验槽位本局真的有玩家/AI 坐着，避免底层函数静默 return 时命令"看起来成功了" */
-        fun requireSeat(b: BattleSession, slotId: Int) {
-            if (b.slotState(slotId)?.hasSeat != true) {
-                throw IllegalStateException("slot $slotId is not seated in this battle")
-            }
-        }
+        /**
+         * 校验槽位本局真的有玩家/AI 坐着，避免底层函数静默 return 时命令"看起来成功了"。
+         * 顺手把非空状态返回，调用方不必再 `slotState()?.` 兜一圈。
+         */
+        fun requireSeat(b: BattleSession, slotId: Int): BattleSlotState =
+            b.slotState(slotId)?.takeIf { it.hasSeat }
+                ?: throw IllegalStateException("slot $slotId is not seated in this battle")
     }
 
     private data class Command(
@@ -104,7 +105,7 @@ object ChatDebugCommands {
     // 命令列表（前缀后接命令名，如 !die 3）。所有命令都会把结果**直接回执到聊天框**，
     // 回执文本一律英文（客户端是 EN 版，非 ASCII 字符会显示成方块/乱码）：
     //   die <slot> [slot...]       -> 广播 S->C op146 state=5「死亡名单」（实测：当场死亡 + 死亡音 0x2A）
-    //   trap <slot> <x> <y>        -> op146 state=2「困住」；必须给坐标，不给则拒绝下发（避免瞬移到左上角）
+    //   trap <slot>                -> op146 state=2「困住」；坐标自动取该槽位当前上报位置（op112）
     //   free <slot> [saverSlot]    -> op146 state=12「脱困」；state 3「被救」需要坐标，本命令不传，自动退回 12
     //   shield <slot>              -> op146 state=9「护盾」；被撞时客户端会自己破盾并报 op112 0xA0
     //   st   <state> <slot> [x y]  -> 广播任意 state 的 op146，用来试每个 state 的语义
@@ -125,15 +126,17 @@ object ChatDebugCommands {
             reply("!die: death list broadcast, slots=$slots")
         }
 
-        register("trap", "<slot> <x> <y>", "trap a bomber (op146 state=2, coords required)") {
+        register("trap", "<slot>", "trap a bomber at its current position (op146 state=2)") {
             val b = battleOrFail()
             val slot = args.int(0)
-            val x = args.int(1, -1)
-            val y = args.int(2, -1)
-            requireSeat(b, slot)
-            require(x >= 0 && y >= 0) { "coordinates required, e.g. !trap $slot 12 7" }
-            b.trapBomber(slot, x, y)
-            reply("!trap: slot $slot trapped at ($x, $y)")
+            val s = requireSeat(b, slot)
+            // 服务端 Bot 两边都要改：sim 里置 trapped（否则 AI 继续跑），再广播 op146（客户端出泡泡）
+            val sent = when (s.actor) {
+                is BattleActor.ServerBot -> b.trapBotSlot(slot, s.posX, s.posY)
+                else -> b.trapBomber(slot, s.posX, s.posY)
+            }
+            require(sent) { "slot $slot cannot be trapped now (not running / already trapped / no coords)" }
+            reply("!trap: slot $slot trapped at (${s.posX}, ${s.posY})")
         }
 
         register("free", "<slot> [saverSlot]", "release a trapped bomber (op146 state=12)") {
@@ -372,7 +375,7 @@ object ChatDebugCommands {
         }
 
         val itemSeq = b.allocateDynamicItemSeq()
-        b.world.addGroundItem(itemSeq = itemSeq, row = row, col = col, itemType = itemType, nowMs = b.nowMs())
+        b.sim.board.addGroundItem(itemSeq = itemSeq, row = row, col = col, itemType = itemType, nowMs = b.nowMs())
         // 起飞像素 = 该格中心（x = 40*col + 20，y = 40*row + 39），抛物线极短，视觉上就是"脚下冒出"
         b.broadcast(
             DynamicItemDrop(
