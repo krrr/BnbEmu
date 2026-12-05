@@ -58,9 +58,21 @@ interface BattleObservationView {
     val boardRows: Int
     val boardCols: Int
 
+    /** 常规水泡引信时长（ms）。 */
+    val bombFuseMs: Long get() = 2_800L
+
+    /** 单次爆炸水柱伤害持续窗口（ms）。 */
+    val flameWindowMs: Long get() = 570L
+
+    /** 同一槽位两次放泡最小冷却间隔（ms）。 */
+    val minBombCooldownMs: Long get() = 350L
+
     fun inBounds(row: Int, col: Int): Boolean = row in 0 until boardRows && col in 0 until boardCols
 
     fun tileKindAt(row: Int, col: Int): TileKind
+
+    /** 可破坏方块当前剩余耐久（`0` 表示非可破坏格或越界；`>= 1` 表示尚需引爆次数）。 */
+    fun tileHpAt(row: Int, col: Int): Int = if (isDestructible(row, col)) 1 else 0
 
     fun isCellBlocked(row: Int, col: Int): Boolean =
         !inBounds(row, col) || !tileKindAt(row, col).walkable
@@ -78,12 +90,27 @@ interface BattleObservationView {
     fun isWalkableCell(row: Int, col: Int): Boolean =
         !isCellBlocked(row, col) && !hasBombAt(row, col)
 
+    /** 考虑指定槽位穿箱能力（如飞艇载具）的格可通行判定（不含当前已站格内水泡特判）。 */
+    fun isPassableForSlot(slotId: Int, row: Int, col: Int): Boolean {
+        if (!inBounds(row, col) || hasBombAt(row, col)) return false
+        val kind = tileKindAt(row, col)
+        return kind.walkable || (slotCanPassBox(slotId) && kind.destructible)
+    }
+
     /** 逐格危险时间（ms）：`-1` 安全，`0` 当前燃烧或同帧即爆，`>0` 距最早水柱（含连锁）剩余毫秒。 */
     fun dangerAt(row: Int, col: Int): Int
+
+    /** 单格当前活跃火焰距熄灭的剩余毫秒（`0` = 无活跃火焰；`> 0` = 正在燃烧）。 */
+    fun flameRemainingMsAt(row: Int, col: Int): Int = 0
 
     fun isOnFlame(row: Int, col: Int): Boolean = dangerAt(row, col) == 0
 
     fun isSafeNow(row: Int, col: Int): Boolean = dangerAt(row, col) < 0
+
+    /** 地面陷阱/障碍物类型（`-1` = 无陷阱；`>= 0` = 地雷/陷阱/香蕉皮/图钉等）。 */
+    fun obstacleTypeAt(row: Int, col: Int): Int = -1
+
+    fun hasObstacleAt(row: Int, col: Int): Boolean = obstacleTypeAt(row, col) >= 0
 
     fun hasItemAt(row: Int, col: Int): Boolean = itemTypeAt(row, col) >= 0
 
@@ -102,11 +129,33 @@ interface BattleObservationView {
     fun slotGridRow(slotId: Int): Int
     fun slotGridCol(slotId: Int): Int
     fun slotBombCapacity(slotId: Int): Int
+    fun slotMaxBombCapacity(slotId: Int): Int = slotBombCapacity(slotId)
     fun slotActiveBombs(slotId: Int): Int
     fun slotBombPower(slotId: Int): Int
+    fun slotMaxBombPower(slotId: Int): Int = slotBombPower(slotId)
+    fun slotSpeedLevel(slotId: Int): Int = 5
+    fun slotMaxSpeedLevel(slotId: Int): Int = slotSpeedLevel(slotId)
     fun slotSpeedPxPerSec(slotId: Int): Long
     fun slotIsRiding(slotId: Int): Boolean = false
     fun slotVehicleItemType(slotId: Int): Int = -1
+    fun slotCanPassBox(slotId: Int): Boolean = false
+    fun slotCannotEatItem(slotId: Int): Boolean = false
+    fun slotCanKick(slotId: Int): Boolean = false
+    fun slotCanPunch(slotId: Int): Boolean = false
+    fun slotHasShield(slotId: Int): Boolean = false
+    fun slotNeedleCount(slotId: Int): Int = 0
+
+    /** 无敌保护剩余毫秒（如下马无敌窗口；`0` 表示当前不处于无敌状态）。 */
+    fun slotInvulnRemainingMs(slotId: Int): Long = 0L
+
+    /** 受困爆泡倒计时剩余毫秒（`0` 表示未受困或已到期）。 */
+    fun slotTrappedRemainingMs(slotId: Int): Long = 0L
+
+    /** 距下次允许放泡的冷却剩余毫秒（`0` 表示冷却已就绪）。 */
+    fun slotBombCooldownRemainingMs(slotId: Int): Long = 0L
+
+    /** 角色当前朝向（对应最近一次移动/待机方向）。 */
+    fun slotFacingDir(slotId: Int): BotMoveDirection = BotMoveDirection.DOWN
 
     val selfHasSeat: Boolean get() = slotHasSeat(selfSlotId)
     val selfIsAlive: Boolean get() = slotIsAlive(selfSlotId)
@@ -116,11 +165,34 @@ interface BattleObservationView {
     val selfGridRow: Int get() = slotGridRow(selfSlotId)
     val selfGridCol: Int get() = slotGridCol(selfSlotId)
     val selfBombCapacity: Int get() = slotBombCapacity(selfSlotId)
+    val selfMaxBombCapacity: Int get() = slotMaxBombCapacity(selfSlotId)
     val selfActiveBombs: Int get() = slotActiveBombs(selfSlotId)
     val selfBombPower: Int get() = slotBombPower(selfSlotId)
+    val selfMaxBombPower: Int get() = slotMaxBombPower(selfSlotId)
+    val selfSpeedLevel: Int get() = slotSpeedLevel(selfSlotId)
+    val selfMaxSpeedLevel: Int get() = slotMaxSpeedLevel(selfSlotId)
     val selfSpeedPxPerSec: Long get() = slotSpeedPxPerSec(selfSlotId)
     val selfIsRiding: Boolean get() = slotIsRiding(selfSlotId)
     val selfVehicleItemType: Int get() = slotVehicleItemType(selfSlotId)
+    val selfCanPassBox: Boolean get() = slotCanPassBox(selfSlotId)
+    val selfCannotEatItem: Boolean get() = slotCannotEatItem(selfSlotId)
+    val selfCanKick: Boolean get() = slotCanKick(selfSlotId)
+    val selfCanPunch: Boolean get() = slotCanPunch(selfSlotId)
+    val selfHasShield: Boolean get() = slotHasShield(selfSlotId)
+    val selfNeedleCount: Int get() = slotNeedleCount(selfSlotId)
+    val selfInvulnRemainingMs: Long get() = slotInvulnRemainingMs(selfSlotId)
+    val selfTrappedRemainingMs: Long get() = slotTrappedRemainingMs(selfSlotId)
+    val selfBombCooldownRemainingMs: Long get() = slotBombCooldownRemainingMs(selfSlotId)
+    val selfFacingDir: BotMoveDirection get() = slotFacingDir(selfSlotId)
+    val selfCanPlaceBombNow: Boolean
+        get() = selfHasSeat &&
+            selfIsAlive &&
+            !selfIsTrapped &&
+            selfActiveBombs < selfBombCapacity &&
+            selfBombCooldownRemainingMs <= 0L &&
+            inBounds(selfGridRow, selfGridCol) &&
+            tileKindAt(selfGridRow, selfGridCol).walkable &&
+            !hasBombAt(selfGridRow, selfGridCol)
 
     // ---- 活跃水泡零分配遍历 ----
 
@@ -132,6 +204,8 @@ interface BattleObservationView {
     fun bombPowerAt(index: Int): Int
     fun bombRemainingMsAt(index: Int): Long
     fun bombIsRemoteAt(index: Int): Boolean
+    fun bombIsMovingAt(index: Int): Boolean = false
+    fun bombLandingFuseMsAt(index: Int): Long = 2_000L
 
     // ---- 地面道具零分配遍历 ----
 
@@ -191,6 +265,8 @@ object BotBrainRegistry {
 
     init {
         register(DEFAULT_BRAIN_ID) { DummyBotBrain() }
+        register(BasicBotBrain.BRAIN_ID) { BasicBotBrain() }
+        register(TacticalBotBrain.BRAIN_ID) { TacticalBotBrain() }
     }
 
     fun register(id: String, factory: () -> BotBrain) {

@@ -119,7 +119,7 @@ class BotBattleRunner(
                     simSlot.gridCol = SimConfig.pixelToGridCol(startX, cols)
                 }
                 simSlot.lastMoveDir = BotMoveDirection.DOWN
-                simSlot.moveRemainderMilliPx = 0L
+                simSlot.moveRemainderSubPx = 0L
                 simSlot.lastBombAtMs = nowMs - sim.config.minBombCooldownMs
             }
 

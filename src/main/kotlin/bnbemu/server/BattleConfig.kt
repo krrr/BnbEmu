@@ -53,7 +53,7 @@ data class BattleConfig(
 ) {
     companion object {
         const val DEFAULT_MATCH_TIMEOUT_MS = 180_000L
-        /** onTick 调度周期 (ms)，对齐客户端 30 FPS (~33ms) */
-        const val TICK_INTERVAL_MS: Long = 33L
+        /** onTick 调度周期 (ms)，对齐客户端 `CGameStage_Update` (`CA.exe 0x0055ADDD`: `0x1E = 30ms`，`33.333...` tick/s) */
+        const val TICK_INTERVAL_MS: Long = 30L
     }
 }

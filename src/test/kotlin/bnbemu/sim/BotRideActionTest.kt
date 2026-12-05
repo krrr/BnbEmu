@@ -277,11 +277,11 @@ class BotRideActionTest {
         val view = sim.observationView(0)
         val baseSpeed = view.selfSpeedPxPerSec
 
-        // 飞艇 (itemType=25) -> Ship/Airship speedLevel=10 -> 210 px/s
+        // 飞艇 (itemType=25) -> Ship/Airship speedLevel=10 -> 333 px/s
         sim.applyItemToSlot(0, 25)
         assertEquals(BattleAttrCatalog.speedLevelToPxPerSec(10), view.selfSpeedPxPerSec)
 
-        // 慢速乌龟 (itemType=27) -> Ship/Turtle0 speedLevel=2 -> 98 px/s
+        // 慢速乌龟 (itemType=27) -> Ship/Turtle0 speedLevel=2 -> 67 px/s
         sim.applyItemToSlot(0, 27)
         assertEquals(BattleAttrCatalog.speedLevelToPxPerSec(2), view.selfSpeedPxPerSec)
 

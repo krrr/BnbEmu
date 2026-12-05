@@ -121,6 +121,7 @@ class BattleSimulation(
     ) {
         this.mapId = mapId
         this.config = config
+        board.flameWindowMs = config.flameWindowMs
         board.reset(initialTiles, precomputedItems)
         clearBombs()
         nextBotBombSeq.fill(0)
@@ -148,7 +149,7 @@ class BattleSimulation(
             s.gridCol = SimConfig.pixelToGridCol(px, width)
             s.action = BotMoveDirection.DOWN.idleAction
             s.lastMoveDir = BotMoveDirection.DOWN
-            s.moveRemainderMilliPx = 0L
+            s.moveRemainderSubPx = 0L
             s.lastBombAtMs = startNowMs - config.minBombCooldownMs
             s.intentMove = BotMoveDirection.NONE
             s.intentPlaceBomb = false
@@ -500,26 +501,28 @@ class BattleSimulation(
         }
     }
 
-    /** 按当前已注入的意图推进单个受控角色的移动、地面交互、碰触受困目标与放泡。 */
+    /** 按当前已注入的意图推进单个受控角色的放泡、移动、地面交互与碰触受困目标（先在观测格落泡再移动，避免贴边跨格错放）。 */
     fun stepSingleActorIntent(slotId: Int, dtMs: Long, sink: BattleEventSink? = null) {
         val slot = slots.getOrNull(slotId) ?: return
         if (!slot.hasSeat || !slot.isSimulated || !slot.isAlive || slot.isTrapped) return
+        if (slot.intentPlaceBomb) {
+            tryPlaceBotBomb(slot.slotId, sink)
+        }
         val clampedDt = dtMs.coerceIn(1L, 200L)
         val dir = slot.intentMove
         val stepPx = if (dir == BotMoveDirection.NONE) {
-            slot.moveRemainderMilliPx = 0L
+            slot.moveRemainderSubPx = 0L
             0
         } else {
-            val totalMilliPx = slot.moveRemainderMilliPx + slot.stats.speedPxPerSec * clampedDt
-            slot.moveRemainderMilliPx = totalMilliPx % 1000L
-            (totalMilliPx / 1000L).toInt()
+            // 对齐 CA.exe CGameStage_Update (30ms/tick) + sub_464545 (每 tick 移动 speedLevel px)，避免 px/s 整数舍入漂移
+            val pxPerClientTick = slot.stats.effectiveSpeedLevel.coerceIn(1, 12).toLong()
+            val totalSubPx = slot.moveRemainderSubPx + pxPerClientTick * clampedDt
+            slot.moveRemainderSubPx = totalSubPx % SimConfig.CLIENT_TICK_MS
+            (totalSubPx / SimConfig.CLIENT_TICK_MS).toInt()
         }
         applyMovement(slot, dir, stepPx, sink)
         handleGroundInteractions(slot, sink)
         handleTouchTrappedTargets(slot, sink)
-        if (slot.intentPlaceBomb) {
-            tryPlaceBotBomb(slot.slotId, sink)
-        }
     }
 
     private fun applyMovement(
@@ -563,7 +566,7 @@ class BattleSimulation(
             if (moved) {
                 slot.lastMoveDir = actualDir
             } else {
-                slot.moveRemainderMilliPx = 0L
+                slot.moveRemainderSubPx = 0L
             }
         }
 
@@ -1250,8 +1253,13 @@ class BattleSimulation(
         override val mapId: Int get() = this@BattleSimulation.mapId
         override val boardRows: Int get() = this@BattleSimulation.height
         override val boardCols: Int get() = this@BattleSimulation.width
+        override val bombFuseMs: Long get() = this@BattleSimulation.config.bombFuseMs
+        override val flameWindowMs: Long get() = this@BattleSimulation.board.flameWindowMs
+        override val minBombCooldownMs: Long get() = this@BattleSimulation.config.minBombCooldownMs
 
         override fun tileKindAt(row: Int, col: Int): TileKind = board.tileKindAt(row, col)
+
+        override fun tileHpAt(row: Int, col: Int): Int = board.tileHpAt(row, col)
 
         override fun hasBombAt(row: Int, col: Int): Boolean = this@BattleSimulation.hasActiveBombAt(row, col)
 
@@ -1260,6 +1268,11 @@ class BattleSimulation(
             val buf = ensureDangerMapComputed()
             return buf[board.cellIndex(row, col)]
         }
+
+        override fun flameRemainingMsAt(row: Int, col: Int): Int =
+            board.flameRemainingMsAt(row, col, this@BattleSimulation.nowMs)
+
+        override fun obstacleTypeAt(row: Int, col: Int): Int = board.obstacleTypeAt(row, col)
 
         override fun itemTypeAt(row: Int, col: Int): Int = board.itemTypeAt(row, col)
 
@@ -1274,11 +1287,42 @@ class BattleSimulation(
         override fun slotGridRow(slotId: Int): Int = slots.getOrNull(slotId)?.gridRow ?: 0
         override fun slotGridCol(slotId: Int): Int = slots.getOrNull(slotId)?.gridCol ?: 0
         override fun slotBombCapacity(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.bombCapacity ?: 1
+        override fun slotMaxBombCapacity(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.maxBombCapacity ?: 1
         override fun slotActiveBombs(slotId: Int): Int = activeBombCountForSlot(slotId)
         override fun slotBombPower(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.bombPower ?: 1
-        override fun slotSpeedPxPerSec(slotId: Int): Long = slots.getOrNull(slotId)?.stats?.speedPxPerSec ?: 140L
+        override fun slotMaxBombPower(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.maxBombPower ?: 1
+        override fun slotSpeedLevel(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.effectiveSpeedLevel ?: 5
+        override fun slotMaxSpeedLevel(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.maxSpeedLevel ?: 5
+        override fun slotSpeedPxPerSec(slotId: Int): Long =
+            slots.getOrNull(slotId)?.stats?.speedPxPerSec ?: DEFAULT_FALLBACK_SPEED_PX_PER_SEC
         override fun slotIsRiding(slotId: Int): Boolean = slots.getOrNull(slotId)?.isRiding ?: false
         override fun slotVehicleItemType(slotId: Int): Int = slots.getOrNull(slotId)?.vehicleItemType ?: -1
+        override fun slotCanPassBox(slotId: Int): Boolean = slots.getOrNull(slotId)?.stats?.canPassBox ?: false
+        override fun slotCannotEatItem(slotId: Int): Boolean = slots.getOrNull(slotId)?.stats?.cannotEatItem ?: false
+        override fun slotCanKick(slotId: Int): Boolean = slots.getOrNull(slotId)?.stats?.canKick ?: false
+        override fun slotCanPunch(slotId: Int): Boolean = slots.getOrNull(slotId)?.stats?.canPunch ?: false
+        override fun slotHasShield(slotId: Int): Boolean = slots.getOrNull(slotId)?.stats?.hasShield ?: false
+        override fun slotNeedleCount(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.needleCount ?: 0
+
+        override fun slotInvulnRemainingMs(slotId: Int): Long {
+            val s = slots.getOrNull(slotId) ?: return 0L
+            return (s.dismountInvulnUntilMs - this@BattleSimulation.nowMs).coerceAtLeast(0L)
+        }
+
+        override fun slotTrappedRemainingMs(slotId: Int): Long {
+            val s = slots.getOrNull(slotId) ?: return 0L
+            if (!s.isTrapped || s.trappedUntilMs <= 0L) return 0L
+            return (s.trappedUntilMs - this@BattleSimulation.nowMs).coerceAtLeast(0L)
+        }
+
+        override fun slotBombCooldownRemainingMs(slotId: Int): Long {
+            val s = slots.getOrNull(slotId) ?: return 0L
+            return (s.lastBombAtMs + this@BattleSimulation.config.minBombCooldownMs - this@BattleSimulation.nowMs)
+                .coerceAtLeast(0L)
+        }
+
+        override fun slotFacingDir(slotId: Int): BotMoveDirection =
+            slots.getOrNull(slotId)?.lastMoveDir ?: BotMoveDirection.DOWN
 
         override val bombCount: Int get() = this@BattleSimulation.activeBombCount
         override fun bombIdAt(index: Int): Int = bombPool[index].id
@@ -1288,6 +1332,8 @@ class BattleSimulation(
         override fun bombPowerAt(index: Int): Int = bombPool[index].power
         override fun bombRemainingMsAt(index: Int): Long = (bombPool[index].expireAtMs - nowMs).coerceAtLeast(0L)
         override fun bombIsRemoteAt(index: Int): Boolean = bombPool[index].isRemote
+        override fun bombIsMovingAt(index: Int): Boolean = bombPool[index].isMoving
+        override fun bombLandingFuseMsAt(index: Int): Long = bombPool[index].landingFuseMs
 
         override val groundItemCount: Int get() = board.activeItemCount
         override fun groundItemSeqAt(index: Int): Int = board.activeItemSeqAt(index)
@@ -1301,6 +1347,7 @@ class BattleSimulation(
     companion object {
         const val DEFAULT_BOMB_CAPACITY = 128
         const val MAX_ACTIVE_BOMBS = 1024
+        val DEFAULT_FALLBACK_SPEED_PX_PER_SEC: Long = BattleAttrCatalog.speedLevelToPxPerSec(5)
 
         /** 补全未显式指定像素出生点（`spawnPosX < 0 || spawnPosY < 0`）的槽位规格；全部已指定时零分配原样返回。 */
         fun resolveSlotSpawns(template: MapTemplate?, slotSpecs: List<SimSlotSpec>): List<SimSlotSpec> {

@@ -17,7 +17,7 @@ import kotlin.collections.iterator
 class SimBoard(
     val width: Int,
     val height: Int,
-    val flameWindowMs: Long = DEFAULT_FLAME_WINDOW_MS,
+    var flameWindowMs: Long = DEFAULT_FLAME_WINDOW_MS,
 ) {
     val cellCount: Int = width * height
 
@@ -137,6 +137,11 @@ class SimBoard(
     fun isWalkable(row: Int, col: Int): Boolean = tileKindAt(row, col).walkable
 
     fun isDestructible(row: Int, col: Int): Boolean = tileKindAt(row, col).destructible
+
+    fun tileHpAt(row: Int, col: Int): Int {
+        if (!inBounds(row, col)) return 0
+        return tileHp[cellIndex(row, col)].toInt()
+    }
 
     fun onBoxDestroyed(row: Int, col: Int) {
         if (!inBounds(row, col)) return
@@ -318,6 +323,18 @@ class SimBoard(
     fun isCellOnFlame(row: Int, col: Int, nowMs: Long): Boolean {
         if (!inBounds(row, col)) return false
         return nowMs <= flameExpireAt[cellIndex(row, col)]
+    }
+
+    /**
+     * 单格当前活跃火焰距熄灭的剩余毫秒数：
+     * - `0`：越界或当前无活跃火焰；
+     * - `> 0`：当前正处于火焰伤害窗口内（恒满足 `flameRemainingMsAt > 0 ⇔ isCellOnFlame`）。
+     */
+    fun flameRemainingMsAt(row: Int, col: Int, nowMs: Long): Int {
+        if (!inBounds(row, col)) return 0
+        val expireAt = flameExpireAt[cellIndex(row, col)]
+        if (nowMs > expireAt) return 0
+        return (expireAt - nowMs).coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
     }
 
     fun isIndexOnFlame(idx: Int, nowMs: Long): Boolean = nowMs <= flameExpireAt[idx]

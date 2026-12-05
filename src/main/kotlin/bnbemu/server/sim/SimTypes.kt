@@ -39,7 +39,8 @@ data class SimConfig(
     val enableAutoOutcome: Boolean = true,
 ) {
     companion object {
-        const val DEFAULT_TICK_MS = 33L
+        const val CLIENT_TICK_MS = 30L
+        const val DEFAULT_TICK_MS = CLIENT_TICK_MS
         const val DEFAULT_TRAPPED_TIMEOUT_MS = 7_000L
         const val CELL_PX = 40
         const val DEFAULT_BOARD_COLS = 15
@@ -192,7 +193,8 @@ class SimSlotState(val slotId: Int) {
     var gridCol: Int = 0
     var action: Int = BotMoveDirection.DOWN.idleAction
     var lastMoveDir: BotMoveDirection = BotMoveDirection.DOWN
-    var moveRemainderMilliPx: Long = 0L
+    /** 亚像素步进余数（分母为 [SimConfig.CLIENT_TICK_MS] = 30ms：`effectiveSpeedLevel * dtMs % 30`）。 */
+    var moveRemainderSubPx: Long = 0L
     var lastBombAtMs: Long = Long.MIN_VALUE / 4
     var stats: ActorBattleStats = ActorBattleStats.fromBase()
 
@@ -221,7 +223,7 @@ class SimSlotState(val slotId: Int) {
         gridCol = 0
         action = BotMoveDirection.DOWN.idleAction
         lastMoveDir = BotMoveDirection.DOWN
-        moveRemainderMilliPx = 0L
+        moveRemainderSubPx = 0L
         lastBombAtMs = Long.MIN_VALUE / 4
         stats = ActorBattleStats.fromBase()
         intentMove = BotMoveDirection.NONE

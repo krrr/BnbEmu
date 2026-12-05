@@ -14,6 +14,7 @@ import bnbemu.packet.battle.ItemDropEntry
 import bnbemu.packet.battle.DynamicItemDrop
 import bnbemu.packet.room.SlotBomber
 import bnbemu.packet.user.UserDynamicInfo
+import bnbemu.server.bot.TacticalBotBrain
 import bnbemu.service.PlayerService
 import bnbemu.service.player
 
@@ -401,16 +402,16 @@ object ChatDebugCommands {
             }
             "add" -> {
                 val room = Room.current ?: throw IllegalStateException("not in a room")
-                require(room.isNormalPvp) { "room is ${room.mode}, !bot add requires NORMAL_PVP room" }
+                require(room.isNormalPvp) { "room is ${room.mode}, !bot add requires PvP room" }
                 require(room.battle == null) { "cannot add bot during battle" }
                 val count = args.int(1, 1).coerceIn(1, 7)
-                val brainId = args.str(2)?.lowercase() ?: BotBrainRegistry.DEFAULT_BRAIN_ID
+                val brainId = args.str(2)?.lowercase() ?: TacticalBotBrain.BRAIN_ID
                 require(BotBrainRegistry.exists(brainId)) {
                     "unknown brain '$brainId', available: ${BotBrainRegistry.registeredIds().sorted().joinToString(", ")}"
                 }
                 val added = mutableListOf<Int>()
                 repeat(count) {
-                    room.addServerBot(brainId = brainId)?.let { added += it }
+                    room.addServerBot(brainId = brainId, bomber = CharacterType.PoshEvie.value)?.let { added += it }
                 }
                 require(added.isNotEmpty()) { "no free slot available" }
                 reply("!bot add: seated ${added.size} bot(s) at slots=$added brain=$brainId")

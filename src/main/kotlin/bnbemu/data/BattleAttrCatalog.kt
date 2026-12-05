@@ -81,12 +81,16 @@ object BattleAttrCatalog {
     private const val ITEM_ATTR_PATH = "resource/fx/Attr/ItemAttr.bin"
 
     /**
-     * 角色移速档位（常规 4..10）到像素/秒的换算。
-     * 基准 5 档 = 140 px/s（3.5 格/秒），每升 1 档 +14 px/s，满速 10 档 = 210 px/s（5.25 格/秒）。
+     * 角色移速档位（1..12）到像素/秒的换算。
+     *
+     * 对齐客户端 `CA.exe`：
+     * - `CGameStage_Update` (`0x0055ADDD`) 固定每 `30 ms`（`0x1E`）推进 1 tick（`33.333...` tick/s）；
+     * - `CGOBomber_Update` -> `sub_464545` (`0x00464545`) 每 tick 移动 `speedLevel` 像素；
+     * - 因此真实移速为 `speedLevel * 1000 / 30` px/s（如 4 档 ≈ 133 px/s，5 档 ≈ 167 px/s，10 档 ≈ 333 px/s）。
      */
     fun speedLevelToPxPerSec(speedLevel: Int): Long {
         val clamped = speedLevel.coerceIn(1, 12)
-        return 70L + clamped * 14L
+        return (clamped * 1000L + 15L) / 30L
     }
 
     val bomberStatsByIndex: List<BomberBaseStats> by lazy { loadBomberAttrs() }

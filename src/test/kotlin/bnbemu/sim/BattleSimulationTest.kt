@@ -1,8 +1,10 @@
 package bnbemu.sim
 
+import bnbemu.data.BattleAttrCatalog
 import bnbemu.data.InitialCellTile
 import bnbemu.data.MapCatalog
 import bnbemu.data.TileKind
+import bnbemu.server.BattleConfig
 import bnbemu.server.PrecomputedItemEntry
 import bnbemu.server.PrecomputedMapItems
 import bnbemu.server.bot.BotMoveDirection
@@ -106,11 +108,11 @@ class BattleSimulationTest {
         assertEquals(1, metrics.boxesDestroyed[0])
         assertEquals(5, sim.board.itemSeqAt(2, 3), "箱内隐藏道具应已揭示在地面")
 
-        // 控制 slot 0 向下走一格到 (2,2) 再向右走一格到 (2,3) 拾取道具
+        // 控制 slot 0 向下走一格到 (2,2) 再向右走一格到 (2,3) 拾取道具（5 档移速 5px/30ms -> 8 tick = 40px）
         sim.setIntent(0, BotMoveDirection.DOWN, placeBomb = false)
-        repeat(12) { sim.step(33L, metrics) }
+        repeat(8) { sim.step(30L, metrics) }
         sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = false)
-        repeat(12) { sim.step(33L, metrics) }
+        repeat(8) { sim.step(30L, metrics) }
 
         assertEquals(powerBefore + 1, sim.slots[0].stats.bombPower, "吃药水后威力应 +1")
         assertEquals(-1, sim.board.itemSeqAt(2, 3), "拾取后地面道具应被移除")
@@ -253,6 +255,231 @@ class BattleSimulationTest {
         val smallSim = BattleSimulation(width = 7, height = 7)
         assertThrows(IllegalArgumentException::class.java) {
             smallSim.resetFromMapTemplate(template = tpl, slotSpecs = specs, randomSeed = 1)
+        }
+    }
+
+    @Test
+    fun `observationView exposes P0 flame, obstacle, durability, stats, timers, vehicle and moving bomb states`() {
+        val grid = openGrid { g ->
+            g[2 * 7 + 3] = InitialCellTile(TileKind.BOX, durability = 2)
+            g[2 * 7 + 4] = InitialCellTile(TileKind.WALL)
+        }
+        val customConfig = SimConfig(
+            bombFuseMs = 2_400L,
+            flameWindowMs = 600L,
+            minBombCooldownMs = 400L,
+            trappedTimeoutMs = 5_000L,
+            dismountInvulnMs = 1_500L,
+        )
+        val sim = BattleSimulation(width = 7, height = 7)
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = px(2, 1).first, spawnPosY = px(2, 1).second),
+                SimSlotSpec(slotId = 1, teamId = 1, bomberId = 0, spawnPosX = px(5, 5).first, spawnPosY = px(5, 5).second),
+            ),
+            config = customConfig,
+            startNowMs = 1_000L,
+        )
+
+        val view = sim.observationView(0)
+        // 1) 仿真时序常量与 reset 同步更新 board.flameWindowMs
+        assertEquals(2_400L, view.bombFuseMs)
+        assertEquals(600L, view.flameWindowMs)
+        assertEquals(400L, view.minBombCooldownMs)
+        assertEquals(600L, sim.board.flameWindowMs)
+
+        // 2) 方块耐久、地面陷阱与穿箱载具通行判定
+        assertEquals(2, view.tileHpAt(2, 3))
+        assertEquals(0, view.tileHpAt(2, 4))
+        assertFalse(view.hasObstacleAt(4, 4))
+        assertEquals(-1, view.obstacleTypeAt(4, 4))
+        sim.board.setObstacle(4, 4, obstacleType = 3)
+        assertTrue(view.hasObstacleAt(4, 4))
+        assertEquals(3, view.obstacleTypeAt(4, 4))
+
+        assertFalse(view.selfCanPassBox)
+        assertFalse(view.isPassableForSlot(0, 2, 3))
+        val passBoxVehicle = BattleAttrCatalog.itemSpecs.first {
+            BattleAttrCatalog.shipSpecForItem(it.itemType)?.canPassBox == true
+        }
+        sim.applyItemToSlot(0, passBoxVehicle.itemType)
+        assertTrue(view.selfIsRiding)
+        assertTrue(view.selfCanPassBox)
+        assertTrue(view.isPassableForSlot(0, 2, 3))
+        assertFalse(view.isPassableForSlot(0, 2, 4), "穿箱载具仍不可穿不可破坏墙体")
+
+        // 下马触发无敌保护窗口
+        assertTrue(sim.dismountActor(0))
+        assertFalse(view.selfIsRiding)
+        assertEquals(1_500L, view.selfInvulnRemainingMs)
+        assertEquals(1_500L, view.slotInvulnRemainingMs(0))
+
+        // 3) 角色属性上限、被动能力、朝向与放泡冷却
+        val baseStats = BattleAttrCatalog.bomberStats(0)
+        assertEquals(baseStats.maxBomb, view.selfMaxBombCapacity)
+        assertEquals(baseStats.maxPower, view.selfMaxBombPower)
+        assertEquals(baseStats.initSpeed, view.selfSpeedLevel)
+        assertEquals(baseStats.maxSpeed, view.selfMaxSpeedLevel)
+        assertEquals(BotMoveDirection.DOWN, view.selfFacingDir)
+        assertTrue(view.selfCanPlaceBombNow)
+        assertEquals(0L, view.selfBombCooldownRemainingMs)
+
+        sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = true)
+        sim.step(100L)
+        assertEquals(BotMoveDirection.RIGHT, view.selfFacingDir)
+        assertEquals(1_400L, view.selfInvulnRemainingMs)
+        assertEquals(400L, view.selfBombCooldownRemainingMs)
+        assertFalse(view.selfCanPlaceBombNow)
+        assertEquals(1, view.bombCount)
+        assertFalse(view.bombIsMovingAt(0))
+        assertEquals(customConfig.defaultLandingFuseMs, view.bombLandingFuseMsAt(0))
+
+        // 踢/滑行水泡状态暴露
+        val bombId = view.bombIdAt(0)
+        assertTrue(sim.moveBomb(bombId, toRow = 2, toCol = 2, moveDurationMs = 250L))
+        assertTrue(view.bombIsMovingAt(0))
+        assertEquals(250L, view.bombRemainingMsAt(0))
+
+        // 4) 受困倒计时与单格火焰剩余时间
+        assertEquals(0L, view.slotTrappedRemainingMs(1))
+        assertTrue(sim.trapActor(1))
+        assertEquals(5_000L, view.slotTrappedRemainingMs(1))
+
+        sim.explodeAt(centerRow = 0, centerCol = 0, power = 1)
+        assertEquals(600, view.flameRemainingMsAt(0, 0))
+        sim.syncClock(sim.nowMs + 250L)
+        assertEquals(350, view.flameRemainingMsAt(0, 0))
+        assertEquals(4_750L, view.slotTrappedRemainingMs(1))
+        assertEquals(150L, view.selfBombCooldownRemainingMs)
+    }
+
+    @Test
+    fun `stepSingleActorIntent places bomb at observed cell before crossing boundary`() {
+        val sim = BattleSimulation(width = 15, height = 13)
+        sim.reset(
+            initialTiles = Array(15 * 13) { InitialCellTile.EMPTY },
+            slotSpecs = listOf(
+                // 紧贴 col=12 右边界（posX=499 -> pixelToGridCol=12，右移 5px 即跨入 col=13）
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 499, spawnPosY = 1 * 40 + 39),
+                SimSlotSpec(slotId = 1, teamId = 1, spawnPosX = 0, spawnPosY = 39),
+            ),
+        )
+        assertEquals(1, sim.slots[0].gridRow)
+        assertEquals(12, sim.slots[0].gridCol)
+
+        sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = true)
+        sim.step(33L)
+
+        // 水泡必须落在决策时观测到的 (1,12)，而非先跨界后的逃生格 (1,13)
+        val view = sim.observationView(0)
+        assertEquals(1, view.bombCount)
+        assertEquals(1, view.bombRowAt(0))
+        assertEquals(12, view.bombColAt(0))
+        // 角色同帧应顺利向右移动跨入 (1,13) 逃离自身水泡，不被新泡阻挡
+        assertTrue(sim.slots[0].posX > 499, "放泡后应同帧向逃生方向继续移动")
+        assertEquals(13, sim.slots[0].gridCol, "跨过边界后应位于逃生格 (1,13)")
+    }
+
+    @Test
+    fun `server tick interval and speed levels match CA_exe 30ms client stepping without turn pullback`() {
+        assertEquals(30L, BattleConfig.TICK_INTERVAL_MS)
+        assertEquals(30L, SimConfig.CLIENT_TICK_MS)
+        assertEquals(30L, SimConfig.DEFAULT_TICK_MS)
+
+        assertEquals(133L, BattleAttrCatalog.speedLevelToPxPerSec(4))
+        assertEquals(167L, BattleAttrCatalog.speedLevelToPxPerSec(5))
+        assertEquals(200L, BattleAttrCatalog.speedLevelToPxPerSec(6))
+        assertEquals(333L, BattleAttrCatalog.speedLevelToPxPerSec(10))
+
+        // 验证各移速档位在 30ms tick 下每帧精准推进 speedLevel 像素，且不规则步长长期无漂移
+        for (level in intArrayOf(4, 5, 7, 10)) {
+            val sim = BattleSimulation(width = 15, height = 13)
+            sim.reset(
+                initialTiles = Array(15 * 13) { InitialCellTile.EMPTY },
+                slotSpecs = listOf(SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = 40, spawnPosY = 79)),
+            )
+            sim.slots[0].stats.speedLevel = level
+            sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = false)
+            repeat(10) { sim.step(30L) }
+            assertEquals(40 + level * 10, sim.slots[0].posX, "speedLevel=$level 在 10 个 30ms tick 后应精准移动 ${level * 10}px")
+        }
+
+        // 模拟客户端 sub_4618B1 + CGOBomber_Update (30ms/tick 移动 speedLevel px) 接收服务端位置并由横转纵，验证零回退
+        val sim = BattleSimulation(width = 15, height = 13)
+        sim.reset(
+            initialTiles = Array(15 * 13) { InitialCellTile.EMPTY },
+            slotSpecs = listOf(SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = 40, spawnPosY = 79)),
+        )
+        val speedLevel = sim.slots[0].stats.effectiveSpeedLevel
+        var clientX = 40
+        var clientY = 79
+        var clientAction = BotMoveDirection.DOWN.idleAction
+        var targetX = clientX
+        var targetY = clientY
+        var lerping = false
+
+        fun onClientReceiveUdp(pktAction: Int, pktX: Int, pktY: Int) {
+            val manhattan = kotlin.math.abs(pktX - clientX) + kotlin.math.abs(pktY - clientY)
+            targetX = pktX
+            targetY = pktY
+            if (manhattan >= 10 * speedLevel) {
+                clientX = pktX
+                clientY = pktY
+                clientAction = pktAction
+                lerping = false
+                return
+            }
+            if (clientAction != pktAction) {
+                clientAction = pktAction
+                lerping = true
+            } else if (pktAction in 20..23) {
+                val aligned = if (pktAction == 20 || pktAction == 22) clientY == pktY else clientX == pktX
+                if (!aligned) lerping = true
+            }
+        }
+
+        fun stepClient30ms() {
+            var budget = speedLevel
+            if (lerping) {
+                val dx = kotlin.math.abs(targetX - clientX)
+                val dy = kotlin.math.abs(targetY - clientY)
+                if (dx == 0 && dy == 0) {
+                    lerping = false
+                } else {
+                    val lerpBudget = 5 * speedLevel / 4
+                    val stepX = (dx * lerpBudget / (dx + dy) + 1).coerceAtLeast(1).coerceAtMost(dx)
+                    val stepY = (dy * lerpBudget / (dx + dy) + 1).coerceAtLeast(1).coerceAtMost(dy)
+                    if (dx > 0) clientX += if (targetX > clientX) stepX else -stepX
+                    if (dy > 0) clientY += if (targetY > clientY) stepY else -stepY
+                    budget = (budget - (if (dx > 0) stepX else 0) - (if (dy > 0) stepY else 0)).coerceAtLeast(0)
+                    if (clientX == targetX && clientY == targetY) lerping = false
+                }
+            }
+            when (clientAction) {
+                20 -> clientX -= budget
+                21 -> clientY -= budget
+                22 -> clientX += budget
+                23 -> clientY += budget
+            }
+        }
+
+        // 先连续向右走 60 帧 (1.8s，约 7.5 格)，再转身向下走 30 帧
+        sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = false)
+        repeat(60) {
+            sim.step(30L)
+            onClientReceiveUdp(sim.slots[0].action, sim.slots[0].posX, sim.slots[0].posY)
+            stepClient30ms()
+        }
+        val xBeforeTurn = clientX
+        assertEquals(sim.slots[0].posX, clientX, "横向直行结束后客户端与服务端 X 坐标必须完全同步")
+
+        sim.setIntent(0, BotMoveDirection.DOWN, placeBomb = false)
+        repeat(30) {
+            sim.step(30L)
+            onClientReceiveUdp(sim.slots[0].action, sim.slots[0].posX, sim.slots[0].posY)
+            stepClient30ms()
+            assertEquals(xBeforeTurn, clientX, "转成纵向后不得出现任何横向回退或漂移")
         }
     }
 }

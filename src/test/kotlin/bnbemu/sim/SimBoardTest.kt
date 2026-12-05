@@ -219,4 +219,37 @@ class SimBoardTest {
         sim.onBoxDestroyed(3, 3)
         assertEquals(1_000, view.dangerAt(3, 4))
     }
+
+    @Test
+    fun `flameRemainingMsAt and tileHpAt track exact flame decay boundary and multi-hit durability`() {
+        val board = buildBoard { g ->
+            g[3 * 7 + 4] = InitialCellTile(TileKind.BOX, durability = 2)
+            g[3 * 7 + 2] = InitialCellTile(TileKind.WALL)
+        }
+        assertEquals(2, board.tileHpAt(3, 4))
+        assertEquals(0, board.tileHpAt(3, 2))
+        assertEquals(0, board.tileHpAt(3, 3))
+        assertEquals(0, board.tileHpAt(-1, 0))
+        assertEquals(0, board.flameRemainingMsAt(3, 3, nowMs = 1_000L))
+
+        // t=1000 引爆，默认 flameWindowMs=570 -> expireAt=1570
+        board.explodeAt(centerRow = 3, centerCol = 3, power = 2, nowMs = 1_000L)
+
+        // 火焰剩余时间与 isCellOnFlame 严格等价
+        assertEquals(570, board.flameRemainingMsAt(3, 3, nowMs = 1_000L))
+        assertEquals(270, board.flameRemainingMsAt(3, 3, nowMs = 1_300L))
+        assertEquals(1, board.flameRemainingMsAt(3, 3, nowMs = 1_569L))
+        assertTrue(board.isCellOnFlame(3, 3, nowMs = 1_570L))
+        assertEquals(1, board.flameRemainingMsAt(3, 3, nowMs = 1_570L))
+        assertFalse(board.isCellOnFlame(3, 3, nowMs = 1_571L))
+        assertEquals(0, board.flameRemainingMsAt(3, 3, nowMs = 1_571L))
+        assertEquals(0, board.flameRemainingMsAt(-1, 0, nowMs = 1_000L))
+
+        // 多耐久箱第一次命中血量 2 -> 1，仍不可通行；第二次命中血量 1 -> 0 且清为空地
+        assertEquals(1, board.tileHpAt(3, 4))
+        assertEquals(TileKind.BOX, board.tileKindAt(3, 4))
+        board.explodeAt(centerRow = 3, centerCol = 3, power = 2, nowMs = 2_000L)
+        assertEquals(0, board.tileHpAt(3, 4))
+        assertEquals(TileKind.EMPTY, board.tileKindAt(3, 4))
+    }
 }
