@@ -1,0 +1,1 @@
+If you use AI to contribute code, you must review it yourself and ensure the functionality works properly before opening a PR. Also, please split your commits and avoid making any single commit too large.
