@@ -1,10 +1,7 @@
 package bnbemu.utils.headless
 
-import bnbemu.data.InitialCellTile
 import bnbemu.data.MapCatalog
 import bnbemu.data.MapTemplate
-import bnbemu.server.MapItemGenerator
-import bnbemu.server.PrecomputedMapItems
 import bnbemu.server.bot.BotBrain
 import bnbemu.server.bot.BotBrainRegistry
 import bnbemu.server.sim.BattleSimulation
@@ -118,46 +115,32 @@ object HeadlessMatchRunner {
             BattleSimulation(width = width, height = height, mapId = spec.mapId, config = spec.config)
         }
 
-        val tiles = tpl?.copyInitialTileGrid() ?: Array(width * height) { InitialCellTile.EMPTY }
-        val precomputed = tpl?.let {
-            MapItemGenerator.generate(
-                template = it,
-                randomSeed = spec.seed,
-                channelGrade = spec.channelGrade,
-                isPracticeMode = spec.isPracticeMode,
-                activePlayerCount = spec.slots.size.coerceAtLeast(1),
-            )
-        } ?: PrecomputedMapItems.EMPTY
-
         val slotSpecs = ArrayList<SimSlotSpec>(spec.slots.size)
         val brainSlots = IntArray(spec.slots.size)
         val brains = arrayOfNulls<BotBrain>(spec.slots.size)
 
         for (i in spec.slots.indices) {
             val sc = spec.slots[i]
-            val (px, py) = if (sc.spawnPosX >= 0 && sc.spawnPosY >= 0) {
-                sc.spawnPosX to sc.spawnPosY
-            } else {
-                tpl?.spawnCell(i)?.toBomberPixel() ?: SimConfig.defaultSpawnPixel(sc.slotId)
-            }
             slotSpecs += SimSlotSpec(
                 slotId = sc.slotId,
                 teamId = sc.teamId,
                 bomberId = sc.bomberId,
                 isSimulated = true,
-                spawnPosX = px,
-                spawnPosY = py,
+                spawnPosX = sc.spawnPosX,
+                spawnPosY = sc.spawnPosY,
             )
             brainSlots[i] = sc.slotId
             brains[i] = sc.brainFactory().also { it.reset() }
         }
 
-        sim.reset(
-            initialTiles = tiles,
-            precomputedItems = precomputed,
+        sim.resetFromMapTemplate(
+            template = tpl,
             slotSpecs = slotSpecs,
+            randomSeed = spec.seed,
             mapId = spec.mapId,
             config = spec.config,
+            channelGrade = spec.channelGrade,
+            isPracticeMode = spec.isPracticeMode,
             startNowMs = 0L,
         )
 

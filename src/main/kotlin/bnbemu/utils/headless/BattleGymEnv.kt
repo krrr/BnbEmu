@@ -1,12 +1,9 @@
 package bnbemu.utils.headless
 
-import bnbemu.data.InitialCellTile
 import bnbemu.data.MapCatalog
 import bnbemu.data.MapTemplate
 import bnbemu.data.TileKind
 import bnbemu.domain.MAX_SESSION_SLOTS
-import bnbemu.server.MapItemGenerator
-import bnbemu.server.PrecomputedMapItems
 import bnbemu.server.bot.BattleObservationView
 import bnbemu.server.bot.BotBrain
 import bnbemu.server.bot.BotMoveDirection
@@ -200,16 +197,7 @@ class BattleGymEnv(
     val sim: BattleSimulation = BattleSimulation(width = width, height = height, mapId = mapId, config = config)
     val metrics: SimMetricsSink = SimMetricsSink()
 
-    private val resolvedSpecs: List<SimSlotSpec> = slotSpecs.mapIndexed { idx, spec ->
-        if (spec.spawnPosX >= 0 && spec.spawnPosY >= 0) {
-            spec
-        } else {
-            val (px, py) = template?.spawnCell(idx)?.toBomberPixel() ?: SimConfig.defaultSpawnPixel(spec.slotId)
-            spec.copy(spawnPosX = px, spawnPosY = py)
-        }
-    }
-    private val baseTiles: Array<InitialCellTile> =
-        template?.copyInitialTileGrid() ?: Array(width * height) { InitialCellTile.EMPTY }
+    private val resolvedSpecs: List<SimSlotSpec> = BattleSimulation.resolveSlotSpawns(template, slotSpecs)
 
     private val scriptedSlots: IntArray
     private val scriptedBrains: Array<BotBrain>
@@ -254,22 +242,14 @@ class BattleGymEnv(
         truncated = false
         rewardsBuf.fill(0f)
 
-        val precomputed = template?.let { tpl ->
-            MapItemGenerator.generate(
-                template = tpl,
-                randomSeed = seed,
-                channelGrade = channelGrade,
-                isPracticeMode = isPracticeMode,
-                activePlayerCount = resolvedSpecs.size.coerceAtLeast(1),
-            )
-        } ?: PrecomputedMapItems.EMPTY
-
-        sim.reset(
-            initialTiles = baseTiles,
-            precomputedItems = precomputed,
+        sim.resetFromMapTemplate(
+            template = template,
             slotSpecs = resolvedSpecs,
+            randomSeed = seed,
             mapId = mapId,
             config = config,
+            channelGrade = channelGrade,
+            isPracticeMode = isPracticeMode,
             startNowMs = 0L,
         )
         metrics.reset()

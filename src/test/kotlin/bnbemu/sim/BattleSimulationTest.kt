@@ -14,6 +14,7 @@ import bnbemu.server.sim.SimPhase
 import bnbemu.server.sim.SimSlotSpec
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -214,6 +215,44 @@ class BattleSimulationTest {
                 assertEquals(sim.hasActiveBombAt(r, c), view.hasBombAt(r, c))
                 assertEquals(sim.board.itemTypeAt(r, c), view.itemTypeAt(r, c))
             }
+        }
+    }
+
+    @Test
+    fun `resetFromMapTemplate restores cached tiles, resolves missing spawns, and rejects size mismatch`() {
+        val tpl = MapCatalog.byName.getValue("Village10")
+        val mapId = MapCatalog.refByName("Village10")?.mapId ?: 0
+        val boxCell = (0 until tpl.height).asSequence().flatMap { r ->
+            (0 until tpl.width).asSequence().map { c -> r to c }
+        }.first { (r, c) -> tpl.initialTileAt(r, c).destructible }
+
+        val sim = BattleSimulation(width = tpl.width, height = tpl.height, mapId = mapId)
+        val explicitPx = 80 to 119
+        val specs = listOf(
+            SimSlotSpec(slotId = 0, teamId = 0),
+            SimSlotSpec(slotId = 1, teamId = 1, spawnPosX = explicitPx.first, spawnPosY = explicitPx.second),
+        )
+        sim.resetFromMapTemplate(template = tpl, slotSpecs = specs, randomSeed = 123, mapId = mapId)
+
+        // 未显式指定坐标的槽位由模板出生点补全；显式指定的原样保留
+        val expectedSpawn0 = tpl.spawnCell(0)!!.toBomberPixel()
+        assertEquals(expectedSpawn0.first, sim.slots[0].posX)
+        assertEquals(expectedSpawn0.second, sim.slots[0].posY)
+        assertEquals(explicitPx.first, sim.slots[1].posX)
+        assertEquals(explicitPx.second, sim.slots[1].posY)
+
+        // 炸毁箱子后再次复用同一模板重置，缓存初始地形必须原样恢复箱子
+        assertFalse(sim.board.isWalkable(boxCell.first, boxCell.second))
+        sim.onBoxDestroyed(boxCell.first, boxCell.second)
+        assertTrue(sim.board.isWalkable(boxCell.first, boxCell.second))
+
+        sim.resetFromMapTemplate(template = tpl, slotSpecs = specs, randomSeed = 123, mapId = mapId)
+        assertFalse(sim.board.isWalkable(boxCell.first, boxCell.second), "复用模板 reset 后箱子必须恢复")
+
+        // 尺寸不匹配的模板应立即拒绝
+        val smallSim = BattleSimulation(width = 7, height = 7)
+        assertThrows(IllegalArgumentException::class.java) {
+            smallSim.resetFromMapTemplate(template = tpl, slotSpecs = specs, randomSeed = 1)
         }
     }
 }

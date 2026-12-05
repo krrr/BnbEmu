@@ -68,6 +68,10 @@ class BattleSimulation(
     private var stateVersion: Long = 0L
     private var dangerComputedVersion: Long = -1L
 
+    private var cachedTemplate: MapTemplate? = null
+    private var cachedTemplateTiles: Array<InitialCellTile>? = null
+    private var cachedEmptyTiles: Array<InitialCellTile>? = null
+
     /** 复用只读观测视图（单局每帧 0 堆分配）。 */
     private val reusableView = SimObservationView()
 
@@ -159,6 +163,59 @@ class BattleSimulation(
         resultDispatchAtMs = Long.MAX_VALUE
         outcomeFromDeathReport = false
         invalidateDangerCache()
+    }
+
+    /**
+     * 从地图模板与随机种子重置整局仿真状态（统一收口初始地形缓存、确定性道具预计算与缺省出生点补全）：
+     * - 同一 [MapTemplate] 实例高频复用时（如 RL `reset()` / 批量无头评测），直接复用缓存的初始地形数组，避免重复拷贝；
+     * - 未显式指定坐标（`spawnPosX < 0 || spawnPosY < 0`）的槽位优先按 `template.spawnCell(idx)` 填充，
+     *   缺失模板或越界时回退 [SimConfig.defaultSpawnPixel]。
+     */
+    fun resetFromMapTemplate(
+        template: MapTemplate?,
+        slotSpecs: List<SimSlotSpec>,
+        randomSeed: Int = 0,
+        mapId: Int = this.mapId,
+        config: SimConfig = this.config,
+        channelGrade: Int = 0,
+        isPracticeMode: Boolean = false,
+        startNowMs: Long = 0L,
+    ) {
+        if (template != null) {
+            require(template.width == width && template.height == height) {
+                "MapTemplate size (${template.width}x${template.height}) does not match BattleSimulation (${width}x${height})"
+            }
+        }
+        val tiles = if (template != null) {
+            if (cachedTemplate === template) {
+                cachedTemplateTiles!!
+            } else {
+                template.copyInitialTileGrid().also {
+                    cachedTemplate = template
+                    cachedTemplateTiles = it
+                }
+            }
+        } else {
+            cachedEmptyTiles ?: Array(width * height) { InitialCellTile.EMPTY }.also { cachedEmptyTiles = it }
+        }
+        val precomputed = template?.let { tpl ->
+            MapItemGenerator.generate(
+                template = tpl,
+                randomSeed = randomSeed,
+                channelGrade = channelGrade,
+                isPracticeMode = isPracticeMode,
+                activePlayerCount = slotSpecs.size.coerceAtLeast(1),
+            )
+        } ?: PrecomputedMapItems.EMPTY
+
+        reset(
+            initialTiles = tiles,
+            precomputedItems = precomputed,
+            slotSpecs = resolveSlotSpawns(template, slotSpecs),
+            mapId = mapId,
+            config = config,
+            startNowMs = startNowMs,
+        )
     }
 
     /** 对齐虚拟时钟（在线适配层或单元测试需要自定义起点时间时调用）。 */
@@ -1245,7 +1302,29 @@ class BattleSimulation(
         const val DEFAULT_BOMB_CAPACITY = 128
         const val MAX_ACTIVE_BOMBS = 1024
 
-        /** 从地图模板与随机种子直接构造一场纯确定性无头仿真。 */
+        /** 补全未显式指定像素出生点（`spawnPosX < 0 || spawnPosY < 0`）的槽位规格；全部已指定时零分配原样返回。 */
+        fun resolveSlotSpawns(template: MapTemplate?, slotSpecs: List<SimSlotSpec>): List<SimSlotSpec> {
+            var needsResolve = false
+            for (i in slotSpecs.indices) {
+                val spec = slotSpecs[i]
+                if (spec.spawnPosX < 0 || spec.spawnPosY < 0) {
+                    needsResolve = true
+                    break
+                }
+            }
+            if (!needsResolve) return slotSpecs
+            return slotSpecs.mapIndexed { idx, spec ->
+                if (spec.spawnPosX >= 0 && spec.spawnPosY >= 0) {
+                    spec
+                } else {
+                    val (px, py) = template?.spawnCell(idx)?.toBomberPixel()
+                        ?: SimConfig.defaultSpawnPixel(spec.slotId)
+                    spec.copy(spawnPosX = px, spawnPosY = py)
+                }
+            }
+        }
+
+        /** 从地图模板与随机种子直接构造一场纯确定性仿真。 */
         fun fromMapTemplate(
             template: MapTemplate?,
             mapId: Int = 0,
@@ -1258,35 +1337,15 @@ class BattleSimulation(
         ): BattleSimulation {
             val w = template?.width ?: SimConfig.DEFAULT_BOARD_COLS
             val h = template?.height ?: SimConfig.DEFAULT_BOARD_ROWS
-            val tiles = template?.copyInitialTileGrid() ?: Array(w * h) { InitialCellTile.EMPTY }
-            val precomputed = template?.let { tpl ->
-                MapItemGenerator.generate(
-                    template = tpl,
-                    randomSeed = randomSeed,
-                    channelGrade = channelGrade,
-                    isPracticeMode = isPracticeMode,
-                    activePlayerCount = slotSpecs.size.coerceAtLeast(1),
-                )
-            } ?: PrecomputedMapItems.EMPTY
-
-            // 自动填充未显式指定出生点的槽位坐标
-            val resolvedSpecs = slotSpecs.mapIndexed { idx, spec ->
-                if (spec.spawnPosX >= 0 && spec.spawnPosY >= 0) {
-                    spec
-                } else {
-                    val spawnCell = template?.spawnCell(idx)
-                    val (px, py) = spawnCell?.toBomberPixel() ?: SimConfig.defaultSpawnPixel(spec.slotId)
-                    spec.copy(spawnPosX = px, spawnPosY = py)
-                }
-            }
-
             return BattleSimulation(width = w, height = h, mapId = mapId, config = config).apply {
-                reset(
-                    initialTiles = tiles,
-                    precomputedItems = precomputed,
-                    slotSpecs = resolvedSpecs,
+                resetFromMapTemplate(
+                    template = template,
+                    slotSpecs = slotSpecs,
+                    randomSeed = randomSeed,
                     mapId = mapId,
                     config = config,
+                    channelGrade = channelGrade,
+                    isPracticeMode = isPracticeMode,
                     startNowMs = startNowMs,
                 )
             }

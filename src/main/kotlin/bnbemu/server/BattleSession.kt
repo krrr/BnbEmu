@@ -1,7 +1,6 @@
 package bnbemu.server
 
 import bnbemu.server.bot.BotBattleRunner
-import bnbemu.data.InitialCellTile
 import bnbemu.data.MapCatalog
 import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.server.sim.BattleEventSink
@@ -357,33 +356,11 @@ class BattleSession(
         }
     }
 
-    private val mapTemplate = MapCatalog.of(mapId)
-    private val precomputedItems: PrecomputedMapItems = mapTemplate?.let { tpl ->
-        MapItemGenerator.generate(
-            template = tpl,
-            randomSeed = randomSeed,
-            channelGrade = channelGrade,
-            isPracticeMode = isPracticeMode,
-            activePlayerCount = initialSlots.count { it.actor != BattleActor.None }.coerceAtLeast(1),
-        )
-    } ?: PrecomputedMapItems.EMPTY
-
     /** 底层纯确定性仿真内核（与无头模拟共用唯一物理、地形、火焰与道具成长实现）。 */
-    val sim: BattleSimulation = BattleSimulation(
-        width = mapTemplate?.width ?: SimConfig.DEFAULT_BOARD_COLS,
-        height = mapTemplate?.height ?: SimConfig.DEFAULT_BOARD_ROWS,
+    val sim: BattleSimulation = BattleSimulation.fromMapTemplate(
+        template = MapCatalog.of(mapId),
         mapId = mapId,
-        config = SimConfig(
-            bombFuseMs = config.bombFuseMs,
-            matchTimeoutMs = config.matchTimeoutMs,
-            gameOverDelayMs = config.gameOverDelayMs,
-            enableChainDetonation = false,
-            enableAutoOutcome = false,
-        ),
-    ).apply {
-        val tiles = mapTemplate?.copyInitialTileGrid()
-            ?: Array(width * height) { InitialCellTile.EMPTY }
-        val specs = initialSlots.filter { it.hasSeat }.map { s ->
+        slotSpecs = initialSlots.filter { it.hasSeat }.map { s ->
             val isBot = s.actor is BattleActor.ServerBot
             val hasExplicitSpawn = s.spawnPosX >= 0 && s.spawnPosY >= 0
             SimSlotSpec(
@@ -391,7 +368,7 @@ class BattleSession(
                 teamId = s.teamId,
                 bomberId = s.bomberId,
                 isSimulated = isBot,
-                // 显式给了真实出生点时直接灌入；未给时 Bot 回退默认出生格，真人/客户端 AI 保持 (0,0) 表示尚未上报位置
+                // 显式给了真实出生点时直接灌入；未给时 Bot 由地图模板出生点/默认格填充，真人/客户端 AI 保持 (0,0) 表示尚未上报位置
                 spawnPosX = when {
                     hasExplicitSpawn -> s.spawnPosX
                     isBot -> -1
@@ -403,14 +380,18 @@ class BattleSession(
                     else -> 0
                 },
             )
-        }
-        reset(
-            initialTiles = tiles,
-            precomputedItems = precomputedItems,
-            slotSpecs = specs,
-            mapId = mapId,
-        )
-    }
+        },
+        randomSeed = randomSeed,
+        config = SimConfig(
+            bombFuseMs = config.bombFuseMs,
+            matchTimeoutMs = config.matchTimeoutMs,
+            gameOverDelayMs = config.gameOverDelayMs,
+            enableChainDetonation = false,
+            enableAutoOutcome = false,
+        ),
+        channelGrade = channelGrade,
+        isPracticeMode = isPracticeMode,
+    )
 
     val boardWidth: Int get() = sim.width
     val boardHeight: Int get() = sim.height
