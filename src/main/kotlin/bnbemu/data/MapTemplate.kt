@@ -151,7 +151,7 @@ data class MapTemplate(
     /** 该格开局时是否不可通行（墙体 / 普通箱 / 可推箱；草丛等 [TileKind.PASSABLE_HIDE] 返回 false）。 */
     fun isInitiallyBlocked(row: Int, col: Int): Boolean = !initialTileAt(row, col).walkable
 
-    /** 复制一份精细初始地形数组（行主序 `row * width + col`），供 [bnbemu.server.BattleWorldState] 初始化。 */
+    /** 复制一份精细初始地形数组（行主序 `row * width + col`），供 [bnbemu.server.sim.SimBoard] 初始化。 */
     fun copyInitialTileGrid(): Array<InitialCellTile> {
         val total = width * height
         return if (initialTiles.size == total) initialTiles.toTypedArray() else Array(total) { InitialCellTile.EMPTY }

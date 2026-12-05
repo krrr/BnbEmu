@@ -27,11 +27,11 @@ import bnbemu.repository.InMemoryPlayerRepository
 import bnbemu.server.BattleActor
 import bnbemu.server.BattleSession
 import bnbemu.server.BattleSlotInit
-import bnbemu.server.BattleWorldState
 import bnbemu.server.MapItemGenerator
 import bnbemu.server.PrecomputedItemEntry
 import bnbemu.server.PrecomputedMapItems
 import bnbemu.server.Room
+import bnbemu.server.sim.SimBoard
 import bnbemu.server.bot.BattleObservationView
 import bnbemu.server.bot.BotBattleIntent
 import bnbemu.server.bot.BotBattleRunner
@@ -144,12 +144,10 @@ class MapItemGeneratorTest {
         val bonus01 = MapCatalog.byName.getValue("Bonus01")
         val pre = MapItemGenerator.generate(bonus01, randomSeed = 42)
         assertTrue(pre.initialGroundItems.isNotEmpty(), "Bonus01 开局空地上应预生成固定宝箱/金币道具")
-        val world = BattleWorldState.fromMapTemplate(bonus01, precomputedItems = pre)
+        val board = SimBoard.fromMapTemplate(bonus01, precomputedItems = pre)
         for (entry in pre.initialGroundItems) {
-            val g = world.groundItemAt(entry.row, entry.col)
-            assertNotNull(g)
-            assertEquals(entry.itemSeq, g!!.itemSeq)
-            assertEquals(entry.itemType, g.itemType)
+            assertEquals(entry.itemSeq, board.itemSeqAt(entry.row, entry.col))
+            assertEquals(entry.itemType, board.itemTypeAt(entry.row, entry.col))
         }
 
         // Aqua01 的定点列表包含 ItemAttr 不认识的 "Shark"，对齐 CA.exe sub_65F184 遇到 -1 直接清空定点表
@@ -209,21 +207,20 @@ class MapItemGeneratorTest {
         assertEquals(0, hidden!!.itemSeq)
         assertEquals(1, hidden.itemType) // ItemFire
 
-        val world = BattleWorldState.fromMapTemplate(tpl, precomputedItems = pre)
-        assertEquals(0 to 1, world.hiddenItemAt(0, 1))
-        assertNull(world.groundItemAt(0, 1))
+        val board = SimBoard.fromMapTemplate(tpl, precomputedItems = pre)
+        assertEquals(0, board.hiddenItemSeqAt(0, 1))
+        assertEquals(1, board.hiddenItemTypeAt(0, 1))
+        assertEquals(-1, board.itemSeqAt(0, 1))
 
         // 无真人客户端，直接由服务端水泡引爆炸毁 (0,1) 箱子
-        world.onBombExploded(centerRow = 0, centerCol = 2, power = 1, nowMs = 1_000L)
-        assertTrue(world.isWalkable(0, 1), "爆炸后箱子格必须立即变为可通行")
-        val dropped = world.groundItemAt(0, 1)
-        assertNotNull(dropped, "无头模式下爆炸应直接揭晓隐藏道具")
-        assertEquals(0, dropped!!.itemSeq)
-        assertEquals(1, dropped.itemType)
-        assertEquals(BattleItemCategory.POWER, dropped.category)
+        board.explodeAt(centerRow = 0, centerCol = 2, power = 1, nowMs = 1_000L)
+        assertTrue(board.isWalkable(0, 1), "爆炸后箱子格必须立即变为可通行")
+        assertEquals(0, board.itemSeqAt(0, 1), "无头模式下爆炸应直接揭晓隐藏道具")
+        assertEquals(1, board.itemTypeAt(0, 1))
+        assertEquals(BattleItemCategory.POWER, board.itemCategoryAt(0, 1))
 
         // 若稍后有客户端补发 op 154 action=4 (含 itemSeq=0)，不得重复生成
-        assertNull(world.onClientReportedGroundItem(itemSeq = 0, row = 0, col = 1, nowMs = 1_020L))
+        assertEquals(-2, board.onClientReportedGroundItem(itemSeq = 0, row = 0, col = 1, nowMs = 1_020L))
 
         // 让 Bot 在无真人房中向右走吃掉 (0,1) 的药水，校验属性成长 + op 143 itemType=1
         BotBrainRegistry.register("test_headless_eat") {
@@ -258,8 +255,8 @@ class MapItemGeneratorTest {
             resultSlotsProvider = { emptyList() },
         )
         battle.stopSimulation()
-        val powerBefore = battle.world.stats(botSlot).bombPower
-        battle.world.addGroundItem(itemSeq = 0, row = 0, col = 1, itemType = 1, nowMs = 1_000L)
+        val powerBefore = battle.sim.slot(botSlot)!!.stats.bombPower
+        battle.sim.board.addGroundItem(itemSeq = 0, row = 0, col = 1, itemType = 1, nowMs = 1_000L)
         val runner = BotBattleRunner(
             battle = battle,
             mapId = 0,
@@ -272,7 +269,7 @@ class MapItemGeneratorTest {
         runner.init(1_000L)
         repeat(10) { i -> runner.tick(nowMs = 1_000L + (i + 1) * 30L, dtMs = 30L) }
 
-        assertEquals(powerBefore + 1, battle.world.stats(botSlot).bombPower)
+        assertEquals(powerBefore + 1, battle.sim.slot(botSlot)!!.stats.bombPower)
         assertEquals(1, sentEatPkts.size)
         val eatBuf = sentEatPkts.single()
         assertEquals(botSlot, eatBuf.Decode1)
@@ -296,17 +293,16 @@ class MapItemGeneratorTest {
         headlessBattle.stopSimulation()
         val expectedVillage = MapItemGenerator.generate(villageTpl, randomSeed = 987654)
         val targetCell = expectedVillage.cellHiddenItems.first { it != null }!!
-        assertEquals(targetCell.itemSeq to targetCell.itemType, headlessBattle.world.hiddenItemAt(targetCell.row, targetCell.col))
+        assertEquals(targetCell.itemSeq, headlessBattle.sim.board.hiddenItemSeqAt(targetCell.row, targetCell.col))
+        assertEquals(targetCell.itemType, headlessBattle.sim.board.hiddenItemTypeAt(targetCell.row, targetCell.col))
         // 找 targetCell 相邻可从空地或自身旁引爆的格炸开它（直接以大威力或相邻格引爆）
         val adjOpen = listOf(-1 to 0, 1 to 0, 0 to -1, 0 to 1)
             .map { (dr, dc) -> targetCell.row + dr to targetCell.col + dc }
-            .firstOrNull { (r, c) -> headlessBattle.world.inBounds(r, c) && headlessBattle.world.isWalkable(r, c) }
+            .firstOrNull { (r, c) -> headlessBattle.sim.board.inBounds(r, c) && headlessBattle.sim.board.isWalkable(r, c) }
         if (adjOpen != null) {
-            headlessBattle.world.onBombExploded(adjOpen.first, adjOpen.second, power = 1, nowMs = 2_000L)
-            val revealed = headlessBattle.world.groundItemAt(targetCell.row, targetCell.col)
-            assertNotNull(revealed)
-            assertEquals(targetCell.itemSeq, revealed!!.itemSeq)
-            assertEquals(targetCell.itemType, revealed.itemType)
+            headlessBattle.sim.explodeAt(adjOpen.first, adjOpen.second, power = 1, nowMs = 2_000L)
+            assertEquals(targetCell.itemSeq, headlessBattle.sim.board.itemSeqAt(targetCell.row, targetCell.col))
+            assertEquals(targetCell.itemType, headlessBattle.sim.board.itemTypeAt(targetCell.row, targetCell.col))
         }
         assertTrue(b0 != b1)
     }
@@ -328,32 +324,32 @@ class MapItemGeneratorTest {
             cellHiddenItems = hidden,
             itemTypeBySeq = mapOf(0 to 2, 1 to 3),
         )
-        val world = BattleWorldState(width = 3, height = 1, initialTiles = grid, precomputedItems = pre)
+        val board = SimBoard(width = 3, height = 1).apply {
+            reset(grid, pre)
+        }
 
         // 1) 推动可移动箱子 (0,0) -> (0,1)，隐藏道具必须随箱移动
-        world.onBoxMoved(fromRow = 0, fromCol = 0, toRow = 0, toCol = 1)
-        assertNull(world.hiddenItemAt(0, 0))
-        assertEquals(0 to 2, world.hiddenItemAt(0, 1))
+        board.onBoxMoved(fromRow = 0, fromCol = 0, toRow = 0, toCol = 1)
+        assertEquals(-1, board.hiddenItemSeqAt(0, 0))
+        assertEquals(0, board.hiddenItemSeqAt(0, 1))
+        assertEquals(2, board.hiddenItemTypeAt(0, 1))
 
         // 2) 从 (0,0) 引爆 power=1，恰好炸毁新位置 (0,1) 的可移动箱（不波及 (0,2)），爆出 itemType=2
-        assertEquals(TileKind.MOVABLE_BOX, world.tileKindAt(0, 1))
-        world.onBombExploded(centerRow = 0, centerCol = 0, power = 1, nowMs = 600L)
-        assertTrue(world.isWalkable(0, 1))
-        val rolled = world.groundItemAt(0, 1)
-        assertNotNull(rolled)
-        assertEquals(2, rolled!!.itemType)
+        assertEquals(TileKind.MOVABLE_BOX, board.tileKindAt(0, 1))
+        board.explodeAt(centerRow = 0, centerCol = 0, power = 1, nowMs = 600L)
+        assertTrue(board.isWalkable(0, 1))
+        assertEquals(0, board.itemSeqAt(0, 1))
+        assertEquals(2, board.itemTypeAt(0, 1))
 
         // 3) 两次炸击 (0,2) 的 2 耐久箱：第 1 次仍阻挡，第 2 次炸毁爆出 itemType=3
-        world.onBombExploded(centerRow = 0, centerCol = 1, power = 1, nowMs = 700L)
-        assertFalse(world.isWalkable(0, 2), "2 耐久箱首次被炸后应仍存活")
-        assertNull(world.groundItemAt(0, 2))
+        board.explodeAt(centerRow = 0, centerCol = 1, power = 1, nowMs = 700L)
+        assertFalse(board.isWalkable(0, 2), "2 耐久箱首次被炸后应仍存活")
+        assertEquals(-1, board.itemSeqAt(0, 2))
 
-        world.onBombExploded(centerRow = 0, centerCol = 1, power = 1, nowMs = 1_400L)
-        assertTrue(world.isWalkable(0, 2), "2 耐久箱第二次被炸后应销毁")
-        val shoe = world.groundItemAt(0, 2)
-        assertNotNull(shoe)
-        assertEquals(1, shoe!!.itemSeq)
-        assertEquals(3, shoe.itemType)
+        board.explodeAt(centerRow = 0, centerCol = 1, power = 1, nowMs = 1_400L)
+        assertTrue(board.isWalkable(0, 2), "2 耐久箱第二次被炸后应销毁")
+        assertEquals(1, board.itemSeqAt(0, 2))
+        assertEquals(3, board.itemTypeAt(0, 2))
     }
 
     @Test
@@ -413,9 +409,7 @@ class MapItemGeneratorTest {
         }
         with(BomberEventReportReq) { reportReq.handle(cs) }
 
-        val ground = battle.world.groundItemAt(firstHidden.row, firstHidden.col)
-        assertNotNull(ground)
-        assertEquals(firstHidden.itemSeq, ground!!.itemSeq)
-        assertEquals(firstHidden.itemType, ground.itemType)
+        assertEquals(firstHidden.itemSeq, battle.sim.board.itemSeqAt(firstHidden.row, firstHidden.col))
+        assertEquals(firstHidden.itemType, battle.sim.board.itemTypeAt(firstHidden.row, firstHidden.col))
     }
 }

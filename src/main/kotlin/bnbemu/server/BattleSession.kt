@@ -412,9 +412,8 @@ class BattleSession(
         )
     }
 
-    val world: BattleWorldState = BattleWorldState.wrapping(sim)
-    val boardWidth: Int get() = world.width
-    val boardHeight: Int get() = world.height
+    val boardWidth: Int get() = sim.width
+    val boardHeight: Int get() = sim.height
 
     var phase: Phase = Phase.CREATED
         private set
@@ -628,7 +627,7 @@ class BattleSession(
         }
         movableBoxes[boxSeq] = next
         movableBoxSentAt[boxSeq] = now
-        world.onBoxMoved(fromRow = gridX, fromCol = gridY, toRow = targetX, toCol = targetY)
+        sim.onBoxMoved(fromRow = gridX, fromCol = gridY, toRow = targetX, toCol = targetY)
 
         // 广播给所有客户端(含推箱者本人): 推箱者自己也需要这一包才会看到箱子动
         broadcast(MovableBoxMove(boxSeq, gridX, gridY, targetX, targetY, slotId))
@@ -650,12 +649,12 @@ class BattleSession(
             if (debugMode) Logger.debug("[BattleSession] op124 电钻: 非法槽位 slot=$slotId, 丢弃")
             return false
         }
-        if (!world.inBounds(gridX, gridY)) {
+        if (!sim.board.inBounds(gridX, gridY)) {
             if (debugMode) Logger.debug("[BattleSession] op124 电钻: 坐标越界 ($gridX,$gridY), 丢弃")
             return false
         }
 
-        world.onDrill(row = gridX, col = gridY, nowMs = nowMs())
+        sim.onDrill(row = gridX, col = gridY, nowMs = nowMs())
         broadcast(DrillResult(gridX, gridY, slotId, action))
         if (debugMode) {
             Logger.debug(
@@ -748,7 +747,7 @@ class BattleSession(
     ): Boolean {
         assertInEventLoop()
         if (isDestroyed) return false
-        if (!world.inBounds(gridX, gridY)) return false
+        if (!sim.board.inBounds(gridX, gridY)) return false
 
         val bomb = sim.removeBombByIdOrCell(targetObjectId, gridX, gridY)
         if (bomb != null) {
@@ -787,14 +786,14 @@ class BattleSession(
             val packet = SetBombState(bomb.id, state = 0)
             if (delay == 0L) {
                 broadcast(packet)
-                world.onBombExploded(bomb.gridRow, bomb.gridCol, bomb.power, nowMs())
+                sim.explodeAt(bomb.gridRow, bomb.gridCol, bomb.power, nowMs())
             } else {
                 var scheduled: ScheduledFuture<*>? = null
                 scheduled = executor.schedule({
                     scheduled?.let { dartDetonationFutures.remove(it) }
                     if (isDestroyed) return@schedule
                     broadcast(packet)
-                    world.onBombExploded(bomb.gridRow, bomb.gridCol, bomb.power, nowMs())
+                    sim.explodeAt(bomb.gridRow, bomb.gridCol, bomb.power, nowMs())
                 }, delay, TimeUnit.MILLISECONDS)
                 dartDetonationFutures.add(scheduled)
             }
@@ -1296,7 +1295,7 @@ class BattleSession(
     fun onBoxDestroyed(row: Int, col: Int) {
         assertInEventLoop()
         if (isDestroyed) return
-        world.onBoxDestroyed(row, col)
+        sim.onBoxDestroyed(row, col)
     }
 
     /**
@@ -1315,19 +1314,19 @@ class BattleSession(
         if (isDestroyed) return
         when (flag) {
             0 -> {
-                world.onBoxDestroyed(row, col)
+                sim.onBoxDestroyed(row, col)
                 if (itemSeq in 0 until 0xFFFF) {
-                    world.onClientReportedGroundItem(itemSeq = itemSeq, row = row, col = col, nowMs = nowMs)
+                    sim.board.onClientReportedGroundItem(itemSeq = itemSeq, row = row, col = col, nowMs = nowMs)
                 }
             }
-            1 -> world.removeObstacle(row, col)
+            1 -> sim.board.removeObstacle(row, col)
         }
     }
 
     /**
      * 统一拾取地面道具入口（真人 C→S op 110 与服务端 Bot 共用）：
-     * 1. 从 [world] 地面道具池移除；
-     * 2. 更新该槽位 [ActorBattleStats]（若 `itemType >= 0`）；
+     * 1. 从 [sim] 棋盘地面道具池移除；
+     * 2. 更新该槽位 [bnbemu.server.sim.ActorBattleStats]（若 `itemType >= 0`）；
      * 3. 广播 S→C op 143 [EatItemResult]。
      */
     fun eatGroundItem(
@@ -1339,15 +1338,7 @@ class BattleSession(
     ): Boolean {
         assertInEventLoop()
         if (isDestroyed || slotId !in slotStates.indices) return false
-        val removed = world.removeGroundItemAt(row, col, itemSeq = itemSeq)
-        val effectiveType = when {
-            itemType >= 0 -> itemType
-            removed != null && removed.itemType >= 0 -> removed.itemType
-            else -> world.resolveItemType(itemSeq) ?: -1
-        }
-        if (effectiveType >= 0) {
-            world.applyItemToSlot(slotId, effectiveType)
-        }
+        val effectiveType = sim.eatGroundItem(slotId, row, col, itemSeq, itemType)
         val wireItemType = effectiveType.coerceIn(0, 255)
         broadcast(EatItemResult(slotId, row, col, itemSeq, wireItemType))
         return true
@@ -1357,7 +1348,7 @@ class BattleSession(
     fun consumeObstacle(slotId: Int, row: Int, col: Int): Boolean {
         assertInEventLoop()
         if (isDestroyed || slotId !in slotStates.indices) return false
-        world.removeObstacle(row, col)
+        sim.consumeObstacle(slotId, row, col)
         broadcast(EatObstacleResult(slotId, row, col))
         return true
     }
@@ -1368,7 +1359,7 @@ class BattleSession(
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
         val state = slotStates.getOrNull(slotId) ?: return
         if (!state.hasSeat || !state.isAlive) return
-        world.setRiding(slotId, riding = false)
+        sim.setRiding(slotId, riding = false)
         state.isTrapped = true
         state.trappedUntilMs = nowMs + BotBattleRunner.TRAPPED_TIMEOUT_MS
     }
@@ -1379,8 +1370,8 @@ class BattleSession(
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
         val state = slotStates.getOrNull(slotId) ?: return
         if (!state.hasSeat || !state.isAlive) return
-        if (!world.isRiding(slotId)) return
-        world.setRiding(slotId, riding = false)
+        if (!sim.isRiding(slotId)) return
+        sim.setRiding(slotId, riding = false)
         if (posX >= 0 && posY >= 0) {
             dismountBomber(slotId, posX, posY)
         }
@@ -1601,7 +1592,7 @@ class BattleSession(
         val now = nowMs()
         val drops = targets.map { (row, col) ->
             val seq = allocateDynamicItemSeq()
-            world.addGroundItem(itemSeq = seq, row = row, col = col, itemType = itemId, nowMs = now)
+            sim.board.addGroundItem(itemSeq = seq, row = row, col = col, itemType = itemId, nowMs = now)
             ItemDropEntry(itemSeq = seq, row = row, col = col)
         }
         broadcast(

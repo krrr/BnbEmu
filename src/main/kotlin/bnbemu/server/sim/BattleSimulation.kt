@@ -680,6 +680,40 @@ class BattleSimulation(
     // 权威状态操作接口（供内部逻辑与在线协议适配器共用）
     // ========================================================================
 
+    fun onBoxDestroyed(row: Int, col: Int) {
+        board.onBoxDestroyed(row, col)
+        invalidateDangerCache()
+    }
+
+    fun onBoxMoved(fromRow: Int, fromCol: Int, toRow: Int, toCol: Int) {
+        board.onBoxMoved(fromRow, fromCol, toRow, toCol)
+        invalidateDangerCache()
+    }
+
+    fun onDrill(
+        row: Int,
+        col: Int,
+        nowMs: Long = this.nowMs,
+        ownerSlotId: Int = -1,
+        sink: BattleEventSink? = null,
+    ) {
+        board.onDrill(row, col, nowMs, sink, ownerSlotId)
+        invalidateDangerCache()
+    }
+
+    fun explodeAt(
+        centerRow: Int,
+        centerCol: Int,
+        power: Int,
+        nowMs: Long = this.nowMs,
+        ownerSlotId: Int = -1,
+        sink: BattleEventSink? = null,
+    ): Int {
+        val count = board.explodeAt(centerRow, centerCol, power, nowMs, ownerSlotId, sink)
+        invalidateDangerCache()
+        return count
+    }
+
     fun syncExternalPose(slotId: Int, posX: Int, posY: Int, action: Int) {
         val s = slots.getOrNull(slotId) ?: return
         s.posX = posX

@@ -205,7 +205,7 @@ class BotWorldInteractionTest {
         battle.onIntroFinished()
 
         // 墙左侧 2 格处引爆威力 5 的水泡：无墙时必中，有墙时必须被挡住
-        battle.world.onBombExploded(centerRow = row, centerCol = bombCol, power = 5, nowMs = t0 + 30L)
+        battle.sim.explodeAt(centerRow = row, centerCol = bombCol, power = 5, nowMs = t0 + 30L)
         runner.tick(nowMs = t0 + 60L, dtMs = 30L)
 
         val botState = battle.slotState(botSlot)!!
@@ -245,14 +245,14 @@ class BotWorldInteractionTest {
         battle.stopSimulation()
 
         // 在 Bot 右侧一格放置一颗药水道具 (itemType = 1 -> Item/ItemFire, power +1)
-        battle.world.addGroundItem(
+        battle.sim.board.addGroundItem(
             itemSeq = 601,
             row = openPair.row,
             col = openPair.col + 1,
             itemType = 1,
             nowMs = 1_000L,
         )
-        val powerBefore = battle.world.stats(botSlot).bombPower
+        val powerBefore = battle.sim.slot(botSlot)!!.stats.bombPower
 
         val runner = BotBattleRunner(
             battle = battle,
@@ -268,8 +268,8 @@ class BotWorldInteractionTest {
 
         repeat(10) { i -> runner.tick(nowMs = t0 + (i + 1) * 30L, dtMs = 30L) }
 
-        assertEquals(powerBefore + 1, battle.world.stats(botSlot).bombPower, "Bot 吃到药水后威力应 +1")
-        assertNull(battle.world.groundItemAt(openPair.row, openPair.col + 1), "道具被吃掉后应从世界模型移除")
+        assertEquals(powerBefore + 1, battle.sim.slot(botSlot)!!.stats.bombPower, "Bot 吃到药水后威力应 +1")
+        assertEquals(-1, battle.sim.board.itemSeqAt(openPair.row, openPair.col + 1), "道具被吃掉后应从世界模型移除")
         val eatPkts = drainPackets().filter { it.first == 143 }
         assertEquals(1, eatPkts.size, "Bot 拾取道具必须广播 S→C op 143 EatItemResult")
         val buf = eatPkts.single().second

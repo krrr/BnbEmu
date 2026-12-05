@@ -28,7 +28,7 @@ data class BomberBaseStats(
     }
 }
 
-/** 局内地面道具逻辑分类，供 [bnbemu.server.BattleWorldState] 能力成长与 AI 价值评估复用。 */
+/** 局内地面道具逻辑分类，供 [bnbemu.server.sim.ActorBattleStats] 能力成长与 AI 价值评估复用。 */
 enum class BattleItemCategory {
     BOMB,
     POWER,

@@ -358,7 +358,7 @@ class NormalPvpBotTest {
         // 3) 水柱命中 Bot 所在格 -> 进入受困态并广播 op 146 state=2
         nextIntent = BotBattleIntent(move = BotMoveDirection.NONE, placeBomb = false)
         val botState = battle.slotState(botSlot)!!
-        battle.world.onBombExploded(centerRow = botState.gridX, centerCol = botState.gridY, power = 2, nowMs = t0 + 60L)
+        battle.sim.explodeAt(centerRow = botState.gridX, centerCol = botState.gridY, power = 2, nowMs = t0 + 60L)
         runner.tick(nowMs = t0 + 90L, dtMs = 30L)
         assertTrue(botState.isTrapped)
         val trapPkts = drainPackets()
@@ -544,7 +544,7 @@ class NormalPvpBotTest {
             Encode2(0xFFFF)
         }
         with(DestroyBoxReq) { destroyReq.handle(cs) }
-        assertTrue(battle.world.isWalkable(wallRow, wallCol), "op 126 消块后应清除障碍标志")
+        assertTrue(battle.sim.board.isWalkable(wallRow, wallCol), "op 126 消块后应清除障碍标志")
 
         runner.tick(nowMs = t0 + 360L, dtMs = 30L)
         assertTrue(state.posX > openCell.toBomberPixel().first, "障碍清除后 Bot 应能向右穿行")

@@ -17,8 +17,7 @@
 │ 房间与对局编排层 —— 每房间单线程 Actor (server/)                          │
 │   Room(executor: EventLoop) ──► BattleSession                           │
 │                                   ├── MonsterBattleController           │
-│                                   ├── BotBattleRunner (在线 Bot 适配壳)  │
-│                                   └── BattleWorldState (世界模型门面)    │
+│                                   └── BotBattleRunner (在线 Bot 适配壳)  │
 └───────────────────────────────┬─────────────────────────────────────────┘
                                 │ 共享同一实例
 ┌───────────────────────────────▼─────────────────────────────────────────┐
@@ -53,7 +52,7 @@
   * `room.post { ... }`：若 `executor.inEventLoop()` 为 `true` 直接同步执行（零排队开销），否则 `executor.execute(...)` 异步入队。UDP 入口（`BattleUdpBridge`、`HandlerRouterUDP`）均走 `room.post`。
   * `assertInEventLoop()`：在 `Room`（`startGame` / `backToRoom` / `destroy` / `addServerBot` / `removeServerBot`）、`BattleSession`（`start` / `onTick` / `onBomberDie` / `addBomb` / `onBombHit` / `destroy` 等）与 `MonsterBattleController` 关键入口执行 `check(executor.inEventLoop())`，第一时间暴露跨线程违规。
 * **房间/战斗层 0 细粒度锁**：
-  * `Room`、`Slot`、`BattleSession`、`MonsterBattleController`、`BattleWorldState`、`BotBattleRunner` 内部**不使用 `synchronized`、`ConcurrentHashMap` 或 `@Volatile`**，所有容器均为普通 `HashMap` / `HashSet` / 数组。
+  * `Room`、`Slot`、`BattleSession`、`MonsterBattleController`、`BotBattleRunner` 内部**不使用 `synchronized`、`ConcurrentHashMap` 或 `@Volatile`**，所有容器均为普通 `HashMap` / `HashSet` / 数组。
 * **明确保留同步的外部边界**（不属于单房间内部状态）：
   * 持久化与玩家档案：`PlayerService`、`SqlitePlayerRepository`、`InMemoryPlayerRepository`；
   * 全局只读/懒加载缓存与注册表：`ItemDefCatalog`、`MapItemGenerator.defaultPoolCache`、`BotBrainRegistry`、`ServerConfig`；
@@ -88,12 +87,7 @@
   * **零分配只读视图**：`SimObservationView` 实现 `BattleObservationView`，直接透读原语数组，供在线 Bot、进化评测、RL 编码器共享；
   * **零装箱副作用输出**：通过 `BattleEventSink` 回调通知移动/放泡/爆炸/拾取/受困/救援/死亡事件——无头模式传 `null` 或 `SimMetricsSink` 零额外开销，在线模式由 `BotBattleRunner` 转为协议广播。
 
-### 3.3 `BattleWorldState`（在线世界门面）
-* 挂载在 `BattleSession` 时通过 `BattleWorldState.wrapping(sim)` 直接共享 `sim.board` 与 `sim.slots[i].stats`；
-* 修改地形（炸箱、推箱、电钻、爆炸）时同步触发 `sim.invalidateDangerCache()`；
-* 在独立世界模型单测中也可不依赖 `BattleSession` 单独构造。
-
-### 3.4 地图与道具确定性生成
+### 3.3 地图与道具确定性生成
 * `MapCatalog` 从 `resource/` 解析地图模板（`MapTemplate`：尺寸、初始格子、出生点、`MonsterStageSpec`）；
 * `MapItemGenerator` 按 `(template, randomSeed, channelGrade, isPracticeMode, activePlayerCount)` 确定性预计算全图箱内隐藏道具与初始地面道具（`PrecomputedMapItems`），确保服务端对道具类型的认知与客户端一致。
 

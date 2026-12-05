@@ -18,7 +18,6 @@ import bnbemu.packet.battle.BOMBER_STATE_DISMOUNT
 import bnbemu.packet.battle.BOMBER_STATE_TRAPPED
 import bnbemu.packet.lobby.SESSION_TYPE_NORMAL
 import bnbemu.repository.InMemoryPlayerRepository
-import bnbemu.server.BattleWorldState
 import bnbemu.server.Room
 import bnbemu.server.bot.BattleObservationView
 import bnbemu.server.bot.BotBattleIntent
@@ -240,18 +239,17 @@ class BotRideActionTest {
     // ------------------------------------------------------------------
 
     @Test
-    fun `真人拾取路径经 BattleWorldState 同样置骑乘态`() {
+    fun `真人拾取路径经 BattleSimulation 同样置骑乘态`() {
         val sim = newSim()
-        val world = BattleWorldState.wrapping(sim)
-        assertFalse(world.isRiding(0))
+        assertFalse(sim.isRiding(0))
 
-        world.applyItemToSlot(0, 36)
-        assertTrue(world.isRiding(0), "C→S op 110 路径也必须同步骑乘态")
-        assertEquals(36, world.vehicleItemType(0))
+        sim.applyItemToSlot(0, 36)
+        assertTrue(sim.isRiding(0), "C→S op 110 路径也必须同步骑乘态")
+        assertEquals(36, sim.vehicleItemType(0))
 
-        world.setRiding(0, riding = false)
-        assertFalse(world.isRiding(0))
-        assertEquals(-1, world.vehicleItemType(0))
+        sim.setRiding(0, riding = false)
+        assertFalse(sim.isRiding(0))
+        assertEquals(-1, sim.vehicleItemType(0))
     }
 
     @Test
@@ -429,7 +427,7 @@ class BotRideActionTest {
             battle.stopSimulation()
 
             // 在 Bot 右侧一格放置坦克载具 (itemType = 36)
-            battle.world.addGroundItem(
+            battle.sim.board.addGroundItem(
                 itemSeq = 701,
                 row = openPair.first,
                 col = openPair.second + 1,
@@ -456,7 +454,7 @@ class BotRideActionTest {
 
             // 2) 走过 (openPair.first, openPair.second + 1) 捡起坦克 -> op 143 下发且后续 UDP Move 切为 4..11
             repeat(10) { i -> runner.tick(nowMs = t0 + (i + 2) * 30L, dtMs = 30L) }
-            assertTrue(battle.world.isRiding(botSlot), "在线 Bot 踩到坦克后必须置为骑乘态")
+            assertTrue(battle.sim.isRiding(botSlot), "在线 Bot 踩到坦克后必须置为骑乘态")
             assertEquals(6, sentActions.last(), "骑乘向右移动 UDP action 必须为 4+2=6")
 
             // 停步待机 -> action 10 (8+2)
@@ -468,9 +466,9 @@ class BotRideActionTest {
 
             // 3) Bot 踩火 -> 广播 op 146 state=1 (下马) 而非 state=2 (气泡)，并恢复步行 action 14 (12+2)
             val botState = battle.slotState(botSlot)!!
-            battle.world.onBombExploded(centerRow = botState.gridX, centerCol = botState.gridY, power = 1, nowMs = t0 + 430L)
+            battle.sim.explodeAt(centerRow = botState.gridX, centerCol = botState.gridY, power = 1, nowMs = t0 + 430L)
             runner.tick(nowMs = t0 + 460L, dtMs = 30L)
-            assertFalse(battle.world.isRiding(botSlot))
+            assertFalse(battle.sim.isRiding(botSlot))
             assertFalse(botState.isTrapped)
             assertEquals(14, sentActions.last(), "脱骑后待机动作应回到 14")
 
@@ -490,8 +488,8 @@ class BotRideActionTest {
             assertTrue(outPkts.none { it.first == 146 && (it.second.getUnsignedByte(0).toInt() ushr 4) == BOMBER_STATE_TRAPPED })
 
             // 4) 真人骑乘后上报 C→S op 112 action=0x10 -> 同步下马并广播 op 146 state=1
-            battle.world.applyItemToSlot(0, 36)
-            assertTrue(battle.world.isRiding(0))
+            battle.sim.applyItemToSlot(0, 36)
+            assertTrue(battle.sim.isRiding(0))
             val actionReq = Unpooled.buffer().also {
                 SendPacketBase(it).apply {
                     Encode1(0x10 or 0)
@@ -500,7 +498,7 @@ class BotRideActionTest {
                 }
             }
             with(BomberActionReq) { actionReq.handle(cs) }
-            assertFalse(battle.world.isRiding(0), "收到 op 112 action=0x10 后真人槽应退出骑乘态")
+            assertFalse(battle.sim.isRiding(0), "收到 op 112 action=0x10 后真人槽应退出骑乘态")
         } finally {
             Room.leave()
             PlayerService.repository = InMemoryPlayerRepository()

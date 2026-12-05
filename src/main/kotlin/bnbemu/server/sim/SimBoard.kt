@@ -9,7 +9,7 @@ import bnbemu.server.PrecomputedMapItems
 import kotlin.collections.iterator
 
 /**
- * 零锁、全原语数组实现的权威棋盘状态（供 [BattleSimulation] 与 [BattleWorldState] 共用）：
+ * 零锁、全原语数组实现的权威棋盘状态（由 [BattleSimulation] 持有）：
  * - 地形、火焰窗口、地面道具、地面陷阱全部使用定长扁平数组，所有空间查询均为 O(1) 无装箱；
  * - 火焰过期判定直接对比 `nowMs <= flameExpireAt[idx]`，无需 `HashMap` 与 `pruneExpiredFlames` 扫描；
  * - 火焰传播与连锁危险时间图全部复用预分配缓冲区，单帧零堆分配。
