@@ -1342,7 +1342,7 @@ class BattleSession(
         if (!state.hasSeat || !state.isAlive) return
         sim.setRiding(slotId, riding = false)
         state.isTrapped = true
-        state.trappedUntilMs = nowMs + BotBattleRunner.TRAPPED_TIMEOUT_MS
+        state.trappedUntilMs = nowMs + sim.config.trappedTimeoutMs
     }
 
     /** 同步真人骑乘受击下马（C→S op 112 `action = 0x10`，CA.exe `0x0054BE12 -> sub_460A4A`）。 */

@@ -169,7 +169,7 @@ class BattleSessionLifecycleTest {
 
         battle.onHumanTrappedReport(slotId = 0, nowMs = 2_000L)
         assertTrue(sim0.isTrapped)
-        assertEquals(7_000L, sim0.trappedUntilMs)
+        assertEquals(2_000L + battle.sim.config.trappedTimeoutMs, sim0.trappedUntilMs)
 
         battle.onHumanRescuedReport(slotId = 0)
         assertFalse(sim0.isTrapped)

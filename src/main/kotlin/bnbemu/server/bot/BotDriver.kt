@@ -226,11 +226,10 @@ class BotBattleRunner(
     }
 
     companion object {
-        const val CELL_PX = SimConfig.CELL_PX
         /** 开局锁定兜底超时（毫秒）：正常对局由客户端 C→S op 172 (BomberActionAckReq) 精确解锁。 */
         const val DEFAULT_INTRO_FALLBACK_TIMEOUT_MS = 5_000L
-        /** 被困超时自动阵亡时长（毫秒）。 */
-        const val TRAPPED_TIMEOUT_MS = 5_000L
+        /** 被困超时自动阵亡时长（毫秒），与 [SimConfig.DEFAULT_TRAPPED_TIMEOUT_MS] 同源。 */
+        const val TRAPPED_TIMEOUT_MS = SimConfig.DEFAULT_TRAPPED_TIMEOUT_MS
 
         private const val UDP_KEEPALIVE_INTERVAL_MS = 800L
     }

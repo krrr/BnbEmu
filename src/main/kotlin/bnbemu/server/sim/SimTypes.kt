@@ -17,8 +17,12 @@ data class SimConfig(
     val bombFuseMs: Long = 2_800L,
     /** 水柱伤害持续窗口（ms，对齐客户端 Fire00 19 帧 ≈ 570ms）。 */
     val flameWindowMs: Long = 570L,
-    /** 角色被水泡困住后超时自动阵亡时长（ms）。 */
-    val trappedTimeoutMs: Long = 5_000L,
+    /**
+     * 角色被水泡困住后超时自动阵亡时长（ms）。
+     * 对齐 CA.exe `m_goBubble.counter`：30ms/帧（`sub_55ADDD`），`counter > 150` 开始变白（`sub_45CF30`），
+     * `counter >= 200` 爆泡死亡（`sub_54E4EC`，叠加 `"Bomb/Bubble"` 起手动画帧约 6.5~7.0s）。
+     */
+    val trappedTimeoutMs: Long = DEFAULT_TRAPPED_TIMEOUT_MS,
     /** 骑乘受击下马后的短暂无敌时长（ms，对齐 CA.exe `m_nShipRideCount = -50` 帧 × 30ms）。 */
     val dismountInvulnMs: Long = 1_500L,
     /** 同一槽位两次放泡的最小冷却间隔（ms）。 */
@@ -36,6 +40,7 @@ data class SimConfig(
 ) {
     companion object {
         const val DEFAULT_TICK_MS = 33L
+        const val DEFAULT_TRAPPED_TIMEOUT_MS = 7_000L
         const val CELL_PX = 40
         const val DEFAULT_BOARD_COLS = 15
         const val DEFAULT_BOARD_ROWS = 13

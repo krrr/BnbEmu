@@ -770,4 +770,48 @@ class NormalPvpBotTest {
         runner.tick(nowMs = t0 + 33L, dtMs = 33L)
         assertEquals(BotMoveDirection.DOWN.moveAction, sentActions.single(), "向下贴边滑移时 UDP action 必须报 DOWN(23) 而非 RIGHT(22)")
     }
+
+    @Test
+    fun `trapped ServerBot stays alive past 5s for bubble whitening and dies at 7s timeout`() {
+        val room = createNormalPvpRoom("Trapped Timeout Test")
+        val botSlot = room.addServerBot(color = 3)!!
+        drainPackets()
+
+        val battle = room.startGame(loadedMapId = 176)
+        battle.stopSimulation()
+
+        val runner = BotBattleRunner(
+            battle = battle,
+            mapId = 176,
+            spawnPixels = emptyMap(),
+            sendProbe = {},
+            sendMove = { _, _, _, _, _, _ -> },
+        )
+        battle.botRunner = runner
+        val t0 = 10_000L
+        runner.init(t0)
+        battle.onIntroFinished()
+
+        val botState = battle.slotState(botSlot)!!
+        battle.sim.explodeAt(centerRow = botState.gridX, centerCol = botState.gridY, power = 2, nowMs = t0 + 30L)
+        runner.tick(nowMs = t0 + 60L, dtMs = 30L)
+        assertTrue(botState.isTrapped)
+        assertEquals(t0 + 60L + BotBattleRunner.TRAPPED_TIMEOUT_MS, botState.trappedUntilMs)
+        drainPackets()
+
+        // 5s..6.9s 期间仍在泡泡中（对应客户端 m_goBubble.counter 151..200 逐渐变白阶段），不得提前处死
+        runner.tick(nowMs = t0 + 60L + 5_000L, dtMs = 30L)
+        assertTrue(botState.isAlive, "5s 时客户端刚进入泡泡变白阶段，服务端不得提前处死")
+        assertTrue(botState.isTrapped)
+
+        runner.tick(nowMs = t0 + 60L + BotBattleRunner.TRAPPED_TIMEOUT_MS - 1L, dtMs = 30L)
+        assertTrue(botState.isAlive, "7s 超时前 1ms 仍应存活")
+
+        // 到达 7000ms 超时 -> 服务端广播 op 159 + op 146 state=5 处死 Bot
+        runner.tick(nowMs = t0 + 60L + BotBattleRunner.TRAPPED_TIMEOUT_MS, dtMs = 30L)
+        assertEquals(SlotMatchState.DEAD, botState.matchState)
+        assertFalse(botState.isTrapped)
+        val ops = drainPackets().map { it.first }
+        assertTrue(159 in ops && 146 in ops, "受困超时后必须广播 BomberDie(159) 与 BomberDeathList(146): $ops")
+    }
 }
