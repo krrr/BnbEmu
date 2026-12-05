@@ -2,7 +2,7 @@ package bnbemu.netty
 
 import bnbemu.handler.battle.BombKickThrowReq
 import bnbemu.handler.battle.BomberActionReq
-import bnbemu.handler.battle.BoxItemSpawnReport
+import bnbemu.handler.battle.BomberEventReportReq
 import bnbemu.handler.battle.DrillReq
 import bnbemu.handler.battle.BombHitReq
 import bnbemu.handler.battle.PushMovableBoxReq
@@ -92,7 +92,7 @@ class BattleSessionLifecycleTest {
 
         // 7. op 154 action=5 死亡
         val dieBuf = Unpooled.wrappedBuffer("A5 69 A5 6C".toBA())
-        with(BoxItemSpawnReport) { dieBuf.handle(cs) }
+        with(BomberEventReportReq) { dieBuf.handle(cs) }
         assertEquals(0, dieBuf.readableBytes())
 
         assertTrue(ch.outboundMessages().isEmpty(), "非战斗期不得下发任何局内包")

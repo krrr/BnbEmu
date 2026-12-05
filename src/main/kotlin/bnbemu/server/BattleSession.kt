@@ -1363,12 +1363,12 @@ class BattleSession(
         state.trappedUntilMs = 0L
     }
 
-    /** 真人使用自救针脱困（C→S op 154 `action = 0`）：清状态并广播 S→C op 146 state=12。 */
+    /** 真人使用自救针脱困（C→S op 112 `action = 0x00` 且道具为自救针）：清受困态并广播 S→C op 146 state=12。 */
     fun onHumanSelfNeedle(slotId: Int) {
         assertInEventLoop()
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
         val state = slotStates.getOrNull(slotId) ?: return
-        if (!state.hasSeat || !state.isAlive) return
+        if (!state.hasSeat || !state.isAlive || !state.isTrapped) return
         state.isTrapped = false
         state.trappedUntilMs = 0L
         freeBomber(slotId)

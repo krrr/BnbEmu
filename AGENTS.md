@@ -103,7 +103,7 @@
   发 C→S op 18（文字 "asf"，令牌化 `D6 08 3C`），断言服务端能正确解码出明文 "asf"
   且不误判队伍聊天（chatType=1）。⚠️ 不校验 S→C 显示，该 opcode 尚未确定（见上文）。
 - `tools/test_bomber_die.py`：对局中角色死亡与局内操作包回归（启动模拟器后跑）。模拟客户端在对局中发送
-  C→S op 112 (BomberActionReq) 与 C→S op 154 (BoxItemSpawnReport action=5 角色死亡)，断言服务端不越界、
+  C→S op 112 (BomberActionReq) 与 C→S op 154 (BomberEventReportReq action=5 角色死亡)，断言服务端不越界、
   成功广播 S→C op 159 (BomberDie)、S→C op 169 (InitGameResult) 与 S→C op 150 (GameResult) 结算对局并弹出结算画面。
 - `tools/test_game_win.py`：**「杀光全部敌人 → 对局结束」回归**（启动模拟器后跑）。默认场景走真实路径：
   连发 C→S op 112 action=0x60（实测样本 `3A A5 39 A7 6E`），断言 ~1.5s 后下发 169/150、op 150 winnerTeam=0、

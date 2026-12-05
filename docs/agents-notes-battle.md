@@ -79,12 +79,12 @@
          回归测试 `ThrowDartReqTest` / `BombHitReqTest` / `DartDetonationTest`。
 - **局内炸箱子、爆出道具与拾取道具/障碍物闭环**：
     1. **炸毁可破坏方块上报（C→S op 126 DestroyBoxReq，`0x0054CE36`）**：水泡爆炸在 `0x00476F31` / `0x0047739B` 本地消除方块并生成隐藏道具（`0x00471F4B`）后，发送 5B `E1(gridX) E1(gridY) E1(slotId) E2(nextBoxState)`。服务端 `DestroyBoxReq.kt` 消费即可。
-    2. **水泡炸出地面道具列表与角色状态上报（C→S op 154 BoxItemSpawnReport，`0x0053DD08` / `0x0046DB1D`）**：
+    2. **水泡炸出地面道具列表与角色状态上报（C→S op 154 BomberEventReportReq，`0x0053DD08` / `0x0046DB1D`）**：
         - `action = 5`（`0x0046DB1D`，`CGOGameBomber::OnDie`，4B `E2(slotId) E2(5)`）：角色死亡上报。服务端必须广播 **S→C op 159 BomberDie(slotId)**（`0x0054C378`）触发客户端播放死亡动画与淘汰；若玩家阵亡（slot 0），须依序广播 **S→C op 169 InitGameResult**（创建 `CGameResultDocument` 与结算 UI）+ **S→C op 150 GameResult**（填充结算金币经验与结果，触发结算弹窗 `0x00558EE1`）。缺少 169/150 不弹结算窗。
         - `action = 4`（`0x0053DDD1`，变长）：`0x00565E9F` 爆炸结算末尾调用，发送 `E2(0) E2(4) E2(slotId) E2(count) + count * [E2(itemSeq) E2(gridY) E2(gridX) E1(flag)]`。
         - `action = 2 / 3`（`0x0046D986` / `0x0046D9F8`，4B `E2(slotId) E2(2/3)`）：角色受困/被救状态变更。
         - `action = 1`（`0x0046D5C3` / `0x0053DD81`，8B `E2(slotId) E2(1) E4(token)`）：实体/炸弹 token 同步。
-        - `action = 0`（`0x00461399`，8B `E2(slotId) E2(0) E2(arg1) E2(arg2)`）：角色使用自救针等道具脱困。
+        - `action = 0`（`0x0046133A C2S_Op154_Action0`，8B `E2(slotId) E2(0) E2(prevItemId) E2(prevCount)`）：拾取 `ItemAttr.d2 != 0` 的主动道具（飞镖/针/盾等）覆盖快捷栏时，上报槽位内原有的旧道具 ID 与剩余数量（空槽时 `prevItemId=0xFFFF, prevCount=0`），**并非使用自救针**。
         - ⚠️ 绝不可在收到 op 154 时未匹配 action 就盲目读取额外字节或无条件广播死人，否则炸箱子会误杀玩家、角色死亡时会因越界断线。
     3. **拾取地面道具（C→S op 110 EatItemReq → S→C op 143 EatItemResult）**：玩家或 AI 踩到道具时由 `CGameMsgCache::0x0053922F -> 0x00539B63` 发送 **C→S op 110**（20B = `E1(slotId) E1(gridX) E1(gridY) E2(itemSeq) E1(itemType) E4(0)×3 DecodeStr("")`；原 TW_5 误配为 144）。服务端必须广播 **S→C op 143 EatItemResult**（`0x0055A64B -> 0x0054BE87`，原 TW_5 误配为 358）：`E1(slotId) E1(gridX) E1(gridY) E2(itemSeq) E1(itemType) + [14B 金币袋扩展字段 E1(1) E1(0) E4(10) E4(0) E4(0)]`，客户端收到后通过 `0x00539313` 移出待确认队列并调用 `CBomber::OnEatItem (+0x180)` 销毁地面道具、生效属性加成。
     4. **踩地面障碍物（C→S op 111 EatObstacleReq → S→C op 144 EatObstacleResult）**：踩到地面陷阱/障碍物时由 `0x00539C38` 发送 **C→S op 111**（3B = `E1(slotId) E1(gridX) E1(gridY)`），服务端回显 **S→C op 144 EatObstacleResult**（`0x0054A684`，3B 同构）触发障碍物效果并移除障碍物。
@@ -134,14 +134,11 @@
        （队列项 +28 = 0x40 / +24 = 0x80 / +32 = 0x20 即发射泡扩展）。⚠️ 服务端 `SetBomberEventReq`
        只认 0x20，0x40 也照常挂 2.8s 引信 → **遥控泡会自己提前炸**，要做到"手动引爆"必须按 flag 挂起倒计时。
     5. 另外每条道具**用成功后**都会补一包 C→S op 112 `action=0x00`（`0x00461479` 尾部：
-       `E1(slot) E2(x) E2(y) E1(用掉数量) E1(itemId) E1(剩余)`）—— 这是"背包扣减"的唯一上报点，目前忽略。
-    6. 剩下两个发包的 action 都**没有接线**（多人同步会失效）：
-       · **action 45 情侣针**（`ItemCpNiddle`）→ `0x46271B` 发 **C→S op 112 `action=0xB0`**
-         （`E1(slot|0xB0) E2(目标x) E2(目标y) E1(目标槽位) E2(itemSeq)`）：救队友脱困。
-         `BomberActionReq` 无 0xB0 分支 → 被救方**永远出不来**，应映射到 `BattleSession.freeBomber(目标槽, saver=自己)`
-         （S→C op 146 state=3）。
-       · **action 46 系列针** → 本地脱困后发 **C→S op 154 action=0**（`0x0046133A C2S_Op154_Action0`，
-         `E2(slot) E2(0) E2(上次itemId) E2(上次数量)`）：`BoxItemSpawnReport` 只消费不广播 → 其他端看不到脱困。
+       `E1(slot) E2(x) E2(y) E1(用掉数量) E1(itemId) E1(剩余) [E4(bagItemSeq)]`）—— 这是"背包/快捷栏扣减"的唯一上报点；其中 `action 23/46`（自救针）已映射至 `BattleSession.onHumanSelfNeedle(slotId)`（受困时清状态并广播 `op 146 state=12`）。
+    6. **action 45 情侣针**（`ItemCpNiddle`）→ `0x46271B` 发 **C→S op 112 `action=0xB0`**
+       （`E1(slot|0xB0) E2(目标x) E2(目标y) E1(目标槽位) E2(itemSeq)`）：救队友脱困。
+       已映射到 `BattleSession.rescueBotSlot` / `freeBomber(目标槽, saver=自己)`（S→C op 146 state=3）。
+       ⚠️ `op 154 action=0`（`0x0046133A C2S_Op154_Action0`）是拾取 `d2 != 0` 主动道具入槽时上报旧槽位道具（`E2(slot) E2(0) E2(prevItemId) E2(prevCount)`）
     7. 其余 32 个 action **纯本地、无发包点**（属性类 1 / 骑乘类 2 / 障碍放置 11 的 `vtable+292` /
        修理 12 / 盾 29 / 传感器 30 / 氮气 31 / 燃料 32 / 空心泡 33 / 饼干 34 / 刺猬 41·42 /
        人参 48 / 奖励与金币 90..100 等），服务端不需要任何处理 —— 唯一例外是 **action 47 救援币 / 49 复活券**

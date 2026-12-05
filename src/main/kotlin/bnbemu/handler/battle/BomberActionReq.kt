@@ -1,5 +1,6 @@
 package bnbemu.handler.battle
 
+import bnbemu.data.BattleAttrCatalog
 import bnbemu.utils.debugMode
 import bnbemu.netty.Decode1
 import bnbemu.netty.Decode2
@@ -54,6 +55,19 @@ val BomberActionReq = PKTHandler { c ->
     }
 
     when (action) {
+        // 主动道具消耗上报 (CA.exe 0x00461479):
+        // E1(slot|0x00) E2(x) E2(y) E1(pocketUsed) E1(itemType) E1(bagUsed) [E4(bagItemSeq) if bagUsed > 0]
+        0x00 -> if (readableBytes() >= 3) {
+            val pocketUsed = Decode1
+            val itemType = Decode1
+            val bagUsed = Decode1
+            val spec = BattleAttrCatalog.itemSpec(itemType)
+            if (spec != null && (spec.action == 23 || spec.action == 46) && (pocketUsed > 0 || bagUsed > 0)) {
+                Room.current?.battle?.onHumanSelfNeedle(slotId)
+            }
+            if (debugMode) Logger.debug("[op112] slot=$slotId action=0x00 itemType=$itemType pocketUsed=$pocketUsed bagUsed=$bagUsed")
+        }
+
         // "只剩一支队伍" 上报 → 结算。slotId 是存活方, 决定玩家胜还是 AI 胜。
         // 客户端每帧重发, BattleSession 内部用 gameOverSent 去重。
         0x60 -> Room.current?.battle?.onLastTeamStanding(slotId)

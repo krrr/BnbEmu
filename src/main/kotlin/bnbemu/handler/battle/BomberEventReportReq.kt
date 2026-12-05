@@ -8,7 +8,7 @@ import bnbemu.netty.PKTHandler
 import bnbemu.server.Room
 import org.tinylog.kotlin.Logger
 
-// C→S BoxItemSpawnReport (EN op 154 / 0x9A)
+// C→S (op 154 / 0x9A)
 // 逆向定位:
 //   CA.exe 0x0053DD81 / 0x0053DDD1 / 0x00461399 / 0x0046D5C3 / 0x0046D986 / 0x0046D9F8 / 0x0046DB1D
 //   客户端在多种状态下复用 op 154 进行事件/状态上报:
@@ -21,9 +21,9 @@ import org.tinylog.kotlin.Logger
 //      Decode2(slotId) + Decode2(action = 1) + Decode4(token)
 //   4. action = 2 / 3 (0x0046D986 / 0x0046D9F8): 角色受困(水泡中)/被救状态变更 (4 字节)
 //      Decode2(slotId) + Decode2(action = 2/3)
-//   5. action = 0 (0x00461399): 角色使用道具脱困 (如自救针 Item/Niddle, 8 字节)
-//      Decode2(slotId) + Decode2(action = 0) + Decode2(arg1) + Decode2(arg2)
-val BoxItemSpawnReport = PKTHandler { c ->
+//   5. action = 0 (0x0046133A C2S_Op154_Action0): 拾取主动道具放入快捷栏时，上报槽位内原有的旧道具 (8 字节)
+//      Decode2(slotId) + Decode2(action = 0) + Decode2(prevItemId, 空为 0xFFFF) + Decode2(prevCount)
+val BomberEventReportReq = PKTHandler { c ->
     if (readableBytes() < 4) {
         skipBytes(readableBytes())
         return@PKTHandler
@@ -73,10 +73,11 @@ val BoxItemSpawnReport = PKTHandler { c ->
             Room.current?.battle?.onHumanRescuedReport(first)
         }
         0 -> {
-            val arg1 = Decode2
-            val arg2 = Decode2
-            // 真人使用自救针脱困：清状态并广播 S→C op 146 state=12
-            Room.current?.battle?.onHumanSelfNeedle(first)
+            val prevItemId = Decode2
+            val prevCount = Decode2
+            // 0x0046133A: 客户端拾取主动道具 (ItemAttr.d2 != 0，如飞镖/针/盾) 覆盖快捷栏时，
+            // 上报槽位里原本持有的旧道具 ID 与剩余数量（空槽时 prevItemId=0xFFFF, prevCount=0）。
+            if (debugMode) Logger.debug("[op154] slot=$first action=0 prevItem=$prevItemId prevCount=$prevCount")
         }
         else -> {
             // 防御式读取剩余字节，防止未预期的变体引发 IndexOutOfBoundsException 导致断线

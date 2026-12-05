@@ -1,11 +1,12 @@
 package bnbemu.bot
 
+import bnbemu.data.BattleAttrCatalog
 import bnbemu.data.MapCatalog
 import bnbemu.data.MapCell
 import bnbemu.data.TileKind
 import bnbemu.domain.PlayerProfile
 import bnbemu.handler.battle.BomberActionReq
-import bnbemu.handler.battle.BoxItemSpawnReport
+import bnbemu.handler.battle.BomberEventReportReq
 import bnbemu.handler.lobby.CreateSessionReq
 import bnbemu.netty.ClientSocket
 import bnbemu.netty.Decode1
@@ -320,7 +321,7 @@ class BotWorldInteractionTest {
         battleA.onIntroFinished()
 
         // 模拟客户端上报真人受困 (op 154 action=2)
-        with(BoxItemSpawnReport) {
+        with(BomberEventReportReq) {
             encodeReq { Encode2(0); Encode2(2) }.handle(cs)
         }
         assertTrue(battleA.slotState(0)!!.isTrapped)
@@ -356,7 +357,7 @@ class BotWorldInteractionTest {
         runnerB.init(1_000L)
         battleB.onIntroFinished()
 
-        with(BoxItemSpawnReport) {
+        with(BomberEventReportReq) {
             encodeReq { Encode2(0); Encode2(2) }.handle(cs)
         }
         runnerB.tick(nowMs = 1_030L, dtMs = 30L)
@@ -367,7 +368,7 @@ class BotWorldInteractionTest {
     }
 
     @Test
-    fun `op154 self needle and op112 couple needle synchronize rescue packets`() {
+    fun `op154 action0 does not trigger self needle while op112 self and couple needles synchronize rescue packets`() {
         val room = createNormalPvpRoom()
         val allySlot = room.addServerBot(color = 0)!!
         room.addServerBot(color = 3)!!
@@ -376,11 +377,50 @@ class BotWorldInteractionTest {
         val battle = room.startGame(loadedMapId = 176)
         battle.stopSimulation()
 
-        // 1) 真人自救针 (op 154 action=0) -> 清受困态并广播 op 146 state=12
+        // 0) 拾取飞镖等主动道具触发 op 154 action=0（上报旧槽位）：无论是否受困，绝不能发 op 146 state=12
+        with(BomberEventReportReq) {
+            encodeReq { Encode2(0); Encode2(0); Encode2(-1); Encode2(0) }.handle(cs)
+        }
+        assertTrue(drainPackets().none { it.first == 146 }, "未受困时 op 154 action=0 绝不可广播 op 146")
+
+        // 未受困时即使直接调 onHumanSelfNeedle 或使用自救针消耗包也不广播 state=12
+        battle.onHumanSelfNeedle(0)
+        assertTrue(drainPackets().none { it.first == 146 }, "未受困时 onHumanSelfNeedle 必须拦截")
+
         battle.onHumanTrappedReport(0)
         assertTrue(battle.slotState(0)!!.isTrapped)
-        with(BoxItemSpawnReport) {
-            encodeReq { Encode2(0); Encode2(0); Encode2(46); Encode2(1) }.handle(cs)
+        with(BomberEventReportReq) {
+            encodeReq { Encode2(0); Encode2(0); Encode2(-1); Encode2(0) }.handle(cs)
+        }
+        assertTrue(battle.slotState(0)!!.isTrapped, "op 154 action=0 绝不可误清受困态")
+        assertTrue(drainPackets().none { it.first == 146 }, "受困时 op 154 action=0 也不可误发 op 146")
+
+        // 使用非针道具（如飞镖 action=21）的 op 112 action=0x00 也不触发脱困
+        val dartItemType = BattleAttrCatalog.itemSpecs.first { it.action == 21 }.itemType
+        with(BomberActionReq) {
+            encodeReq {
+                Encode1(0x00 or 0)
+                Encode2(80)
+                Encode2(119)
+                Encode1(1)
+                Encode1(dartItemType)
+                Encode1(0)
+            }.handle(cs)
+        }
+        assertTrue(battle.slotState(0)!!.isTrapped)
+        assertTrue(drainPackets().none { it.first == 146 })
+
+        // 1) 真人使用自救针 (op 112 action=0x00 + 针道具) -> 清受困态并广播 op 146 state=12
+        val needleItemType = BattleAttrCatalog.itemSpecs.first { it.action == 23 }.itemType
+        with(BomberActionReq) {
+            encodeReq {
+                Encode1(0x00 or 0)
+                Encode2(80)
+                Encode2(119)
+                Encode1(1)
+                Encode1(needleItemType)
+                Encode1(0)
+            }.handle(cs)
         }
         assertFalse(battle.slotState(0)!!.isTrapped)
         val selfNeedlePkt = drainPackets().first { it.first == 146 }.second

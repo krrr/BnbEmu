@@ -12,7 +12,7 @@ import bnbemu.data.MapItemWeightOverride
 import bnbemu.data.MapTemplate
 import bnbemu.data.TileKind
 import bnbemu.domain.PlayerProfile
-import bnbemu.handler.battle.BoxItemSpawnReport
+import bnbemu.handler.battle.BomberEventReportReq
 import bnbemu.handler.lobby.CreateSessionReq
 import bnbemu.handler.room.StartGameReq
 import bnbemu.netty.ClientSocket
@@ -411,7 +411,7 @@ class MapItemGeneratorTest {
             Encode2(firstHidden.row) // gridX = row
             Encode1(0) // flag = 0 (box)
         }
-        with(BoxItemSpawnReport) { reportReq.handle(cs) }
+        with(BomberEventReportReq) { reportReq.handle(cs) }
 
         val ground = battle.world.groundItemAt(firstHidden.row, firstHidden.col)
         assertNotNull(ground)

@@ -57,7 +57,7 @@ LucciTileHitReq: 134
 GenerateGhostReq: 151
 DestroyGhostReq: 152
 #LapFinishedReq: 154
-BoxItemSpawnReport: 154
+BomberEventReportReq: 154
 # ----- monster / stage clear (mode 14) -----
 MonsterDamageReq: 114
 MonsterFinishReq: 115
