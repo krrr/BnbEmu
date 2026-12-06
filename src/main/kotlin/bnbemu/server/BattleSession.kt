@@ -7,14 +7,14 @@ import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.server.sim.BattleEventSink
 import bnbemu.server.sim.BattleSimulation
 import bnbemu.server.sim.SimBomb
+import bnbemu.server.sim.SimBoard
 import bnbemu.server.sim.SimConfig
 import bnbemu.server.sim.SimSlotSpec
 import bnbemu.server.sim.SimSlotState
 import bnbemu.utils.debugMode
 import bnbemu.netty.ClientSocket
 import bnbemu.netty.PKT
-import bnbemu.packet.battle.AirplaneDropTarget
-import bnbemu.packet.battle.airplaneDropSourcePixel
+import bnbemu.handler.battle.AirplaneDropTarget
 import bnbemu.packet.battle.BOMBER_STATE_DISMOUNT
 import bnbemu.packet.battle.BOMBER_STATE_FREE
 import bnbemu.packet.battle.BOMBER_STATE_SAVED
@@ -23,7 +23,6 @@ import bnbemu.packet.battle.BombKickThrow
 import bnbemu.packet.battle.BomberDeathList
 import bnbemu.packet.battle.BomberDie
 import bnbemu.packet.battle.DrillResult
-import bnbemu.packet.battle.DropItemWithArc
 import bnbemu.packet.battle.DynamicItemDrop
 import bnbemu.packet.battle.EatItemResult
 import bnbemu.packet.battle.EatObstacleResult
@@ -85,16 +84,12 @@ import java.util.concurrent.TimeUnit
  * `CGameContext` 构造函数（`CA.exe 0x00536B05`）会 `malloc(0x110)` 一个 `CGOItemBird` 并用
  * `sub_5360E2` 塞进事件链 `+0x3D558`；该对象 ctor（`0x00472526`）把 `+0x104`（`+0x104/4 = 65`，
  * 即 `sub_47201F` 读的事件 id）写成 **1**。整条链里只有这一个事件，所以 op 172 的 eventId 只能是 1。
+ *
+ * ⚠️ 同一个事件对象上：`0x0047299C` 会把**第一条条目的 `dropRow`** 写进 `+54`，`CGOItemBird::Tick`
+ * 再算 `Y = 40*dropRow - 40` 作为起飞高度（抓包样本填 0 会让飞机从 Y=-40 起飞、大半截在画面外）。
+ * 因此 [onAirplaneDrop] 把条目按 `dropRow` 升序排，飞机就走最高的那个落点行。
  */
 const val AIRPLANE_EVENT_ID = 1
-
-/**
- * 飞机起飞所用的行号（op172 条目 `dropRow`）。
- *
- * 客户端 `0x00472619` 用 `Y = 40 * dropRow - 40` 作为飞机起飞纵坐标；抓包样本填 0
- * 会让飞机从 Y=-40 起飞、大半截在画面外。
- */
-const val AIRPLANE_FLY_ROW = 3
 
 const val BATTLE_CONTEXT_NORMAL = 0
 const val BATTLE_CONTEXT_SPECIAL_STAGE = 1
@@ -258,6 +253,11 @@ class BattleSession(
     initialSlots: Array<BattleSlotInit> = Array(MAX_SESSION_SLOTS) { BattleSlotInit(it) },
     private val broadcastAll: (Array<out PKT>) -> Unit = {},
     private val clientsProvider: () -> Sequence<ClientSocket> = { emptySequence() },
+    /**
+     * 房主连接（`Slot.state & FLAG_CHIEF` 那个真人槽持有的 client）。
+     * 用于主持飞机空投等。
+     */
+    private val hostClientProvider: () -> ClientSocket? = { clientsProvider().firstOrNull() },
     private val resultSlotsProvider: () -> List<GameResultSlotSnapshot>,
     private val onMatchFinished: (MatchOutcome) -> MatchSettlement? = { outcome ->
         val draw = outcome == MatchOutcome.Draw
@@ -593,37 +593,49 @@ class BattleSession(
     }
 
     /**
-     * 局内飞机空投（`C→S op 132 AirplaneDropReq` → `S→C op 172` 起飞 + 逐件 `S→C op 173` 落地）。
+     * 局内飞机空投（`C→S op 132 AirplaneDropReq` → 一包 `S→C op 172 MapEventSync`，整房广播）。
      *
      * 客户端 `CGameStage_StepTicks → sub_551626` 按 S→C op 175 下发的「首次投弹时刻 + 间隔」
-     * 自己驱动飞机（`rand()&7` 命中时调 `sub_54FFC6`），挑好落点与道具后**只发包、不在本地
-     * 生成任何东西**。所以服务端要做两件事：
-     * 1. **让飞机出现**：回一包 `S→C op 172 MapEventSync`（eventId 恒 `1`）。客户端
-     *    `0x00559FA1 → 0x00533DBE → 0x0047299C` 拿它去激活事件链里那唯一的 `CGOItemBird`
-     *    （`CGameContext` 构造时塞进去的，`+0x104` 字段在 ctor 里写死 `1`）：加载动画
-     *    `Game/AirPlane1`、播 `Wave/Game/AirPlane1`、置可见/激活。**不发这一包，飞机永远不出现**
-     *    （这也是旧实现的第二个缺口 —— 旧代码只把 op 132 当回显处理，从来没发过 172）。
-     *    载荷的两个会话字段与 op 132 前两栏是**同一对 getter**（`sub_532BC3` / `sub_687C57`），
-     *    所以直接把这个客户端自己上报的那一对学下来透传即可，服务端不必（也无法）另行推算。
-     *    ⚠️ `timeMs` 必须用 [gameClockBaseMs]（与 op 136 首栏同一份值）加上对局已进行的毫秒：
-     *    客户端 `0x00533DCC` 会做 `timeMs - CGameClock+5` 得到 CGOItemBird 的相对启动时刻
-     * 2. **让道具落地**：每件分配动态序号 `600..999` 并逐件广播 `S→C op 173 DropItemWithArc`，
-     *    含发包者本人（他本地没有任何道具实例）。落点按客户端 `sub_56133D(map, row, col, 1, 0)`
-     *    的同一口径过滤（地板 + 该格没东西），不满足就不发——不发客户端也不会报错。
+     * 自己驱动飞机（`rand()&7` 命中时调 `sub_54FFC6`），挑好落点与道具后**只发包、本地不生成
+     * 任何道具**。落物就写在 `S→C op 172` 的条目标里：每条 =
+     * `itemType + 动态序号 + row + col`，客户端 `CGOItemBird::Tick (0x004725DA)` 在飞机 X 越过
+     * `40*col` 时执行 `CGameMap_SpawnGroundItem(map, 40*col+20, 40*row-119, row, col, seq, type, 100000)`
+     * —— 也就是说**一次空投 = 一包 op 172 + N 条条目**，不再需要逐件 op 173（与真端/参考实现一致）。
      *
-     * 不去重、不限速：飞机节奏完全由客户端的时间轴 + `rand()` 决定，服务端只做转发。
+     * 客户端侧要点：
+     * - 飞机从棋盘**右上角**起飞（`X = 地图宽*40`、`Y = 40*第一条条目的 row - 40`，见 `0x0047299C`
+     *   的 `*(this+54) = 第一条条目的 row`），由右往左飞，逐条掠过落点列时抛下一件；
+     *   所以条目按 `dropRow` 升序排，让飞机走在最高的那个落点行上，观感最自然；
+     * - 落物是**客户端本地生成**的，服务端只提供「道具类型 + 序号 + 落点」；
+     * - 两个会话字段与 op 132 前两栏是**同一对 getter**（`sub_532BC3` / `sub_687C57`），
+     *   对不上整包静默丢弃。它们在房内是同一份值（context 槽号 / 会话 +0x1F4 的主题值），
+     *   所以这里整房广播，让所有玩家都看到同一架飞机与同一批落物。
      *
-     * @return 真正落地的件数（便于测试/调试）
+     * 服务端仍按客户端 `sub_56133D(map, row, col, 1, 0)` 的口径预筛落点（地板 + 该格没东西），
+     * 并为每件登记 [SimBoard]（Bot 寻道具、占格判定、拾取删除都依赖这份权威表）。
+     * ⚠️ 落地是客户端做的，服务端无法确认：万一飞机飞越该列的瞬间格子刚好被占，客户端会跳过这一件，
+     * 服务端就留了一件"幽灵道具"（预筛到这里只差飞机横掠的那几秒，概率极低；拾取路径对未知 seq 也宽容）。
+     *
+     * **只认房主连接**（`FLAG_CHIEF` 那个真人槽的 client），飞机节奏由客户端的时间轴 + `rand()` 决定，服务端只做转发。
+     *
+     * @return 真正投下去的件数（便于测试/调试）
      */
     fun onAirplaneDrop(
         client: ClientSocket,
         sessionA: Int,
-        sessionB: Int,
+        themeId: Int,
         targets: List<AirplaneDropTarget>,
     ): Int {
         assertInEventLoop()
         if (isDestroyed || gameOverSent) return 0
         if (!isActiveClient(client)) return 0
+        // 只认房主：每个真人客户端都在本地跑同一套飞机时间轴 + rand()，双人局两个客户端会各发一份
+        // op 132，都受理就会一次飞机双倍空投（真端只有一个权威来源）。
+        val host = hostClientProvider()
+        if (host !== client) {
+            Logger.debug("[BattleSession] op132 来自非房主连接, 忽略 (房主=${host?.playerId})")
+            return 0
+        }
 
         val now = nowMs()
         val accepted = targets.filter { target ->
@@ -634,43 +646,37 @@ class BattleSession(
         }
         if (accepted.isEmpty()) return 0
 
-        // 先让飞机起飞（op 172），再让道具落下（op 173）—— 客户端的事件激活会把鸟置为可见，
-        // 视/音都由它自己播；这条包只发给请求者本人（会话字段是**每客户端**的值，别家对不上会整包丢弃）。
-        client send MapEventSync(
-            sessionA = sessionA,
-            sessionB = sessionB,
-            eventId = AIRPLANE_EVENT_ID,
-            // CGameClock 的時鐘基準必須與 op 136 完全一致；客戶端 0x00533DCC 會反減回去。
-            timeMs = gameClockBaseMs + (now - matchStartTimeMs).toInt(),
-            entries = listOf(
-                MapEventEntry(
-                    // 抓包同形：itemType/itemSeq 留 0（真实落物走 op173），秒计数作为 dropCol
-                    // 超出地图宽度，正好抑制鸟自身的本地抛物生成。
-                    dropRow = AIRPLANE_FLY_ROW,
-                    dropCol = ((now - matchStartTimeMs) / 1000L).toInt(),
-                ),
-            ),
-        )
-
-        var dropped = 0
-        for (target in accepted) {
+        // 逐件分配动态序号并登记棋盘；只有登记成功的才进 op172 条目（客户端按条目落地）。
+        val entries = accepted.mapNotNull { target ->
             val seq = allocateDynamicItemSeq()
-            if (!sim.board.addGroundItem(seq, target.row, target.col, target.itemType, now)) continue
-            val (sourceX, sourceY) = airplaneDropSourcePixel(target.col)
-            broadcast(
-                DropItemWithArc(
-                    itemType = target.itemType,
-                    itemSeq = seq,
-                    sourceX = sourceX,
-                    sourceY = sourceY,
-                    row = target.row,
-                    col = target.col,
-                )
+            if (!sim.board.addGroundItem(seq, target.row, target.col, target.itemType, now)) return@mapNotNull null
+            MapEventEntry(
+                itemType = target.itemType,
+                itemSeq = seq,
+                dropRow = target.row,
+                dropCol = target.col,
             )
-            dropped++
         }
-        Logger.debug("[BattleSession] 飞机空投 $dropped 件 → S→C op172(起飞) + op173×$dropped")
-        return dropped
+        if (entries.isEmpty()) return 0
+        // 第一条条目的 row 同时是起飞高度（40*row-40），升序排让飞机走最高的那行。
+        val ordered = entries.sortedBy { it.dropRow }
+
+        // 一条条目 = 一件道具：客户端鸟飞过该列时自己落地。整房广播，全员看到同一架飞机。
+        broadcast(
+            MapEventSync(
+                sessionA = sessionA,
+                themeId = themeId,
+                eventId = AIRPLANE_EVENT_ID,
+                // CGameClock 的時鐘基準必須與 op 136 完全一致；客戶端 0x00533DCC 會反減回去。
+                timeMs = gameClockBaseMs + (now - matchStartTimeMs).toInt(),
+                entries = ordered,
+            )
+        )
+        Logger.debug(
+            "[BattleSession] 飞机空投 ${ordered.size} 件 → S→C op172(" +
+                "条目=${ordered.joinToString { "${it.itemType}#${it.itemSeq}@(${it.dropRow},${it.dropCol})" }})"
+        )
+        return ordered.size
     }
 
     /** 对齐客户端 `sub_56133D(map, row, col, 1, 0)`：地板、无方块、无地面道具、无地面障碍。 */
@@ -1638,13 +1644,24 @@ class BattleSession(
     private var nextDynamicItemSeq = DYNAMIC_ITEM_SEQ_FIRST
 
     /**
-     * 分配 `CItemMan` 动态道具序号（`600..999` 循环），供 `S→C op 183` 与 `S→C op 295` 共用。
+     * 分配 `CItemMan` 动态道具序号（`600..999` 环形），供 `S→C op 172` / `S→C op 183` / `S→C op 295` 共用。
+     *
+     * **跳过仍在棋盘上的序号**：客户端把 `itemSeq` 当实例身份，同一个 seq 落到新格会把旧格那件
+     * 道具挪过去（`SimBoard.placeGroundItemAtCell` 的注释），所以必须避开 [SimBoard.hasGroundItemSeq]。
+     * 池子 400 槽 > 棋盘最多 195 格，正常情况下永远不会耗尽；真耗尽则退化为环形覆盖（返回最早那个
+     * 仍在场的序号），保证调用方总能拿到一个合法编号。
      */
     internal fun allocateDynamicItemSeq(): Int {
         assertInEventLoop()
-        val seq = nextDynamicItemSeq
-        nextDynamicItemSeq = if (seq >= DYNAMIC_ITEM_SEQ_LAST) DYNAMIC_ITEM_SEQ_FIRST else seq + 1
-        return seq
+        val poolSize = DYNAMIC_ITEM_SEQ_LAST - DYNAMIC_ITEM_SEQ_FIRST + 1
+        var fallback = -1
+        repeat(poolSize) {
+            val seq = nextDynamicItemSeq
+            nextDynamicItemSeq = if (seq >= DYNAMIC_ITEM_SEQ_LAST) DYNAMIC_ITEM_SEQ_FIRST else seq + 1
+            if (!sim.board.hasGroundItemSeq(seq)) return seq
+            if (fallback < 0) fallback = seq
+        }
+        return fallback
     }
 
     internal fun resetDynamicItemSeq() {

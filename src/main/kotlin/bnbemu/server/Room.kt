@@ -534,6 +534,10 @@ class Room(
             initialSlots = initialSlots,
             broadcastAll = { packets -> BC(*packets) },
             clientsProvider = { uniqueClients },
+            // 房主 = FLAG_CHIEF 那个真人槽的连接
+            hostClientProvider = {
+                slots.getOrNull(chiefSlotIndex())?.humanClient ?: uniqueClients.firstOrNull()
+            },
             resultSlotsProvider = { resultSlotSnapshots() },
             onMatchFinished = { outcome -> settleMatch(outcome) },
             onReturnToRoom = { session -> backToRoomFromBattle(session) },

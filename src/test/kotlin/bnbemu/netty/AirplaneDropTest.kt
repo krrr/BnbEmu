@@ -5,13 +5,11 @@ import bnbemu.data.BattleAttrCatalog
 import bnbemu.data.MapCatalog
 import bnbemu.domain.PlayerProfile
 import bnbemu.handler.battle.decodeAirplaneDropRequest
-import bnbemu.packet.battle.AirplaneDropTarget
+import bnbemu.handler.battle.AirplaneDropTarget
 import bnbemu.packet.battle.AirplaneItemWeight
 import bnbemu.packet.battle.DropItemWithArc
 import bnbemu.packet.battle.DynamicItemTable
-import bnbemu.packet.battle.airplaneDropSourcePixel
 import bnbemu.handler.room.StartGameReq
-import bnbemu.server.AIRPLANE_FLY_ROW
 import bnbemu.server.BattleSession
 import bnbemu.server.Room
 import bnbemu.service.PlayerService
@@ -28,11 +26,13 @@ import org.junit.jupiter.api.Test
 
 /**
  * 局内飞机空投（`S→C op 175 DynamicItemTable` + `C→S op 132 AirplaneDropReq` +
- * `S→C op 173 DropItemWithArc`）的回归测试。
+ * `S→C op 172 MapEventSync`）的回归测试。
  *
- * 逆向依据见三个包文件头部的注释（CA.exe 0x0054D0A6 / 0x0054FFC6 / 0x00548130）。
+ * 逆向依据见三个包文件头部的注释（CA.exe 0x0054D0A6 / 0x0054FFC6 / 0x00559FA1 + 0x004725DA）。
  * 关键结论：客户端的飞机完全由 op 175 下发的「首次投弹时刻 + 间隔」驱动，挑好落点后只发
- * op 132、**本地不生成任何道具**，必须由服务端逐件回 op 173 才有东西落地。
+ * op 132、**本地不生成任何道具**；落物写在服务端整房广播的 **op 172 条目标里**
+ * （`itemType + 动态序号 + row + col`），由客户端 `CGOItemBird` 飞过该列时自己抛下，
+ * **不需要再逐件发 op 173**。
  */
 class AirplaneDropTest {
 
@@ -126,7 +126,7 @@ class AirplaneDropTest {
             OpcodeManager.getSendOp(
                 DropItemWithArc(itemType = 0, itemSeq = 600, sourceX = 0, sourceY = 0, row = 0, col = 0)::class.java
             ),
-            "空投单件必须是 S→C op 173 (不要沿用旧 Airplane=376)",
+            "op 173 映射保留为协议参考实现; 空投落物已改走 op 172 条目",
         )
         assertEquals(
             "AirplaneDropReq", OpcodeManager.recvOps[132],
@@ -266,12 +266,14 @@ class AirplaneDropTest {
     }
 
     // ------------------------------------------------------------------
-    // S→C op 173
+    // S→C op 173 (协议参考实现, 空投链路已不再使用)
     // ------------------------------------------------------------------
 
     @Test
     fun dropItemWithArcLayout() {
-        val (sx, sy) = airplaneDropSourcePixel(col = 7)
+        // 真端飞机落点的起点像素: 40*col+20 / 40*row-119 (CGOItemBird::Tick 0x004725DA)
+        val sx = 7 * 40 + 20
+        val sy = 4 * 40 - 119
         val got = body(DropItemWithArc(itemType = 12, itemSeq = 623, sourceX = sx, sourceY = sy, row = 4, col = 7))
 
         assertEquals(1 + 2 + 4 + 4 + 1 + 1, got.size, "E1+E2+E4+E4+E1+E1 = 13B")
@@ -293,10 +295,10 @@ class AirplaneDropTest {
     fun decodeRealShapeRequest() {
         val raw = e2(0) + e2(29) + e1(2) + e1(12) + e1(3) + e1(5) + e1(20) + e1(10) + e1(2)
         val req = Unpooled.wrappedBuffer(raw).decodeAirplaneDropRequest()
-        assertNotNull(req, "sessionA/sessionB/count + 3B 条目 必须能解出")
+        assertNotNull(req, "sessionA/themeId/count + 3B 条目 必须能解出")
         req!!
         assertEquals(0, req.sessionA, "第 1 栏 = CGameContext 槽号 (普通对局 0)")
-        assertEquals(29, req.sessionB, "第 2 栏 = 会话 +0x1F4 (与 op 172 sessionB 同源)")
+        assertEquals(29, req.themeId, "第 2 栏 = 会话 +0x1F4 (与 op 172 themeId 同源)")
         assertEquals(
             listOf(AirplaneDropTarget(12, 3, 5), AirplaneDropTarget(20, 10, 2)),
             req.targets,
@@ -322,11 +324,11 @@ class AirplaneDropTest {
     }
 
     // ------------------------------------------------------------------
-    // BattleSession 落地
+    // BattleSession 投递
     // ------------------------------------------------------------------
 
     @Test
-    fun onAirplaneDropSpawnsGroundItemsAndBroadcastsOp173() {
+    fun onAirplaneDropDeliversItemsInOp172Entries() {
         while (channel.readOutbound<PKT>() != null) { /* 丢掉开局链残留 */ }
 
         val cells = freeCells(2)
@@ -334,8 +336,8 @@ class AirplaneDropTest {
             AirplaneDropTarget(itemType = 11, row = cells[0].first, col = cells[0].second),
             AirplaneDropTarget(itemType = 20, row = cells[1].first, col = cells[1].second),
         )
-        val dropped = battle.onAirplaneDrop(client, sessionA = 0, sessionB = 29, targets = targets)
-        assertEquals(2, dropped, "两件都要落地")
+        val dropped = battle.onAirplaneDrop(client, sessionA = 0, themeId = 29, targets = targets)
+        assertEquals(2, dropped, "两件都要投下去")
 
         targets.forEach { t ->
             val seq = battle.sim.board.itemSeqAt(t.row, t.col)
@@ -344,14 +346,21 @@ class AirplaneDropTest {
         }
 
         val outbound = generateSequence { channel.readOutbound<PKT>() }.toList()
-        assertEquals(1, outbound.count { OpcodeManager.getSendOp(it::class.java) == 172 }, "起飞事件只发一包")
-        val bodies = outbound.filter { OpcodeManager.getSendOp(it::class.java) == 173 }.map(::body)
-        assertEquals(2, bodies.size, "每件一个 S→C op 173 (含发包者本人)")
-        bodies.zip(targets).forEach { (b, t) ->
-            assertEquals(t.itemType, b.d1(0), "itemType 原样")
-            assertEquals(battle.sim.board.itemSeqAt(t.row, t.col), b.d2(1), "itemSeq 必须与地面道具表一致")
-            assertEquals(t.row, b.d1(11), "row")
-            assertEquals(t.col, b.d1(12), "col")
+        assertEquals(0, outbound.count { OpcodeManager.getSendOp(it::class.java) == 173 }, "不再逐件发 op 173")
+        val events = outbound.filter { OpcodeManager.getSendOp(it::class.java) == 172 }
+        assertEquals(1, events.size, "一次空投只发一包 op 172")
+
+        val b = body(events.single())
+        assertEquals(2, b.d1(9), "第 5 栏 count = 落地件数")
+        assertEquals(10 + 2 * 5, b.size, "10B 头 + 每件 5B 条目")
+        // 条目按 dropRow 升序 (第一条的 row 决定起飞高度 40*row-40)
+        val expected = targets.sortedBy { it.row }
+        expected.forEachIndexed { i, t ->
+            val off = 10 + i * 5
+            assertEquals(t.itemType, b.d1(off), "条目 $i itemType")
+            assertEquals(battle.sim.board.itemSeqAt(t.row, t.col), b.d2(off + 1), "条目 $i itemSeq 必须与地面道具表一致")
+            assertEquals(t.row, b.d1(off + 3), "条目 $i dropRow = 真实落点行")
+            assertEquals(t.col, b.d1(off + 4), "条目 $i dropCol = 真实落点列")
         }
     }
 
@@ -363,31 +372,70 @@ class AirplaneDropTest {
         battle.onAirplaneDrop(
             client,
             sessionA = 0,
-            sessionB = 29,
+            themeId = 29,
             targets = listOf(AirplaneDropTarget(itemType = 11, row = row, col = col)),
         )
 
         val outbound = generateSequence { channel.readOutbound<PKT>() }.toList()
         val event = outbound.firstOrNull { OpcodeManager.getSendOp(it::class.java) == 172 }
-        assertNotNull(event, "必须回 S→C op 172 激活 CGOItemBird, 否则飞机永远不出现")
+        assertNotNull(event, "必须发 S→C op 172 激活 CGOItemBird, 否则飞机永远不出现")
 
         val got = body(event!!)
         assertEquals(0, got.d2(0), "第 1 栏 = 对局 context 槽号 (与 op132 同源 getter sub_532BC3)")
         assertEquals(29, got.d2(2), "第 2 栏 = 会话 +0x1F4 (与 op132 同源 getter sub_687C57)")
         assertEquals(1, got.d1(4), "第 3 栏 eventId 必须等于 CGOItemBird 的 +0x104 (ctor 写死 1)")
-        assertEquals(1, got.d1(9), "第 5 栏 count = 1 (0 会让客户端整包丢弃)")
         // 客户 0x00533DCC 会算 `timeMs - CGameClock+5(op136 clockBaseMs)` 作为飞机起飞时刻；
         // 只发「对局已进行毫秒」会减出巨大无符号数，0x00472604 jb 永远不让它起飞。
         val eventDelayMs = got.d4(5) - testClockBaseMs
         assertTrue(eventDelayMs in 0..10_000,
             "第 4 栏必须与 op136 clockBaseMs 同域 (实际 ${got.d4(5)}, base=$testClockBaseMs)")
-        // 条目 = E1(itemType=0) E2(itemSeq=0) E1(dropRow) E1(dropCol)，头部 10B + 条目 5B
+        assertEquals(1, got.d1(9), "第 5 栏 count = 1")
+        // 条目 = E1(itemType) E2(itemSeq) E1(dropRow) E1(dropCol)，头部 10B + 条目 5B
         assertEquals(15, got.size, "count=1 时包体 = 10B 头 + 5B 条目")
-        assertEquals(0, got.d1(10), "itemType 留 0 (真实落物走 op173)")
-        assertEquals(0, got.d2(11), "itemSeq 留 0 (真实落物走 op173)")
-        assertEquals(AIRPLANE_FLY_ROW, got.d1(13),
-            "dropRow 决定起飞 Y=40*row-40；不能为 0，否则飞机大半在画面外")
-        assertTrue(got.d1(14) >= 0, "dropCol = 对局秒数 (超出图宽以抑制鸟自身的本地生成)")
+        assertEquals(11, got.d1(10), "itemType 原样透传")
+        val seq = got.d2(11)
+        assertTrue(seq in 600..999, "itemSeq 必须是动态段 600..999, 实际 $seq")
+        assertEquals(row, got.d1(13), "dropRow = 落点行 (同时是起飞高度 40*row-40)")
+        assertEquals(col, got.d1(14), "dropCol = 落点列 (飞机越过该列时抛下)")
+    }
+
+    @Test
+    fun onAirplaneDropBroadcastsToWholeRoom() {
+        while (channel.readOutbound<PKT>() != null) { /* drain */ }
+
+        // 房内第二个连接 (不发请求, 只收) —— 空投必须整房可见
+        val watcherChannel = EmbeddedChannel()
+        val watcher = ClientSocket()
+        watcherChannel.pipeline().addLast(watcher)
+        try {
+            room.slots[1].assignHuman(9402, watcher)
+
+            val (row, col) = freeCells(1)[0]
+            battle.onAirplaneDrop(
+                client, sessionA = 0, themeId = 29,
+                targets = listOf(AirplaneDropTarget(itemType = 11, row = row, col = col)),
+            )
+
+            val seen = generateSequence { watcherChannel.readOutbound<PKT>() }.toList()
+            assertEquals(1, seen.count { OpcodeManager.getSendOp(it::class.java) == 172 }, "旁观连接也必须收到 op 172")
+        } finally {
+            watcherChannel.finishAndReleaseAll()
+        }
+    }
+
+    @Test
+    fun dynamicItemSeqSkipsSequencesStillOnBoard() {
+        val cells = freeCells(3)
+        // 600/601 还躺在棋盘上 -> 新分配必须跳过, 不能把场上道具"搬走"
+        assertTrue(battle.sim.board.addGroundItem(600, cells[0].first, cells[0].second, 11, 0L))
+        assertTrue(battle.sim.board.addGroundItem(601, cells[1].first, cells[1].second, 11, 0L))
+        battle.resetDynamicItemSeq()
+
+        assertEquals(602, battle.allocateDynamicItemSeq(), "必须跳过仍占用的 600/601")
+
+        // 把 601 吃掉后它就该重新可用 (环形扫到才会拿, 这里直接把游标拨回去验证)
+        assertTrue(battle.sim.board.removeGroundItemBySeq(601) >= 0, "601 必须能被移除")
+        assertEquals(603, battle.allocateDynamicItemSeq(), "游标已前进, 下一件是 603")
     }
 
     @Test
@@ -395,7 +443,7 @@ class AirplaneDropTest {
         while (channel.readOutbound<PKT>() != null) { /* drain */ }
 
         val dropped = battle.onAirplaneDrop(
-            client, sessionA = 0, sessionB = 29,
+            client, sessionA = 0, themeId = 29,
             targets = listOf(
                 // 越界格
                 AirplaneDropTarget(itemType = 11, row = 30, col = 30),
@@ -404,7 +452,7 @@ class AirplaneDropTest {
             ),
         )
         assertEquals(0, dropped, "越界格与非法道具都必须被丢弃")
-        assertEquals(0, generateSequence { channel.readOutbound<PKT>() }.count(), "丢弃时不发 op 173")
+        assertEquals(0, generateSequence { channel.readOutbound<PKT>() }.count(), "丢弃时一个包都不发")
     }
 
     @Test
@@ -416,7 +464,7 @@ class AirplaneDropTest {
         val (freeRow, freeCol) = cells[1]
         battle.sim.board.addGroundItem(itemSeq = 601, row = occupiedRow, col = occupiedCol, itemType = 11, nowMs = 0L)
         val dropped = battle.onAirplaneDrop(
-            client, sessionA = 0, sessionB = 29,
+            client, sessionA = 0, themeId = 29,
             targets = listOf(
                 AirplaneDropTarget(itemType = 20, row = occupiedRow, col = occupiedCol),
                 AirplaneDropTarget(itemType = 20, row = freeRow, col = freeCol),
@@ -427,6 +475,41 @@ class AirplaneDropTest {
     }
 
     @Test
+    fun onlyHostClientMayDrop() {
+        while (channel.readOutbound<PKT>() != null) { /* drain */ }
+
+        // 房内第二个真人连接 (坐在非房主位) —— 双人局里两名玩家的客户端都会本地跑飞机时间轴,
+        // 都受理就会一次飞机双倍空投, 所以只认房主。
+        val otherChannel = EmbeddedChannel()
+        val otherClient = ClientSocket()
+        otherChannel.pipeline().addLast(otherClient)
+        try {
+            room.slots[1].assignHuman(9403, otherClient)
+            val cells = freeCells(2)
+
+            val rejected = battle.onAirplaneDrop(
+                otherClient, sessionA = 0, themeId = 29,
+                targets = listOf(AirplaneDropTarget(itemType = 11, row = cells[0].first, col = cells[0].second)),
+            )
+            assertEquals(0, rejected, "非房主连接的空投请求必须被忽略")
+            assertEquals(0, generateSequence { otherChannel.readOutbound<PKT>() }.count(), "被忽略时谁都不该收到包")
+            assertTrue(battle.sim.board.itemSeqAt(cells[0].first, cells[0].second) < 0, "被忽略时不得登记地面道具")
+
+            val accepted = battle.onAirplaneDrop(
+                client, sessionA = 0, themeId = 29,
+                targets = listOf(AirplaneDropTarget(itemType = 11, row = cells[1].first, col = cells[1].second)),
+            )
+            assertEquals(1, accepted, "房主的空投照常受理")
+            assertEquals(
+                1, generateSequence { otherChannel.readOutbound<PKT>() }.count { OpcodeManager.getSendOp(it::class.java) == 172 },
+                "房主投下的空投仍要整房广播给非房主",
+            )
+        } finally {
+            otherChannel.finishAndReleaseAll()
+        }
+    }
+
+    @Test
     fun foreignClientCannotDrop() {
         val stranger = ClientSocket()
         val other = EmbeddedChannel()
@@ -434,7 +517,7 @@ class AirplaneDropTest {
         try {
             val (row, col) = freeCells(1)[0]
             val dropped = battle.onAirplaneDrop(
-                stranger, sessionA = 0, sessionB = 29,
+                stranger, sessionA = 0, themeId = 29,
                 targets = listOf(AirplaneDropTarget(itemType = 11, row = row, col = col)),
             )
             assertEquals(0, dropped, "不在本局的连接不得投放道具")

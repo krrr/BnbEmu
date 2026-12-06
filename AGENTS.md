@@ -42,7 +42,7 @@
 - 分模块协议与实现笔记：
   - 大厅：`docs/agents-notes-lobby.md`（op 87 房间列表、op 72 在线用户、op 6→7 换线、op 20/122、op 310/302、op 83、聊天 op 18）
   - 房间：`docs/agents-notes-room.md`（建房/练习房 op 75、准备/选图/选色/选角/AI）
-  - 对局：`docs/agents-notes-battle.md`（开局 op 112/136、放泡/引爆/飞镖/箱子/电钻/道具表、空投 op 175/132/173）
+  - 对局：`docs/agents-notes-battle.md`（开局 op 112/136、放泡/引爆/飞镖/箱子/电钻/道具表、空投 op 175/132/172）
   - 商城：`docs/agents-notes-shop.md`（进出商城、购买、三份本地缓存、角色预览）
   - 装备：`docs/agents-notes-equip.md`（槽位编码、op 198/100/273、角色卡机制）
 

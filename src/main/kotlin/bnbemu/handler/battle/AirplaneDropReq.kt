@@ -3,7 +3,6 @@ package bnbemu.handler.battle
 import bnbemu.netty.Decode1
 import bnbemu.netty.Decode2
 import bnbemu.netty.PKTHandler
-import bnbemu.packet.battle.AirplaneDropTarget
 import bnbemu.server.Room
 import bnbemu.utils.debugMode
 import io.netty.buffer.ByteBuf
@@ -29,15 +28,18 @@ import org.tinylog.kotlin.Logger
 //        即一次**最多 2 件**；
 //     2. 每件 `sub_65E286 (0x0065E286)` 从 `CItemMan+0x26484` 那个 100 槽池子(由 S→C op 175
 //        建立)里 `rand()%100` 抽一件；抽到 `-1` 立即中止；任务图模式下有小概率改走本地列表；
-//     3. 组包发送, 然后**什么都不做** —— 真正的落地生成在收 S→C op 173 时(见 DropItemWithArc)。
+//     3. 组包发送, 然后**什么都不做** —— 本地既不生成道具也没有待确认队列；真正的落地是服务端
+//        把每件写成一条 S→C op 172 条目后, 由客户端 CGOItemBird 自己飞过去抛下来的
+//        (见 packet/battle/MapEventSync.kt)。
 //
 // 载荷 (0x0055008A 起逐条写, 宽度已用反汇编核对: 0x78D080=E2 / 0x78D040=E1 / 0x78D060=E1):
 //   E2 sessionA   = sub_532BC3(ctx) → CGameContext 在 CGameStage 里的槽号(本项目 0/1/2)
-//   E2 sessionB   = sub_687C57(session) → 会话 +0x1F4 的字段(与 op 172 的 sessionB 同源)
+//   E2 themeId   = sub_687C57(session) → 会话 +0x1F4 的字段(与 op 172 的 themeId 同源)
 //   E1 count      条目数(实测 1..2)
 //     count × [E1 itemType, E1 row, E1 col]     ← 注意线序是 **item → 行 → 列**
 //
-// 服务端**必须**逐件回 S→C op 173, 含发包者本人: 客户端本地既没生成道具也没有待确认队列, 不回包=屏幕上一个东西都不出现
+// 服务端**必须**把每件落成一条 S→C op 172 条目并整房广播: 客户端本地没有道具实例, 不回包=
+// 屏幕上一个东西都不出现; 而 op 172 同时承载「飞机出现」与「逐件落地」两件事。
 val AirplaneDropReq = PKTHandler { c ->
     val request = decodeAirplaneDropRequest()
     if (request == null) {
@@ -51,14 +53,14 @@ val AirplaneDropReq = PKTHandler { c ->
     if (battle == null) return@PKTHandler
     if (debugMode) {
         Logger.debug(
-            "[op132] 飞机空投 session=(${request.sessionA},${request.sessionB}) " +
+            "[op132] 飞机空投 session=${request.sessionA} themeId=${request.themeId} " +
                 "targets=${request.targets.joinToString { "${it.itemType}@(${it.row},${it.col})" }}"
         )
     }
     battle.onAirplaneDrop(
         client = c,
         sessionA = request.sessionA,
-        sessionB = request.sessionB,
+        themeId = request.themeId,
         targets = request.targets,
     )
 }
@@ -66,7 +68,7 @@ val AirplaneDropReq = PKTHandler { c ->
 /** 客户端算好的一次空投（服务端只校验与转发，不参与挑格子挑道具）。 */
 data class AirplaneDropRequest(
     val sessionA: Int,
-    val sessionB: Int,
+    val themeId: Int,
     val targets: List<AirplaneDropTarget>,
 )
 
@@ -81,12 +83,21 @@ data class AirplaneDropRequest(
 fun ByteBuf.decodeAirplaneDropRequest(): AirplaneDropRequest? {
     if (readableBytes() < 5) return null
     val sessionA = Decode2
-    val sessionB = Decode2
+    val themeId = Decode2
     val count = Decode1
     if (count !in 1..3) return null
     if (readableBytes() != count * 3) return null
     val targets = List(count) {
         AirplaneDropTarget(itemType = Decode1, row = Decode1, col = Decode1)
     }
-    return AirplaneDropRequest(sessionA, sessionB, targets)
+    return AirplaneDropRequest(sessionA, themeId, targets)
 }
+
+/**
+ * 一次飞机空投里的单件：`itemType` 是 `ItemAttr` 下标，`(row, col)` 是客户端算出来的落点。
+ */
+data class AirplaneDropTarget(
+    val itemType: Int,
+    val row: Int,
+    val col: Int
+)

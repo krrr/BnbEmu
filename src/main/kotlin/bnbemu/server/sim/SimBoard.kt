@@ -462,6 +462,20 @@ class SimBoard(
         return -1
     }
 
+    /**
+     * 该 `itemSeq` 此刻是否仍有一个活着的地面道具实例。
+     *
+     * 客户端 `CItemMan` 拿 `itemSeq` 当实例身份（同 seq 落在新格会把旧格那件"搬"过去，见
+     * [placeGroundItemAtCell] 的注释），所以分配动态序号（600..999）前必须排除仍在棋盘上的那些，
+     * 否则新道具会把玩家眼前另一件道具瞬间挪走。
+     */
+    fun hasGroundItemSeq(itemSeq: Int): Boolean {
+        for (i in 0 until activeItemCount) {
+            if (itemSeqAtCell[activeItemCells[i]] == itemSeq) return true
+        }
+        return false
+    }
+
     fun hiddenItemSeqAt(row: Int, col: Int): Int {
         if (!inBounds(row, col)) return -1
         return hiddenItemSeq[cellIndex(row, col)].toInt()
