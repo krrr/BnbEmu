@@ -467,6 +467,29 @@ class BattleSession(
     private val dartDetonationFutures = HashSet<ScheduledFuture<*>>()
     private val launchedBombActivations = HashMap<Int, ScheduledFuture<*>>()
     private val managedFutures = HashSet<ScheduledFuture<*>>()
+    private val auditDestroyedBoxCells = BooleanArray(sim.width * sim.height)
+
+    private class BombExplosionAudit(
+        val bombId: Int,
+        val ownerSlot: Int,
+        val row: Int,
+        val col: Int,
+        val power: Int,
+        val destroyedBoxes: MutableList<String> = ArrayList(4),
+    )
+
+    internal fun elapsedAuditMs(now: Long = nowMs()): Long =
+        if (matchStartTimeMs > 0L) (now - matchStartTimeMs).coerceAtLeast(0L) else 0L
+
+    private fun markDestroyedBoxCell(row: Int, col: Int) {
+        if (row in 0 until boardHeight && col in 0 until boardWidth) {
+            auditDestroyedBoxCells[row * boardWidth + col] = true
+        }
+    }
+
+    internal fun wasBoxDestroyedAt(row: Int, col: Int): Boolean =
+        row in 0 until boardHeight && col in 0 until boardWidth &&
+            auditDestroyedBoxCells[row * boardWidth + col]
 
     private var matchStartTimeMs = 0L
     private var lastTickAtMs = 0L
@@ -531,11 +554,22 @@ class BattleSession(
             it.trappedUntilMs = 0L
         }
         phase = Phase.RUNNING
+        auditDestroyedBoxCells.fill(false)
         val now = nowMs()
         matchStartTimeMs = now
         lastTickAtMs = now
         sim.syncClock(now, resetElapsed = true)
         botRunner?.init(now)
+        if (debugMode) {
+            val mapName = MapCatalog.of(mapId)?.name ?: "unknown"
+            val seated = slotStates.filter { it.hasSeat }.joinToString(", ") { s ->
+                "slot=${s.slotId}(${s.actor},team=${s.teamId},bomber=${sim.slots[s.slotId].bomberId},pos=(${s.posX},${s.posY}),cell=(${s.gridX},${s.gridY}))"
+            }
+            Logger.debug(
+                "[BattleAudit][start] +0ms mapId=$mapId($mapName) board=${boardWidth}x$boardHeight " +
+                    "ctx=$contextSlot seed=$randomSeed slots=[$seated]"
+            )
+        }
         tickFuture = executor.scheduleAtFixedRate(::onTick, 0, BattleConfig.TICK_INTERVAL_MS, TimeUnit.MILLISECONDS)
     }
 
@@ -550,6 +584,12 @@ class BattleSession(
         val now = nowMs()
         val dtMs = (now - lastTickAtMs).coerceIn(1L, 200L)
         lastTickAtMs = now
+        if (debugMode && dtMs >= 100L) {
+            Logger.warn(
+                "[BattleAudit][tick] +${elapsedAuditMs(now)}ms 帧间隔抖动 dt=${dtMs}ms " +
+                    "activeBombs=${sim.activeBombCount}"
+            )
+        }
         val timedOut = !gameOverSent && config.matchTimeoutMs > 0L && matchStartTimeMs > 0L &&
             (now - matchStartTimeMs >= config.matchTimeoutMs)
         if (timedOut) {
@@ -560,6 +600,7 @@ class BattleSession(
         val state1Ids = ArrayList<Int>(4)
         val monsterExplosions = ArrayList<Int>(4)
         val otherExplosions = ArrayList<Int>(4)
+        val explodedAudits = if (debugMode && sim.activeBombCount > 0) ArrayList<BombExplosionAudit>(4) else null
         if (sim.activeBombCount > 0) {
             sim.advanceBombsAt(now, object : BattleEventSink {
                 override fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {
@@ -568,6 +609,23 @@ class BattleSession(
                         newState == 0 && ownerSlotId == MONSTER_BOMB_SLOT -> monsterExplosions += bombId
                         newState == 0 -> otherExplosions += bombId
                     }
+                }
+
+                override fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {
+                    explodedAudits?.add(BombExplosionAudit(bombId, ownerSlotId, row, col, power))
+                }
+
+                override fun onBoxDestroyed(
+                    row: Int,
+                    col: Int,
+                    revealedItemSeq: Int,
+                    revealedItemType: Int,
+                    ownerSlotId: Int,
+                ) {
+                    markDestroyedBoxCell(row, col)
+                    explodedAudits?.lastOrNull()?.destroyedBoxes?.add(
+                        "($row,$col)->seq=$revealedItemSeq,type=$revealedItemType"
+                    )
                 }
             })
         } else {
@@ -578,12 +636,30 @@ class BattleSession(
             // 先下发 state=1（含怪物海豹系 landingFuseMs==0 冲击即爆泡的落地激活），再发 state=0 引爆
             for (id in state1Ids) {
                 broadcast(SetBombState(id, state = 1))
+                if (debugMode) {
+                    Logger.debug("[BattleAudit][op138] +${elapsedAuditMs(now)}ms 落地激活(tick): bombId=$id state=1")
+                }
             }
             if (monsterExplosions.isNotEmpty()) {
                 broadcast(SetBombStateBatch(monsterExplosions))
+                if (debugMode) {
+                    Logger.debug(
+                        "[BattleAudit][op138] +${elapsedAuditMs(now)}ms 怪物泡批引爆: bombIds=$monsterExplosions state=0"
+                    )
+                }
             }
             for (id in otherExplosions) {
                 broadcast(SetBombState(id, state = 0))
+            }
+            if (explodedAudits != null && explodedAudits.isNotEmpty()) {
+                val elapsed = elapsedAuditMs(now)
+                for (audit in explodedAudits) {
+                    Logger.debug(
+                        "[BattleAudit][op138] +${elapsed}ms 水泡引爆: bombId=${audit.bombId} owner=${audit.ownerSlot} " +
+                            "grid=(${audit.row},${audit.col}) power=${audit.power} " +
+                            "destroyed=${audit.destroyedBoxes} remainingBombs=${sim.activeBombCount}"
+                    )
+                }
             }
         }
 
@@ -723,6 +799,12 @@ class BattleSession(
 
         // 广播给所有客户端(含推箱者本人): 推箱者自己也需要这一包才会看到箱子动
         broadcast(MovableBoxMove(boxSeq, gridX, gridY, targetX, targetY, slotId))
+        if (debugMode) {
+            Logger.debug(
+                "[BattleAudit][op142] +${elapsedAuditMs(now)}ms 推箱广播: slot=$slotId boxSeq=$boxSeq " +
+                    "($gridX,$gridY)->($targetX,$targetY)"
+            )
+        }
         return true
     }
 
@@ -747,6 +829,7 @@ class BattleSession(
         }
 
         sim.onDrill(row = gridX, col = gridY, nowMs = nowMs())
+        if (debugMode) markDestroyedBoxCell(gridX, gridY)
         broadcast(DrillResult(gridX, gridY, slotId, action))
         if (debugMode) {
             Logger.debug(
@@ -801,6 +884,12 @@ class BattleSession(
                 action = kind
             )
         )
+        if (debugMode) {
+            Logger.debug(
+                "[BattleAudit][op141] +${elapsedAuditMs(now)}ms 踢/抛水泡广播: slot=$slotId bombId=$bombId " +
+                    "kind=$kind ($fromX,$fromY)->($toX,$toY) dur=${moveDuration}ms"
+            )
+        }
         return true
     }
 
@@ -878,19 +967,65 @@ class BattleSession(
             val packet = SetBombState(bomb.id, state = 0)
             if (delay == 0L) {
                 broadcast(packet)
-                sim.explodeAt(bomb.gridRow, bomb.gridCol, bomb.power, nowMs())
+                explodeBombWithAudit(bomb.id, bomb.ownerSlotId, bomb.gridRow, bomb.gridCol, bomb.power, "op108_immediate")
             } else {
                 var scheduled: ScheduledFuture<*>? = null
                 scheduled = executor.schedule({
                     scheduled?.let { dartDetonationFutures.remove(it) }
                     if (isDestroyed) return@schedule
                     broadcast(packet)
-                    sim.explodeAt(bomb.gridRow, bomb.gridCol, bomb.power, nowMs())
+                    explodeBombWithAudit(
+                        bomb.id,
+                        bomb.ownerSlotId,
+                        bomb.gridRow,
+                        bomb.gridCol,
+                        bomb.power,
+                        "op108_delay_${delay}ms",
+                    )
                 }, delay, TimeUnit.MILLISECONDS)
                 dartDetonationFutures.add(scheduled)
             }
         }
         return true
+    }
+
+    private fun explodeBombWithAudit(
+        bombId: Int,
+        ownerSlotId: Int,
+        row: Int,
+        col: Int,
+        power: Int,
+        reason: String,
+    ) {
+        val now = nowMs()
+        if (!debugMode) {
+            sim.explodeAt(row, col, power, now)
+            return
+        }
+        val destroyed = ArrayList<String>(4)
+        sim.explodeAt(
+            centerRow = row,
+            centerCol = col,
+            power = power,
+            nowMs = now,
+            ownerSlotId = ownerSlotId,
+            sink = object : BattleEventSink {
+                override fun onBoxDestroyed(
+                    row: Int,
+                    col: Int,
+                    revealedItemSeq: Int,
+                    revealedItemType: Int,
+                    ownerSlotId: Int,
+                ) {
+                    markDestroyedBoxCell(row, col)
+                    destroyed += "($row,$col)->seq=$revealedItemSeq,type=$revealedItemType"
+                }
+            },
+        )
+        Logger.debug(
+            "[BattleAudit][op138] +${elapsedAuditMs(now)}ms $reason 广播引爆: bombId=$bombId " +
+                "owner=$ownerSlotId grid=($row,$col) power=$power destroyed=$destroyed"
+        )
     }
 
     fun dartDetonationState(bombId: Int): DartDetonation? = dartDetonations[bombId]
@@ -1306,6 +1441,9 @@ class BattleSession(
             return false
         }
         broadcast(SetBombState(bombId, state = 1))
+        if (debugMode) {
+            Logger.debug("[BattleAudit][op138] +${elapsedAuditMs()}ms 发射泡落地激活: bombId=$bombId state=1")
+        }
         return true
     }
 
@@ -1387,7 +1525,14 @@ class BattleSession(
     fun onBoxDestroyed(row: Int, col: Int) {
         assertInEventLoop()
         if (isDestroyed) return
+        val serverHadBox = sim.board.isDestructible(row, col)
         sim.onBoxDestroyed(row, col)
+        if (debugMode) {
+            markDestroyedBoxCell(row, col)
+            Logger.debug(
+                "[BattleAudit][op126] +${elapsedAuditMs()}ms 客户端消块同步: grid=($row,$col) serverHadBox=$serverHadBox"
+            )
+        }
     }
 
     /**
@@ -1406,12 +1551,28 @@ class BattleSession(
         if (isDestroyed) return
         when (flag) {
             0 -> {
+                val serverHadBox = sim.board.isDestructible(row, col)
                 sim.onBoxDestroyed(row, col)
                 if (itemSeq in 0 until 0xFFFF) {
                     sim.board.onClientReportedGroundItem(itemSeq = itemSeq, row = row, col = col, nowMs = nowMs)
                 }
+                if (debugMode) {
+                    markDestroyedBoxCell(row, col)
+                    Logger.debug(
+                        "[BattleAudit][op154:4] +${elapsedAuditMs(nowMs)}ms 客户端炸毁方块上报: " +
+                            "grid=($row,$col) itemSeq=$itemSeq serverHadBox=$serverHadBox"
+                    )
+                }
             }
-            1 -> sim.board.removeObstacle(row, col)
+            1 -> {
+                sim.board.removeObstacle(row, col)
+                if (debugMode) {
+                    Logger.debug(
+                        "[BattleAudit][op154:4] +${elapsedAuditMs(nowMs)}ms 客户端炸毁障碍上报: " +
+                            "grid=($row,$col) itemSeq=$itemSeq"
+                    )
+                }
+            }
         }
     }
 
@@ -1433,6 +1594,12 @@ class BattleSession(
         val effectiveType = sim.eatGroundItem(slotId, row, col, itemSeq, itemType)
         val wireItemType = effectiveType.coerceIn(0, 255)
         broadcast(EatItemResult(slotId, row, col, itemSeq, wireItemType))
+        if (debugMode) {
+            Logger.debug(
+                "[BattleAudit][op143] +${elapsedAuditMs()}ms 拾取道具广播: slot=$slotId grid=($row,$col) " +
+                    "seq=$itemSeq reqType=$itemType wireType=$wireItemType"
+            )
+        }
         return true
     }
 
@@ -1442,6 +1609,9 @@ class BattleSession(
         if (isDestroyed || slotId !in slotStates.indices) return false
         sim.consumeObstacle(slotId, row, col)
         broadcast(EatObstacleResult(slotId, row, col))
+        if (debugMode) {
+            Logger.debug("[BattleAudit][op144] +${elapsedAuditMs()}ms 触发障碍广播: slot=$slotId grid=($row,$col)")
+        }
         return true
     }
 
@@ -1508,6 +1678,13 @@ class BattleSession(
                 bombFlags = effectivePower,
             )
         )
+        if (debugMode) {
+            Logger.debug(
+                "[BattleAudit][op139] +${elapsedAuditMs()}ms Bot放泡广播: slot=$slotId bombId=$bombToken " +
+                    "grid=($gridRow,$gridCol) power=$effectivePower ctx=$contextSlot " +
+                    "activeBombs=${sim.activeBombCount}"
+            )
+        }
     }
 
     /**
@@ -1638,6 +1815,12 @@ class BattleSession(
                     contextSlot = contextSlot,
                 )
             )
+            if (debugMode) {
+                Logger.debug(
+                    "[BattleAudit][op139] +${elapsedAuditMs(now)}ms 脚本炮台放泡: bombId=$id " +
+                        "grid=($row,$col) power=$power ctx=$contextSlot"
+                )
+            }
         }
     }
 
@@ -1869,6 +2052,7 @@ class BattleSession(
 
     private fun clearSimulationState() {
         sim.clearDynamicState()
+        auditDestroyedBoxCells.fill(false)
         nextScriptBombId = MAP_SCRIPT_BOMB_ID_FIRST
         nextMonsterBombId = MONSTER_BOMB_ID_FIRST
         resetDynamicItemSeq()

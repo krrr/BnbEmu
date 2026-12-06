@@ -19,6 +19,7 @@ import bnbemu.utils.headless.HeadlessSlotConfig
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 
 class BotAiComparisonTest {
@@ -153,8 +154,7 @@ class BotAiComparisonTest {
         assertEquals(1, sim.board.obstacleTypeAt(3, 3), "TacticalBotBrain 应主动绕开地面陷阱而非直接踩爆")
     }
 
-    @Test
-    fun `Tactical avoids post-bomb safe-zone high-frequency direction oscillation`() {
+    private fun runOscillationScan(maps: List<String>, seeds: IntRange, maxTicks: Int): Pair<Int, Int> {
         fun isOpposite(a: bnbemu.server.bot.BotMoveDirection, b: bnbemu.server.bot.BotMoveDirection): Boolean =
             (a == bnbemu.server.bot.BotMoveDirection.LEFT && b == bnbemu.server.bot.BotMoveDirection.RIGHT) ||
                 (a == bnbemu.server.bot.BotMoveDirection.RIGHT && b == bnbemu.server.bot.BotMoveDirection.LEFT) ||
@@ -163,10 +163,10 @@ class BotAiComparisonTest {
 
         var safeBoundaryEpisodes = 0
         var totalOscEpisodes = 0
-        for (mapName in listOf("Village10", "Bula00", "Cemetery04")) {
+        for (mapName in maps) {
             val tpl = MapCatalog.byName.getValue(mapName)
             val mapId = MapCatalog.refByName(mapName)?.mapId ?: 0
-            for (seed in 1..10) {
+            for (seed in seeds) {
                 val sim = BattleSimulation(
                     width = tpl.width,
                     height = tpl.height,
@@ -182,9 +182,9 @@ class BotAiComparisonTest {
                     randomSeed = seed,
                 )
                 val brains = arrayOf(TacticalBotBrain().also { it.reset() }, TacticalBotBrain().also { it.reset() })
-                val dirs = Array(2) { ArrayList<bnbemu.server.bot.BotMoveDirection>(900) }
-                val dangers = Array(2) { ArrayList<Int>(900) }
-                for (tick in 0 until 900) {
+                val dirs = Array(2) { ArrayList<bnbemu.server.bot.BotMoveDirection>(maxTicks) }
+                val dangers = Array(2) { ArrayList<Int>(maxTicks) }
+                for (tick in 0 until maxTicks) {
                     for (s in 0..1) {
                         val slot = sim.slots[s]
                         if (!slot.isAlive || slot.isTrapped) continue
@@ -217,6 +217,28 @@ class BotAiComparisonTest {
                 }
             }
         }
+        return safeBoundaryEpisodes to totalOscEpisodes
+    }
+
+    @Test
+    fun `Tactical avoids post-bomb safe-zone high-frequency direction oscillation`() {
+        val (safeBoundaryEpisodes, totalOscEpisodes) = runOscillationScan(
+            maps = listOf("Village10"),
+            seeds = 1..2,
+            maxTicks = 600,
+        )
+        assertEquals(0, safeBoundaryEpisodes, "TacticalBotBrain 进入安全格后不应在边界高频反向抽搐")
+        assertTrue(totalOscEpisodes <= 1, "TacticalBotBrain 冒烟回归高频反向抽搐应极低: $totalOscEpisodes")
+    }
+
+    @Tag("slow")
+    @Test
+    fun `Tactical avoids post-bomb safe-zone oscillation across classic maps`() {
+        val (safeBoundaryEpisodes, totalOscEpisodes) = runOscillationScan(
+            maps = listOf("Village10", "Bula00", "Cemetery04"),
+            seeds = 1..10,
+            maxTicks = 900,
+        )
         assertEquals(0, safeBoundaryEpisodes, "TacticalBotBrain 进入安全格后不应在边界高频反向抽搐")
         assertTrue(totalOscEpisodes <= 2, "TacticalBotBrain 高频反向抽搐总数应维持极低水平: $totalOscEpisodes")
     }
@@ -298,6 +320,7 @@ class BotAiComparisonTest {
         }
     }
 
+    @Tag("slow")
     @Test
     fun `full standard 15x13 map spawn scan verifies deadlock elimination for Basic and Tactical`() {
         val standardMaps = MapCatalog.all.filter {
@@ -456,6 +479,25 @@ class BotAiComparisonTest {
     }
 
     @Test
+    fun `headless smoke benchmark verifies Basic and Tactical vs Dummy on Village10`() {
+        val maps = listOf("Village10")
+        val cfg = SimConfig(matchTimeoutMs = 45_000L, gameOverDelayMs = 0L)
+
+        val basicVsDummy = runSymmetric1v1(
+            "Basic", { BasicBotBrain() }, "Dummy", { DummyBotBrain() }, maps, pairsPerMap = 1, cfg = cfg, maxTicks = 1_200,
+        )
+        assertEquals(2, basicVsDummy.total)
+        assertTrue(basicVsDummy.aWins >= basicVsDummy.bWins, "Basic 冒烟局不应劣于 Dummy: ${basicVsDummy.format()}")
+
+        val tacVsDummy = runSymmetric1v1(
+            "Tactical", { TacticalBotBrain() }, "Dummy", { DummyBotBrain() }, maps, pairsPerMap = 1, cfg = cfg, maxTicks = 1_200,
+        )
+        assertEquals(2, tacVsDummy.total)
+        assertTrue(tacVsDummy.aWins >= tacVsDummy.bWins, "Tactical 冒烟局不应劣于 Dummy: ${tacVsDummy.format()}")
+    }
+
+    @Tag("slow")
+    @Test
     fun `headless symmetric benchmark compares Dummy, Basic and Tactical across classic maps`() {
         val maps = listOf("Village10", "Bula00", "Cemetery04")
         val cfg = SimConfig(matchTimeoutMs = 90_000L, gameOverDelayMs = 0L)
@@ -518,6 +560,7 @@ class BotAiComparisonTest {
         maps: List<String>,
         pairsPerMap: Int,
         cfg: SimConfig,
+        maxTicks: Int = 2_800,
     ): MatchupReport {
         val specs = ArrayList<HeadlessMatchSpec>(maps.size * pairsPerMap * 2)
         val aTeamByIdx = IntArray(maps.size * pairsPerMap * 2)
@@ -537,7 +580,7 @@ class BotAiComparisonTest {
                     ),
                     seed = seed,
                     config = cfg,
-                    maxTicks = 2_800,
+                    maxTicks = maxTicks,
                 )
                 aTeamByIdx[idx++] = 0
                 // 反向换边: slot 0 = B (team 0), slot 1 = A (team 1)
@@ -550,7 +593,7 @@ class BotAiComparisonTest {
                     ),
                     seed = seed,
                     config = cfg,
-                    maxTicks = 2_800,
+                    maxTicks = maxTicks,
                 )
                 aTeamByIdx[idx++] = 1
             }

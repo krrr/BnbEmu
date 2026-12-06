@@ -72,14 +72,6 @@ val SetBomberEventReq = PKTHandler { c ->
     val launchDirection = if (hasLandingData) Decode1 else 0
     val flightRange = if (hasLandingData) Decode2 else 0
 
-    if (debugMode && isLaunchedBomb) {
-        Logger.debug(
-            "[op106] launched bomb: slot=$slotId origin=($originGridX,$originGridY) " +
-                "landing=($landingGridX,$landingGridY) dir=$launchDirection range=$flightRange " +
-                "token=$bombToken flags=0x${bombFlags.toString(16)}"
-        )
-    }
-
     // 防御式消费: 客户端未来追加字段时不影响下一包解析。
     if (readableBytes() > 0) skipBytes(readableBytes())
 
@@ -89,6 +81,7 @@ val SetBomberEventReq = PKTHandler { c ->
         battle.updateSlotGrid(slotId, originGridX, originGridY)
     }
 
+    val power = (bombFlags and 0x0F).coerceAtLeast(1)
     val bombId = battle.addBomb(
         slotId = slotId,
         gridX = landingGridX,
@@ -96,9 +89,25 @@ val SetBomberEventReq = PKTHandler { c ->
         isSpecial = isLaunchedBomb,
         bombId = bombToken,
         broadcastInitialState = false,
-        power = (bombFlags and 0x0F).coerceAtLeast(1),
+        power = power,
         isRemote = isRemoteBomb,
     )
+
+    if (bombId < 0) {
+        Logger.warn(
+            "[BattleAudit][op106] 真人放泡登记失败: slot=$slotId token=$bombToken " +
+                "origin=($originGridX,$originGridY) landing=($landingGridX,$landingGridY) " +
+                "flags=0x${bombFlags.toString(16)}"
+        )
+    } else if (debugMode) {
+        val launchSuffix = if (isLaunchedBomb) " dir=$launchDirection range=$flightRange" else ""
+        Logger.debug(
+            "[BattleAudit][op106->op139] +${battle.elapsedAuditMs()}ms slot=$slotId token=$bombToken " +
+                "bombId=$bombId origin=($originGridX,$originGridY) landing=($landingGridX,$landingGridY) " +
+                "power=$power ctx=$contextSlot flags=0x${bombFlags.toString(16)} " +
+                "launched=$isLaunchedBomb remote=$isRemoteBomb$launchSuffix"
+        )
+    }
 
     val pkt = SetBomberEvent(
         slotId = slotId,

@@ -7,6 +7,8 @@ import bnbemu.server.BattleSession
 import bnbemu.server.SlotMatchState
 import bnbemu.server.sim.BattleEventSink
 import bnbemu.server.sim.SimConfig
+import bnbemu.utils.debugMode
+import kotlin.math.abs
 import org.tinylog.kotlin.Logger
 
 /**
@@ -35,6 +37,10 @@ class BotBattleRunner(
         val brain: BotBrain,
         var udpSeq: Int = 1,
         var lastProbeAtMs: Long = 0L,
+        var lastGridRow: Int = Int.MIN_VALUE,
+        var lastGridCol: Int = Int.MIN_VALUE,
+        var lastAuditPosX: Int = Int.MIN_VALUE,
+        var lastAuditPosY: Int = Int.MIN_VALUE,
     )
 
     private val bots = linkedMapOf<Int, OnlineBotBinding>()
@@ -52,6 +58,9 @@ class BotBattleRunner(
             val seq = bot.udpSeq
             bot.udpSeq = (bot.udpSeq + 1) and 0xFF
             sendMove(slotId, bot.userId, posX, posY, action, seq)
+            if (debugMode) {
+                auditBotMove(bot, posX, posY, action, seq)
+            }
         }
 
         override fun onBombPlaced(slotId: Int, bombId: Int, row: Int, col: Int, power: Int) {
@@ -59,11 +68,24 @@ class BotBattleRunner(
         }
 
         override fun onItemPicked(slotId: Int, row: Int, col: Int, itemSeq: Int, itemType: Int) {
-            battle.broadcast(EatItemResult(slotId, row, col, itemSeq, itemType.coerceIn(0, 255)))
+            val wireType = itemType.coerceIn(0, 255)
+            battle.broadcast(EatItemResult(slotId, row, col, itemSeq, wireType))
+            if (debugMode) {
+                Logger.debug(
+                    "[BattleAudit][op143] +${battle.elapsedAuditMs()}ms Bot拾取道具: " +
+                        "slot=$slotId grid=($row,$col) seq=$itemSeq type=$wireType"
+                )
+            }
         }
 
         override fun onObstacleConsumed(slotId: Int, row: Int, col: Int) {
             battle.broadcast(EatObstacleResult(slotId, row, col))
+            if (debugMode) {
+                Logger.debug(
+                    "[BattleAudit][op144] +${battle.elapsedAuditMs()}ms Bot触发障碍: " +
+                        "slot=$slotId grid=($row,$col)"
+                )
+            }
         }
 
         override fun onActorTrapped(slotId: Int, posX: Int, posY: Int, attackerSlotId: Int) {
@@ -217,6 +239,43 @@ class BotBattleRunner(
             sim.setIntent(bot.slotId, intent)
             sim.stepSingleActorIntent(bot.slotId, clampedDt, onlineEventSink)
         }
+    }
+
+    private fun auditBotMove(bot: OnlineBotBinding, posX: Int, posY: Int, action: Int, seq: Int) {
+        val row = SimConfig.pixelToGridRow(posY, battle.boardHeight)
+        val col = SimConfig.pixelToGridCol(posX, battle.boardWidth)
+        if (bot.lastAuditPosX != Int.MIN_VALUE) {
+            val jumpDist = abs(posX - bot.lastAuditPosX) + abs(posY - bot.lastAuditPosY)
+            if (jumpDist >= SimConfig.CELL_PX) {
+                Logger.warn(
+                    "[BattleAudit][BotAnomaly] +${battle.elapsedAuditMs()}ms slot=${bot.slotId} " +
+                        "单步坐标跳变: (${bot.lastAuditPosX},${bot.lastAuditPosY})->($posX,$posY) " +
+                        "jump=${jumpDist}px action=$action udpSeq=$seq"
+                )
+            }
+        }
+        if (row != bot.lastGridRow || col != bot.lastGridCol) {
+            if (battle.wasBoxDestroyedAt(row, col)) {
+                Logger.debug(
+                    "[BattleAudit][BotMove] +${battle.elapsedAuditMs()}ms slot=${bot.slotId} " +
+                        "进入已毁方块格: (${bot.lastGridRow},${bot.lastGridCol})->($row,$col) " +
+                        "pos=($posX,$posY) action=$action udpSeq=$seq"
+                )
+            }
+            val sim = battle.sim
+            val canPassBox = sim.slot(bot.slotId)?.stats?.canPassBox ?: false
+            val cellOk = sim.board.isWalkable(row, col) || (canPassBox && sim.board.isDestructible(row, col))
+            if (!cellOk) {
+                Logger.warn(
+                    "[BattleAudit][BotAnomaly] +${battle.elapsedAuditMs()}ms slot=${bot.slotId} " +
+                        "踏入不可通行格: ($row,$col) pos=($posX,$posY) canPassBox=$canPassBox action=$action"
+                )
+            }
+        }
+        bot.lastGridRow = row
+        bot.lastGridCol = col
+        bot.lastAuditPosX = posX
+        bot.lastAuditPosY = posY
     }
 
     fun destroy() {

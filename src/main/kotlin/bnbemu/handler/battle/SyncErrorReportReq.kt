@@ -3,6 +3,7 @@ package bnbemu.handler.battle
 import bnbemu.netty.Decode1
 import bnbemu.netty.Decode4
 import bnbemu.netty.PKTHandler
+import org.tinylog.kotlin.Logger
 
 // ============================================================================
 // C→S op 149: 局内同步异常上报
@@ -45,7 +46,19 @@ val SyncErrorReportReq = PKTHandler { _ ->
     val param = Decode4
     if (readableBytes() > 0) skipBytes(readableBytes())
 
-    // 占位实现：局内异常上报暂不做回滚或惩罚处理（保留解析字段以便后续调试/审计接入）
-    @Suppress("UNUSED_VARIABLE")
-    val ignored = slotId + userId + errorCode + param
+    // 仅作同步异常审计记录，暂不做回滚或惩罚处理
+    Logger.warn(
+        "[BattleAudit][op149] 局内同步异常: slot=$slotId userId=$userId " +
+            "errorCode=$errorCode(${describeSyncError(errorCode)}) param=$param"
+    )
+}
+
+private fun describeSyncError(errorCode: Int): String = when (errorCode) {
+    0 -> "GameStart空槽/CBombBag泡池满或token未匹配"
+    1 -> "S139_SetBomberEvent槽位越界"
+    2 -> "S142_MovableBoxMove推箱校验失败"
+    3 -> "S143_EatItemResult道具校验失败"
+    4 -> "S144_EatObstacleResult目标格为空"
+    10 -> "本地玩家槽位映射不一致"
+    else -> "未知异常"
 }

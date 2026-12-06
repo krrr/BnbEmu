@@ -254,24 +254,37 @@ class MonsterBattleTest {
             assertEquals(expectedTail1, r.tail1)
             assertNotNull(MapCatalog.monsterStageOf(MapCatalog.refByName(name)!!.mapId))
         }
-        for ((group, count, randomName) in listOf(
-            Triple("MonSeal", 27, "MonSealRandom"),
-            Triple("MonTurtle", 24, "MonTurtleRandom"),
-            Triple("MonRobot", 18, "MonRobotRandom"),
+        // fxdynmapinfo 更新后, 三个raid主题的真实 stage 名是 M_S_/M_T_/M_R_* (不再是 'npc'),
+        // 且可玩关卡已扩到 Seal=37 / Turtle=27 / Robot=27 (Seal 的 96..99 是附加地面关)。
+        data class RaidGroup(val group: String, val count: Int, val stagePrefix: String, val randomName: String)
+        for (g in listOf(
+            RaidGroup("MonSeal", 37, "M_S_", "MonSealRandom"),
+            RaidGroup("MonTurtle", 27, "M_T_", "MonTurtleRandom"),
+            RaidGroup("MonRobot", 27, "M_R_", "MonRobotRandom"),
         )) {
-            val groupRecs = playable.filter { it.group == group && it.subtype == 0 }
-            assertEquals(count, groupRecs.size, "$group playable count")
-            for (i in 1..count) {
-                val r = byName.getValue(group + i.toString().padStart(2, '0'))
-                assertEquals(group, r.group)
-                assertEquals("npc", r.stage)
-                assertEquals(if (i % 3 == 1) 1 else 0, r.tail1)
-                assertTrue(r.sortOrder > 0)
+            val groupRecs = playable.filter { it.group == g.group && it.subtype == 0 }
+            assertEquals(g.count, groupRecs.size, "${g.group} playable count")
+
+            // 主线每三关一组：普通 / 普通 / Boss，只有组首关 tail1=1；Seal 最后 4 关(96..99)全是普通关。
+            val regularCount = if (g.group == "MonSeal") g.count - 4 else g.count
+            groupRecs.take(regularCount).forEachIndexed { idx, r ->
+                assertEquals(g.group, r.group, r.name)
+                assertEquals(g.stagePrefix + (if (idx % 3 == 2) "BossStage" else "NormalStage"), r.stage, r.name)
+                assertEquals(if (idx % 3 == 0) 1 else 0, r.tail1, r.name)
+                assertTrue(r.sortOrder > 0, r.name)
             }
-            val rand = byName.getValue(randomName)
-            assertEquals(group, rand.group)
+            groupRecs.drop(regularCount).forEachIndexed { idx, r ->
+                assertEquals("MonSeal${96 + idx}", r.name)
+                assertEquals(g.stagePrefix + "NormalStage", r.stage, r.name)
+                assertEquals(1, r.tail1, r.name)
+                assertTrue(r.sortOrder > 0, r.name)
+            }
+
+            val rand = byName.getValue(g.randomName)
+            assertEquals(g.group, rand.group)
             assertEquals(6, rand.subtype)
             assertEquals(0, rand.sortOrder)
+            assertEquals(g.stagePrefix + "NormalStage", rand.stage)
         }
     }
 
@@ -333,9 +346,10 @@ class MonsterBattleTest {
         assertEquals(pen01Stage.playTimeMs, createdRoom.battle!!.config.matchTimeoutMs)
         assertTrue(createdRoom.battle!!.monster!!.controlGranted)
 
-        // Verify [111, 112, 100, 136] followed immediately by initialCount x 178 (NO waiting for C149!)
-        assertEquals(listOf(111, 112, 100, 136), startOps.take(4))
-        val controlPkts = startPackets.drop(4)
+        // Verify [111, 112, 100, 136, 175] followed immediately by initialCount x 178 (NO waiting for C149!)
+        // 175 = 飞机空投配置, 与真端 LaunchGameStage 末尾的 SendAirplaneItemProb 同一位置
+        assertEquals(listOf(111, 112, 100, 136, 175), startOps.take(5))
+        val controlPkts = startPackets.drop(5)
         assertEquals(pen01Stage.initialCount, controlPkts.size)
         controlPkts.forEachIndexed { expectedId, pkt ->
             assertEquals(178, opcodeOf(pkt))
