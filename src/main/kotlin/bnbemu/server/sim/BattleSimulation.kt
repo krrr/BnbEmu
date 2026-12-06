@@ -40,7 +40,9 @@ class BattleSimulation(
     /** `cellIndex -> bombPool` 下标（`-1` 表示该格无活跃水泡），实现 O(1) 碰撞与连锁查询。 */
     private val bombIndexAtCell: IntArray = IntArray(width * height) { -1 }
     private val activeBombsBySlot: IntArray = IntArray(MAX_SESSION_SLOTS)
-    private val nextBotBombSeq: IntArray = IntArray(MAX_SESSION_SLOTS)
+
+    /** 玩家与 Bot 共用的服务端单调递增水泡 ID 计数器（`1000..0x5FFF`）。 */
+    private var nextBombId: Int = SimConfig.SERVER_BOMB_ID_FIRST
 
     // 连锁引爆队列工作区（存 bombPool 内待引爆的水泡的 id / 坐标 / 威力，零分配）
     private var chainRows = IntArray(DEFAULT_BOMB_CAPACITY)
@@ -124,7 +126,7 @@ class BattleSimulation(
         board.flameWindowMs = config.flameWindowMs
         board.reset(initialTiles, precomputedItems)
         clearBombs()
-        nextBotBombSeq.fill(0)
+        nextBombId = SimConfig.SERVER_BOMB_ID_FIRST
 
         for (s in slots) s.resetEmpty()
         for (spec in slotSpecs) {
@@ -244,8 +246,27 @@ class BattleSimulation(
 
     fun clearDynamicState() {
         clearBombs()
+        nextBombId = SimConfig.SERVER_BOMB_ID_FIRST
         board.clearDynamicState()
         invalidateDangerCache()
+    }
+
+    /**
+     * 从 `1000..0x5FFF` 单调递增分配全局水泡 ID（供玩家与 Bot 共用）。
+     * 与 `bombToken` 完全解耦，且避开 `600..999` 炮台区间与 `0x6000..0x7FFF` 怪物区间。
+     */
+    fun allocateBombId(): Int {
+        val span = SimConfig.SERVER_BOMB_ID_LAST - SimConfig.SERVER_BOMB_ID_FIRST + 1
+        repeat(span) {
+            val candidate = nextBombId
+            nextBombId = if (candidate >= SimConfig.SERVER_BOMB_ID_LAST) {
+                SimConfig.SERVER_BOMB_ID_FIRST
+            } else {
+                candidate + 1
+            }
+            if (findBombById(candidate) == null) return candidate
+        }
+        return -1
     }
 
     fun invalidateDangerCache() {
@@ -876,9 +897,10 @@ class BattleSimulation(
         if (activeBombCount >= bombPool.size && !ensureBombCapacity()) return -1
 
         val effPower = power.coerceIn(1, 15)
-        val token = slotId + 8 * nextBotBombSeq[slotId]++
+        val bombId = allocateBombId()
+        if (bombId < 0) return -1
         addBombInternal(
-            bombId = token,
+            bombId = bombId,
             ownerSlotId = slotId,
             row = row,
             col = col,
@@ -889,8 +911,8 @@ class BattleSimulation(
             isRemote = false,
             isSpecial = false,
         )
-        sink?.onBombPlaced(slotId, token, row, col, effPower)
-        return token
+        sink?.onBombPlaced(slotId, bombId, row, col, effPower)
+        return bombId
     }
 
     /** 通用放泡登记（供在线真人/脚本/怪物水泡共用）。 */

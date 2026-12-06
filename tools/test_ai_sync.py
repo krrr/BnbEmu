@@ -5,11 +5,11 @@
   1) 不再收到任何周期性 S→C op 172 广播（CA.exe 0x00559FA1 证实 op 172 = MapEventSync 地图事件
      时间轴同步, 与 AI/道具抛掷无关; 客户端 AI 完全本地运行, 不需要服务端喂包）;
   2) 第一轮发出 C→S op 106 (SetBomberEventReq, slot=4, bombToken=4) 后,
-     收到 S→C op 139 (SetBomberEvent) 回显, 且载荷与 tst.pcap stream4 抓包逐位元组一致;
-  3) 2.8s 倒计时到期后, 收到 S→C op 138 (SetBombState, bombId=4, state=0),
+     收到 S→C op 139 (SetBomberEvent) 回显, 第 3 栏原样回显 bombToken=4, 第 10 栏为服务端解耦分配的 bombId (>=1000);
+  3) 2.8s 倒计时到期后, 收到 S→C op 138 (SetBombState, state=0), 其 bombId 与第一轮 op 139 分配的一致,
      且不会误发 S→C op 148 (DropObstacleResult, 避免在地面错误生成香蕉皮/图钉);
-  4) 第二轮发出 C→S op 106 (slot=4, bombToken=12=4+8) 后,
-     收到 S→C op 139 回显且第 3 栏 bombToken=12、第 10 栏 bombId=12。
+  4) 第二轮发出 C→S op 106 (slot=4, bombToken=12) 后,
+     收到 S→C op 139 回显且第 3 栏 bombToken=12、第 10 栏 bombId 为单调递增的 id1 + 1。
 
 用法: 先 `mvn exec:java` 启动模拟器, 再 `python tools/test_ai_sync.py`
 """
@@ -23,14 +23,27 @@ BANNER_BODY = bytes.fromhex('0000120012000000000100000000000037000000')
 
 # tst.pcap stream4 真实 C→S op 106 载荷 (含 2B opcode): slot=4, bombToken=4, gridX=1, gridY=12
 OP106_SLOT4_R1 = bytes.fromhex('a503 a569 5e 96ca5391 5b 56 5a 5b'.replace(' ', ''))
-# 真实 S→C op 139 回显 (含 2B opcode), 同一对
-OP139_SLOT4_R1 = bytes.fromhex(
-    'a5e2 a569 5e 96ca5391 96ca5395 96ca5395 5b 56 5a 5b a56d a569 5a'.replace(' ', ''))
-
-# 第二轮放泡: slot=4, bombToken=12 (0x96CA5395 ^ 12 = 0x96CA5399), bombId=12 (0xA569 ^ 12 = 0xA565)
+# 第二轮放泡: slot=4, bombToken=12 (0x96CA5395 ^ 12 = 0x96CA5399)
 OP106_SLOT4_R2 = bytes.fromhex('a503 a569 5e 96ca5399 5b 56 5a 5b'.replace(' ', ''))
-OP139_SLOT4_R2 = bytes.fromhex(
-    'a5e2 a569 5e 96ca5399 96ca5395 96ca5395 5b 56 5a 5b a565 a569 5a'.replace(' ', ''))
+
+
+def parse_op139(payload):
+    # [2B op][E2 ctx][E1 slot][E4 bombToken][E4 srcX][E4 srcY][E1 gx][E1 gy][E1 sq][E1 flags][E2 bombId]...
+    body = payload[2:]
+    ctx = struct.unpack('>H', body[0:2])[0] ^ 0xA569
+    slot = body[2] ^ 0x5A
+    token = struct.unpack('>I', body[3:7])[0] ^ 0x96CA5395
+    gx = body[15] ^ 0x5A
+    gy = body[16] ^ 0x5A
+    bomb_id = struct.unpack('>H', body[19:21])[0] ^ 0xA569
+    return {'ctx': ctx, 'slot': slot, 'token': token, 'grid': (gx, gy), 'bomb_id': bomb_id}
+
+
+def parse_op138(payload):
+    body = payload[2:]
+    bomb_id = struct.unpack('>H', body[0:2])[0] ^ 0xA569
+    state = body[2] ^ 0x5A
+    return bomb_id, state
 
 
 def build_c2s_frame(seq, payload, uid=198):
@@ -89,17 +102,21 @@ def main():
     op139_list = [p['p'] for p in pkts if p['crc_ok']
                   and struct.unpack('>H', p['p'][:2])[0] ^ 0xA569 == 139]
     assert len(op139_list) >= 2, f'未收到两轮 op 139 (SetBomberEvent) 回显, got={len(op139_list)}'
-    assert op139_list[0] == OP139_SLOT4_R1, \
-        f'第一轮 op 139 载荷与抓包不一致:\n  got {op139_list[0].hex(" ")}\n  exp {OP139_SLOT4_R1.hex(" ")}'
-    print(f'[AiSync] 第一轮 op 106 → op 139 回显逐位元组与抓包一致 ✓ ({len(op139_list[0])}B)')
+    r1 = parse_op139(op139_list[0])
+    assert r1['slot'] == 4 and r1['token'] == 4 and r1['grid'] == (1, 12), f'第一轮 op 139 字段异常: {r1}'
+    assert r1['bomb_id'] >= 1000, f'第一轮 bombId 应由服务端解耦分配 (>=1000): {r1}'
+    print(f"[AiSync] 第一轮 op 106 → op 139 回显通过 ✓ (token={r1['token']}, bombId={r1['bomb_id']})")
 
-    assert 138 in ops, f'未收到 2.8s 到期引爆包 op 138 (SetBombState), ops={ops}'
+    op138_list = [parse_op138(p['p']) for p in pkts if p['crc_ok']
+                  and struct.unpack('>H', p['p'][:2])[0] ^ 0xA569 == 138]
+    assert (r1['bomb_id'], 0) in op138_list, f'未收到对应 bombId={r1["bomb_id"]} 的 2.8s 到期引爆包 op 138, got={op138_list}'
     assert 148 not in ops, f'不应发送 op 148 (DropObstacleResult), ops={ops}'
-    print('[AiSync] 收到 2.8s 到期引爆包 op 138 (SetBombState) 且未误发 op 148 ✓')
+    print(f"[AiSync] 收到 2.8s 到期引爆包 op 138 (bombId={r1['bomb_id']}, state=0) 且未误发 op 148 ✓")
 
-    assert op139_list[1] == OP139_SLOT4_R2, \
-        f'第二轮 op 139 (bombToken=12, bombId=12) 载荷不一致:\n  got {op139_list[1].hex(" ")}\n  exp {OP139_SLOT4_R2.hex(" ")}'
-    print('[AiSync] 第二轮 op 106 → op 139 (bombToken=12, bombId=12) 验证通过 ✓')
+    r2 = parse_op139(op139_list[1])
+    assert r2['slot'] == 4 and r2['token'] == 12 and r2['bomb_id'] == r1['bomb_id'] + 1, \
+        f'第二轮 op 139 未保持 bombToken=12 且 bombId 单调递增: r1={r1}, r2={r2}'
+    print(f"[AiSync] 第二轮 op 106 → op 139 验证通过 ✓ (token={r2['token']}, bombId={r2['bomb_id']})")
 
     s.close()
     print('[AiSync] AI 放泡与引爆同步测试全部通过！ALL PASS ✓')

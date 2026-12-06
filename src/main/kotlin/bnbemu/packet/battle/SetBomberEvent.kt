@@ -36,7 +36,7 @@ const val BOMB_SHAPE_HOLLOW_RECT = 2
 //
 //   - contextSlot       (第1栏 E2): 客户端 `CGameContext` 在 `CGameStage` 里的槽号 (0/1/2), 客户端
 //                                   `sub_54A3EA` 开头用 `sub_532BC3(ctx)` 校验, 不符整包丢弃。
-//   - bombToken         (第3栏 E4): 必须原样回显客户端 op 106 传来的 bombToken (slotId + 8*k), 怪物泡复用 bombId
+//   - bombToken         (第3栏 E4): 必须原样回显客户端 op 106 传来的 bombToken (slotId + stride*k), 服务端 Bot / 怪物泡复用 bombId
 //   - sourceX/Y         (第4/5栏 E4): 水泡起飞点像素坐标 (地图脚本炮台用, 玩家/怪物泡为 0)
 //   - isSquareExplosion (第8栏 E1): `sub_54A3EA` 的 `v10` → `sub_45AB56` 写入 `bomb+104`。
 //                                   非 0 时 `sub_564622` (L303865) 走实心方块爆炸 (半径 = power),

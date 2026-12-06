@@ -56,6 +56,13 @@ data class SimConfig(
         const val MIN_POS_X = 0
         const val MIN_POS_Y = CELL_PX - 1
 
+        /**
+         * 服务端单调递增水泡 ID 区间（`1000..0x5FFF`，含端点）：
+         * 全量玩家（op 106）与 Bot 放泡统一在此分配，与 `600..999` 炮台泡、`0x6000..0x7FFF` 怪物泡彻底隔离。
+         */
+        const val SERVER_BOMB_ID_FIRST = 1000
+        const val SERVER_BOMB_ID_LAST = 0x5FFF
+
         fun pixelToGridCol(posX: Int, cols: Int = DEFAULT_BOARD_COLS): Int =
             ((posX + CELL_PX / 2) / CELL_PX).coerceIn(0, cols - 1)
 

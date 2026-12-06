@@ -8,6 +8,7 @@ import bnbemu.packet.battle.bombFlagLaunched
 import bnbemu.server.BattleSession
 import bnbemu.server.Room
 import bnbemu.server.sim.SimBomb
+import bnbemu.server.sim.SimConfig
 import bnbemu.service.PlayerService
 import io.netty.buffer.Unpooled
 import io.netty.channel.embedded.EmbeddedChannel
@@ -215,24 +216,25 @@ class DartDetonationTest {
             flightRange = 2000
         )
         with(SetBomberEventReq) { Unpooled.wrappedBuffer(op106Body).handle(cs) }
-        awaitBomb(activeBattle, 40)
-        assertTrue(activeBattle.launchedBombActivationPending(40))
+        val bombId = SimConfig.SERVER_BOMB_ID_FIRST
+        awaitBomb(activeBattle, bombId)
+        assertTrue(activeBattle.launchedBombActivationPending(bombId))
         ch.outboundMessages().clear()
 
-        val op108Body = encodeOp108Body(targetObjectId = 40, gridX = 6, gridY = 4, delayMs = 0)
+        val op108Body = encodeOp108Body(targetObjectId = bombId, gridX = 6, gridY = 4, delayMs = 0)
         val hitBuf = Unpooled.wrappedBuffer(op108Body)
         with(BombHitReq) { hitBuf.handle(cs) }
 
         assertEquals(0, hitBuf.readableBytes())
-        assertTrue(activeBattle.getBomb(40) == null, "半路撞图钉应按 bombId 命中并从活跃水泡池移除")
-        assertFalse(activeBattle.launchedBombActivationPending(40), "提前引爆必须取消待执行的落地激活排程")
-        assertFalse(activeBattle.activateLaunchedBomb(40), "取消后不得再补发 state=1")
+        assertTrue(activeBattle.getBomb(bombId) == null, "半路撞图钉应按 bombId 命中并从活跃水泡池移除")
+        assertFalse(activeBattle.launchedBombActivationPending(bombId), "提前引爆必须取消待执行的落地激活排程")
+        assertFalse(activeBattle.activateLaunchedBomb(bombId), "取消后不得再补发 state=1")
 
         val sent = ch.outboundMessages().toList()
         assertEquals(1, sent.size, "发送者必须立刻收到 op138 state=0 解锁 bomb+240")
         val pkt = sent[0] as PKT
         assertEquals(138, OpcodeManager.getSendOp(pkt::class.java))
-        assertEquals(encode(SetBombState(40, state = 0)).toHexString(), encode(pkt).toHexString())
+        assertEquals(encode(SetBombState(bombId, state = 0)).toHexString(), encode(pkt).toHexString())
     }
 
     @Test
@@ -265,19 +267,20 @@ class DartDetonationTest {
             flightRange = 2000
         )
         with(SetBomberEventReq) { Unpooled.wrappedBuffer(op106Body).handle(cs) }
-        awaitBomb(activeBattle, 40)
+        val bombId = SimConfig.SERVER_BOMB_ID_FIRST
+        awaitBomb(activeBattle, bombId)
         ch.outboundMessages().clear()
 
-        val hitBuf = Unpooled.wrappedBuffer(encodeOp108Body(targetObjectId = 40, gridX = 6, gridY = 4, delayMs = 0))
+        val hitBuf = Unpooled.wrappedBuffer(encodeOp108Body(targetObjectId = bombId, gridX = 6, gridY = 4, delayMs = 0))
         with(BombHitReq) { hitBuf.handle(cs) }
 
         assertEquals(0, hitBuf.readableBytes())
-        assertTrue(activeBattle.getBomb(40) == null, "必须先按 id 命中半路早爆的发射泡 40")
+        assertTrue(activeBattle.getBomb(bombId) == null, "必须先按 id 命中半路早爆的发射泡")
         assertNotNull(activeBattle.getBomb(41), "途经格上另一颗静止泡 41 不得被误炸")
-        assertFalse(activeBattle.launchedBombActivationPending(40))
+        assertFalse(activeBattle.launchedBombActivationPending(bombId))
         val sent = ch.outboundMessages().toList()
         assertEquals(1, sent.size)
-        assertEquals(encode(SetBombState(40, state = 0)).toHexString(), encode(sent[0] as PKT).toHexString())
+        assertEquals(encode(SetBombState(bombId, state = 0)).toHexString(), encode(sent[0] as PKT).toHexString())
     }
 
     @Test

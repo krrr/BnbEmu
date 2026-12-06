@@ -449,7 +449,6 @@ class BattleSession(
     var botRunner: BotBattleRunner? = null
         internal set
 
-    private var nextBombId = 0
     private var nextMonsterBombId = MONSTER_BOMB_ID_FIRST
 
     /** 活跃水泡数量（只读，底层权威存储位于 [sim]）。 */
@@ -1464,9 +1463,10 @@ class BattleSession(
         assertInEventLoop()
         if (isDestroyed) return -1
         val now = nowMs()
-        val id = bombId ?: nextBombId++
-        if (id >= nextBombId) {
-            nextBombId = id + 1
+        val id = bombId ?: sim.allocateBombId()
+        if (id < 0) {
+            Logger.warn("[BattleSession] addBomb 失败: 无法分配有效 bombId")
+            return -1
         }
         val registered = sim.registerBomb(
             bombId = id,
@@ -1663,7 +1663,7 @@ class BattleSession(
     fun activeBombCountForSlot(slotId: Int): Int = sim.activeBombCountForSlot(slotId)
 
     /** 广播服务端 Bot 放泡的 S→C op 139 [SetBomberEvent]（水泡实体已直接登记于 [sim]）。 */
-    internal fun broadcastBotBombPlaced(slotId: Int, bombToken: Int, gridRow: Int, gridCol: Int, power: Int) {
+    internal fun broadcastBotBombPlaced(slotId: Int, bombId: Int, gridRow: Int, gridCol: Int, power: Int) {
         assertInEventLoop()
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
         val effectivePower = power.coerceIn(1, 15)
@@ -1672,15 +1672,15 @@ class BattleSession(
                 slotId = slotId,
                 originGridX = gridRow,
                 originGridY = gridCol,
-                bombToken = bombToken,
-                bombId = bombToken,
+                bombToken = bombId,  // 其他远程玩家/bot把id传给token没有影响，只有自己放泡才需要正确传tokne
+                bombId = bombId,
                 contextSlot = contextSlot,
                 bombFlags = effectivePower,
             )
         )
         if (debugMode) {
             Logger.debug(
-                "[BattleAudit][op139] +${elapsedAuditMs()}ms Bot放泡广播: slot=$slotId bombId=$bombToken " +
+                "[BattleAudit][op139] +${elapsedAuditMs()}ms Bot放泡广播: slot=$slotId bombId=$bombId " +
                     "grid=($gridRow,$gridCol) power=$effectivePower ctx=$contextSlot " +
                     "activeBombs=${sim.activeBombCount}"
             )
@@ -1688,7 +1688,7 @@ class BattleSession(
     }
 
     /**
-     * 服务端 Bot 放泡：委托 [sim] 唯一水泡池分配并登记，然后广播 S→C op 139 [SetBomberEvent]。
+     * 服务端 Bot 放泡：委托 [sim] 唯一水泡池分配全局唯一 `bombId` 并登记，然后广播 S→C op 139 [SetBomberEvent]。
      * 2.8s 后由 [onTick] 通过 [sim.advanceBombsAt] 自动广播 op 138 state=0 引爆，与真人水泡共用同一状态机。
      */
     fun placeBotBomb(
@@ -1705,16 +1705,16 @@ class BattleSession(
 
         val effectivePower = power.coerceIn(1, 15)
         sim.syncClock(nowMs)
-        val bombToken = sim.placeBotBomb(
+        val bombId = sim.placeBotBomb(
             slotId = slotId,
             row = gridRow,
             col = gridCol,
             power = effectivePower,
         )
-        if (bombToken < 0) return -1
+        if (bombId < 0) return -1
 
-        broadcastBotBombPlaced(slotId, bombToken, gridRow, gridCol, effectivePower)
-        return bombToken
+        broadcastBotBombPlaced(slotId, bombId, gridRow, gridCol, effectivePower)
+        return bombId
     }
 
     /** 将服务端 Bot 置入被水泡困住态并广播 S→C op 146 state=2。 */
@@ -1741,9 +1741,8 @@ class BattleSession(
     /**
      * 炮台泡的 bombId 循环计数（[MAP_SCRIPT_BOMB_ID_FIRST]..[MAP_SCRIPT_BOMB_ID_LAST]）。
      *
-     * 与玩家泡的 [nextBombId] 完全隔离：玩家泡的 id 来自 `bombToken`（`slotId + 8*k`），
-     * 而炮台泡必须落在这段「动态对象预留区」里（客户端 `CMapPublicValue` 是 1000 条表，
-     * 0..599 给棋盘自带条目，600..999 才是动态的）。
+     * 与玩家/Bot 泡完全隔离：玩家与 Bot 统一由 `sim.allocateBombId()` 在 `1000..0x5FFF` 单调分配，
+     * 而炮台泡固定使用 `600..999`（客户端 `CMapPublicValue` 的动态对象预留区）。
      */
     private var nextScriptBombId = MAP_SCRIPT_BOMB_ID_FIRST
 
