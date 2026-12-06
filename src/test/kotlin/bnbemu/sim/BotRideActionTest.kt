@@ -30,6 +30,8 @@ import bnbemu.server.sim.BattleSimulation
 import bnbemu.server.sim.SimConfig
 import bnbemu.server.sim.SimSlotSpec
 import bnbemu.service.PlayerService
+import bnbemu.utils.RoomConfig
+import bnbemu.utils.ServerConfig
 import io.netty.buffer.ByteBuf
 import io.netty.buffer.Unpooled
 import io.netty.channel.embedded.EmbeddedChannel
@@ -457,6 +459,8 @@ class BotRideActionTest {
         OpcodeManager.init()
         PlayerService.repository = InMemoryPlayerRepository()
         Room.leave()
+        // 本用例只关心自己手动加入的 Bot：关掉「建房自动补位机器人」，否则槽位与 UDP 计数都会被干扰。
+        ServerConfig.overrideRoom(RoomConfig(autoBotCount = 0))
         val cs = ClientSocket()
         val ch = EmbeddedChannel(cs)
         try {
@@ -612,6 +616,7 @@ class BotRideActionTest {
         } finally {
             Room.leave()
             PlayerService.repository = InMemoryPlayerRepository()
+            ServerConfig.resetToDefaults()
             if (ch.isOpen) ch.finishAndReleaseAll()
         }
     }

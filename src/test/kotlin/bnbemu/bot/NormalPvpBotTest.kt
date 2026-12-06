@@ -39,6 +39,8 @@ import bnbemu.server.color
 import bnbemu.server.sim.SimConfig
 import bnbemu.server.state
 import bnbemu.service.PlayerService
+import bnbemu.utils.RoomConfig
+import bnbemu.utils.ServerConfig
 import io.netty.buffer.ByteBuf
 import io.netty.buffer.Unpooled
 import io.netty.channel.embedded.EmbeddedChannel
@@ -70,6 +72,8 @@ class NormalPvpBotTest {
     fun setUp() {
         PlayerService.repository = InMemoryPlayerRepository()
         Room.leave()
+        // 本用例集手工管理槽位：关掉「建房自动补位机器人」，避免与 Config.yaml 的实际配置耦合。
+        ServerConfig.overrideRoom(RoomConfig(autoBotCount = 0))
         cs = ClientSocket()
         ch = EmbeddedChannel(cs)
         human = PlayerService.registerProfile(
@@ -82,6 +86,7 @@ class NormalPvpBotTest {
     fun tearDown() {
         Room.leave()
         PlayerService.repository = InMemoryPlayerRepository()
+        ServerConfig.resetToDefaults()
         if (ch.isOpen) ch.finishAndReleaseAll()
     }
 

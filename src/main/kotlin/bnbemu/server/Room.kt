@@ -190,6 +190,7 @@ class Room(
                 color = 0
             }
         }
+        autoFillServerBots()
     }
 
     /**
@@ -375,6 +376,50 @@ class Room(
         }
         Logger.info("[Room] 服务端 Bot 离座 slot=$slotIdx name='${bot.profile.charName}' banned=$banned")
         return true
+    }
+
+    /**
+     * 建房时按配置自动补位服务端 Bot（普通 PvP 房专用，见 [RoomConfig.autoBotCount]）。
+     *
+     * 阵营按「对手-房主」交替分配，让默认 3 个 Bot 形成 2v2 而不是一边倒：
+     * 第 1 个与房主敌对、第 2 个与房主同队、第 3 个再次敌对……单数名额始终凑出两个阵营，
+     * 满足 [validateNormalPvpStart] 的「至少两队」校验。
+     *
+     * 建房链调用时应传 `broadcast = false`：紧随其后的 [sendRoomEntryChain] 会逐槽把
+     * op 100 / 104 / 105 / 102 一并下发，避免重复广播。
+     *
+     * @return 实际入座的槽号列表（按入座顺序）；关闭或模式不符时为空。
+     */
+    fun autoFillServerBots(
+        count: Int = ServerConfig.current.room.autoBotCount,
+        brainId: String = ServerConfig.current.room.autoBotBrain,
+        bomber: Int = ServerConfig.current.room.autoBotBomber,
+        broadcast: Boolean = false,
+    ): List<Int> {
+        assertInEventLoop()
+        if (!isNormalPvp || battle != null) return emptyList()
+        val want = count.coerceIn(0, MAX_SESSION_SLOTS - 1)
+        if (want == 0) return emptyList()
+
+        val resolvedBrainId = brainId.trim().lowercase().takeIf { BotBrainRegistry.exists(it) } ?: run {
+            Logger.warn(
+                "[Room] 配置的自动 Bot 大脑 '$brainId' 不存在（可用: " +
+                    "${BotBrainRegistry.registeredIds().sorted()}），回落 ${BotBrainRegistry.DEFAULT_BRAIN_ID}"
+            )
+            BotBrainRegistry.DEFAULT_BRAIN_ID
+        }
+
+        val chiefColor = slots[chiefSlotIndex()].color.toInt() and SLOT_COLOR_MASK
+        val opponentColor = defaultOpponentColor(chiefColor)
+        val added = ArrayList<Int>(want)
+        repeat(want) { _ ->
+            addServerBot(color = opponentColor, brainId = resolvedBrainId, bomber = bomber, broadcast = broadcast)?.let { added += it }
+        }
+        Logger.info(
+            "[Room] 自动补位 Bot $want 个 -> 入座 slots=$added brain='$resolvedBrainId' " +
+                "(配置 autoBotCount=${ServerConfig.current.room.autoBotCount})"
+        )
+        return added
     }
 
     fun setSlotReady(slotIdx: Int, ready: Boolean, broadcast: Boolean = true): Boolean {

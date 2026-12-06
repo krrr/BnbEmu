@@ -15,6 +15,15 @@ player:
   defaultCash: 0
   defaultLevel: 5
 
+# 房间默认行为（仅普通 PvP 房生效，练习房 / 激战 / 怪物模式布局固定）
+room:
+  # 创建普通 PvP 房时自动入座的服务端 Bot 数量（0 = 关闭；上限 7）
+  autoBotCount: 3
+  # Bot 使用的大脑：dummy / basic / tactical（默认）
+  autoBotBrain: tactical
+  # Bot 使用的角色，见CharacterType
+  autoBotBomber: 10
+
 # 单局战斗与结算参数
 battle:
   matchTimeoutMs: 180000

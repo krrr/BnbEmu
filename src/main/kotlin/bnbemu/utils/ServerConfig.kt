@@ -1,5 +1,6 @@
 package bnbemu.utils
 
+import bnbemu.domain.CharacterType
 import bnbemu.domain.DEFAULT_LEVEL
 import bnbemu.domain.DEFAULT_LUCCI
 import bnbemu.server.BattleConfig
@@ -46,6 +47,19 @@ data class NetworkConfig(
     val battleUdpBasePort: Int = 3840,
 )
 
+/**
+ * 房间默认行为配置（目前只有「建房自动补位机器人」）。
+ *
+ * 仅作用于普通 PvP 房（`sessionMode=1` + `sessionType=0`）；练习房 / 激战 / 怪物模式的槽位布局固定，不受影响。
+ */
+data class RoomConfig(
+    /** 创建普通 PvP 房时自动入座的服务端 Bot 数量（0 = 不自动添加，上限 7）。 */
+    val autoBotCount: Int = 3,
+    /** 自动入座 Bot 使用的大脑 ID（`dummy` / `basic` / `tactical`）；非法值回落 `dummy`。 */
+    val autoBotBrain: String = "tactical",
+    val autoBotBomber: Int = CharacterType.PoshEvie.value,
+)
+
 data class AppConfig(
     val debugMode: Boolean = true,
     val showDecValue: Boolean = false,
@@ -53,6 +67,7 @@ data class AppConfig(
     val player: PlayerDefaultsConfig = PlayerDefaultsConfig(),
     val battle: BattleConfig = BattleConfig(),
     val network: NetworkConfig = NetworkConfig(),
+    val room: RoomConfig = RoomConfig(),
 )
 
 /**
@@ -81,6 +96,17 @@ object ServerConfig {
         val defaults = AppConfig()
         current = defaults
         return defaults
+    }
+
+    /**
+     * 运行时覆盖房间默认行为（不读文件，其余配置保持不变）。
+     *
+     * 主要给测试用：用例需要「建房不自动补位机器人」时传 `RoomConfig(autoBotCount = 0)`，
+     * 避免被工程根目录 `Config.yaml` 里的实际值影响。
+     */
+    fun overrideRoom(room: RoomConfig): AppConfig {
+        current = current.copy(room = room)
+        return current
     }
 
     private fun loadFromFile(path: Path, logResult: Boolean): AppConfig {
@@ -125,6 +151,7 @@ object ServerConfig {
         val playerNode = root.childMap("player")
         val battleNode = root.childMap("battle")
         val networkNode = root.childMap("network")
+        val roomNode = root.childMap("room")
 
         return AppConfig(
             debugMode = root.bool("debugMode", defaults.debugMode, sourceName),
@@ -142,6 +169,13 @@ object ServerConfig {
                 battleUdpHost = networkNode.str("battleUdpHost", defaults.network.battleUdpHost, sourceName),
                 battleUdpBasePort = networkNode.int("battleUdpBasePort", defaults.network.battleUdpBasePort, sourceName)
                     .coerceIn(1024, 65500),
+            ),
+            room = RoomConfig(
+                autoBotCount = roomNode.int("autoBotCount", defaults.room.autoBotCount, sourceName)
+                    .coerceIn(0, 7),
+                autoBotBrain = roomNode.str("autoBotBrain", defaults.room.autoBotBrain, sourceName),
+                autoBotBomber = roomNode.int("autoBotBomber", defaults.room.autoBotBomber, sourceName)
+                    .coerceIn(0, 32),
             ),
         )
     }
