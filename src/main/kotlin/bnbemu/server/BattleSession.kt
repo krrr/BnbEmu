@@ -1456,8 +1456,7 @@ class BattleSession(
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
         val state = slotStates.getOrNull(slotId) ?: return
         if (!state.hasSeat || !state.isAlive) return
-        if (!sim.isRiding(slotId)) return
-        sim.setRiding(slotId, riding = false)
+        if (!sim.dismountActor(slotId, posX, posY, sink = null)) return
         if (posX >= 0 && posY >= 0) {
             dismountBomber(slotId, posX, posY)
         }

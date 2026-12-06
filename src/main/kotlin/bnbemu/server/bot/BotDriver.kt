@@ -206,7 +206,7 @@ class BotBattleRunner(
                 sendProbe(bot.slotId)
             }
 
-            if (state.isTrapped) continue
+            if (state.isTrapped || sim.isRideAnimLocked(bot.slotId)) continue
 
             val view = sim.observationView(bot.slotId)
             val intent = runCatching { bot.brain.decideBattle(view) }.getOrElse { e ->

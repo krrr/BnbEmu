@@ -137,6 +137,7 @@ class BattleSimulation(
             s.isTrapped = false
             s.trappedUntilMs = 0L
             s.dismountInvulnUntilMs = 0L
+            s.rideAnimLockUntilMs = 0L
             s.stats = ActorBattleStats.fromBase(BattleAttrCatalog.bomberStats(spec.bomberId))
             val (px, py) = if (spec.spawnPosX >= 0 && spec.spawnPosY >= 0) {
                 spec.spawnPosX to spec.spawnPosY
@@ -505,6 +506,10 @@ class BattleSimulation(
     fun stepSingleActorIntent(slotId: Int, dtMs: Long, sink: BattleEventSink? = null) {
         val slot = slots.getOrNull(slotId) ?: return
         if (!slot.hasSeat || !slot.isSimulated || !slot.isAlive || slot.isTrapped) return
+        if (slot.isRideAnimLocked(nowMs)) {
+            slot.moveRemainderSubPx = 0L
+            return
+        }
         if (slot.intentPlaceBomb) {
             tryPlaceBotBomb(slot.slotId, sink)
         }
@@ -687,10 +692,10 @@ class BattleSimulation(
             val itemSeq = board.itemSeqAt(r, c)
             if (itemSeq >= 0) {
                 val itemType = board.itemTypeAt(r, c)
-                val blockedByDismount = itemType >= 0 &&
+                val blockedByVehicleState = itemType >= 0 &&
                     BattleAttrCatalog.isVehicleItem(itemType) &&
-                    nowMs < slot.dismountInvulnUntilMs
-                if (!blockedByDismount) {
+                    (slot.isRiding || nowMs < slot.dismountInvulnUntilMs)
+                if (!blockedByVehicleState) {
                     eatGroundItem(slot.slotId, r, c, itemSeq, itemType, sink)
                 }
             }
@@ -793,10 +798,13 @@ class BattleSimulation(
         val s = slots.getOrNull(slotId) ?: return
         s.bomberId = bomberId
         s.dismountInvulnUntilMs = 0L
+        s.rideAnimLockUntilMs = 0L
         s.stats = ActorBattleStats.fromBase(BattleAttrCatalog.bomberStats(bomberId))
     }
 
     fun isRiding(slotId: Int): Boolean = slots.getOrNull(slotId)?.isRiding ?: false
+
+    fun isRideAnimLocked(slotId: Int): Boolean = slots.getOrNull(slotId)?.isRideAnimLocked(nowMs) ?: false
 
     fun vehicleItemType(slotId: Int): Int = slots.getOrNull(slotId)?.vehicleItemType ?: -1
 
@@ -813,6 +821,7 @@ class BattleSimulation(
         s.stats.vehicleItemType = if (riding) vehicleItemType else -1
         if (!riding) {
             s.dismountInvulnUntilMs = 0L
+            s.rideAnimLockUntilMs = 0L
         }
     }
 
@@ -821,6 +830,7 @@ class BattleSimulation(
         x: Int = -1,
         y: Int = -1,
         invulnMs: Long = config.dismountInvulnMs,
+        lockMs: Long = config.dismountLockMs,
         sink: BattleEventSink? = null,
     ): Boolean {
         if (phase == SimPhase.FINISHED) return false
@@ -828,6 +838,9 @@ class BattleSimulation(
         if (!s.hasSeat || !s.isAlive || !s.isRiding) return false
         s.stats.vehicleItemType = -1
         s.dismountInvulnUntilMs = if (invulnMs > 0L) nowMs + invulnMs else 0L
+        s.rideAnimLockUntilMs = if (lockMs > 0L) nowMs + lockMs else 0L
+        s.moveRemainderSubPx = 0L
+        s.action = s.lastMoveDir.idleActionFor(riding = false)
         val dx = if (x >= 0) x else s.posX
         val dy = if (y >= 0) y else s.posY
         sink?.onActorDismounted(slotId, dx, dy)
@@ -837,6 +850,7 @@ class BattleSimulation(
     fun tryPlaceBotBomb(slotId: Int, sink: BattleEventSink? = null): Int {
         val s = slots.getOrNull(slotId) ?: return -1
         if (phase == SimPhase.FINISHED || !s.hasSeat || !s.isAlive || s.isTrapped) return -1
+        if (s.isRideAnimLocked(nowMs)) return -1
         if (nowMs - s.lastBombAtMs < config.minBombCooldownMs) return -1
         if (activeBombsBySlot[slotId] >= s.stats.bombCapacity) return -1
         val token = placeBotBomb(slotId, s.gridRow, s.gridCol, s.stats.bombPower, sink)
@@ -856,6 +870,7 @@ class BattleSimulation(
         if (phase == SimPhase.FINISHED) return -1
         val s = slots.getOrNull(slotId) ?: return -1
         if (!s.hasSeat || !s.isSimulated || !s.isAlive || s.isTrapped) return -1
+        if (s.isRideAnimLocked(nowMs)) return -1
         if (!board.inBounds(row, col) || !board.isWalkable(row, col)) return -1
         if (hasActiveBombAt(row, col)) return -1
         if (activeBombCount >= bombPool.size && !ensureBombCapacity()) return -1
@@ -1071,16 +1086,29 @@ class BattleSimulation(
         sink: BattleEventSink? = null,
     ): Int {
         val s = slots.getOrNull(slotId) ?: return -2
+        val wasRiding = s.isRiding
         val removedType = board.removeGroundItemAt(row, col, itemSeq = itemSeq)
         val effectiveType = when {
             itemType >= 0 -> itemType
             removedType >= 0 -> removedType
             else -> board.resolveItemType(itemSeq)
         }
-        if (effectiveType >= 0) {
+        val isVehicle = effectiveType >= 0 && BattleAttrCatalog.isVehicleItem(effectiveType)
+        if (effectiveType >= 0 && !(isVehicle && wasRiding)) {
             s.stats.applyItem(effectiveType)
         }
         sink?.onItemPicked(slotId, row, col, itemSeq, effectiveType)
+        if (isVehicle && !wasRiding) {
+            if (s.isSimulated && board.inBounds(row, col)) {
+                s.posX = col * SimConfig.CELL_PX
+                s.posY = row * SimConfig.CELL_PX + (SimConfig.CELL_PX - 1)
+                s.gridRow = row
+                s.gridCol = col
+            }
+            s.moveRemainderSubPx = 0L
+            s.action = s.lastMoveDir.idleActionFor(riding = true)
+            s.rideAnimLockUntilMs = if (config.mountLockMs > 0L) nowMs + config.mountLockMs else 0L
+        }
         return effectiveType
     }
 
@@ -1105,6 +1133,7 @@ class BattleSimulation(
         s.trappedUntilMs = nowMs + config.trappedTimeoutMs
         s.stats.vehicleItemType = -1
         s.dismountInvulnUntilMs = 0L
+        s.rideAnimLockUntilMs = 0L
         val tx = if (x >= 0) x else s.posX
         val ty = if (y >= 0) y else s.posY
         sink?.onActorTrapped(slotId, tx, ty, attackerSlotId)
@@ -1142,6 +1171,7 @@ class BattleSimulation(
         s.trappedUntilMs = 0L
         s.stats.vehicleItemType = -1
         s.dismountInvulnUntilMs = 0L
+        s.rideAnimLockUntilMs = 0L
         sink?.onActorDied(slotId, killerSlotId)
         if (config.enableAutoOutcome) {
             evaluateMatchOutcome(sink)
@@ -1158,6 +1188,7 @@ class BattleSimulation(
         s.trappedUntilMs = 0L
         s.stats.vehicleItemType = -1
         s.dismountInvulnUntilMs = 0L
+        s.rideAnimLockUntilMs = 0L
         return true
     }
 
@@ -1307,6 +1338,11 @@ class BattleSimulation(
         override fun slotInvulnRemainingMs(slotId: Int): Long {
             val s = slots.getOrNull(slotId) ?: return 0L
             return (s.dismountInvulnUntilMs - this@BattleSimulation.nowMs).coerceAtLeast(0L)
+        }
+
+        override fun slotRideAnimLockRemainingMs(slotId: Int): Long {
+            val s = slots.getOrNull(slotId) ?: return 0L
+            return (s.rideAnimLockUntilMs - this@BattleSimulation.nowMs).coerceAtLeast(0L)
         }
 
         override fun slotTrappedRemainingMs(slotId: Int): Long {

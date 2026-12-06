@@ -146,7 +146,7 @@ class BotRideActionTest {
     // ------------------------------------------------------------------
 
     @Test
-    fun `Bot 吃到载具道具后进入骑乘态且移动包动作切到 4 到 11`() {
+    fun `Bot 吃到载具道具后经历 450ms 上马硬直，解锁后移动包动作切到 4 到 11`() {
         val sim = newSim()
         val sink = ActionRecorder()
 
@@ -158,14 +158,36 @@ class BotRideActionTest {
 
         // 在角色脚下放一件载具（坦克 itemType=36）
         val slot = sim.slot(0)!!
-        sim.board.addGroundItem(itemSeq = 900, row = slot.gridRow, col = slot.gridCol, itemType = 36, nowMs = sim.nowMs)
+        val targetRow = slot.gridRow
+        val targetCol = slot.gridCol
+        sim.board.addGroundItem(itemSeq = 900, row = targetRow, col = targetCol, itemType = 36, nowMs = sim.nowMs)
         sim.stepSingleActorIntent(0, 33L, sink)
 
         assertTrue(sim.isRiding(0), "吃到载具后必须进入骑乘态")
         assertEquals(36, sim.vehicleItemType(0))
+        assertTrue(sim.isRideAnimLocked(0), "上马后必须进入 450ms 上马动画硬直 (m_nShipRideCount=15)")
+        assertEquals(targetCol * 40, slot.posX, "上马瞬间应与客户端 sub_460990 对齐到格点像素 X")
+        assertEquals(targetRow * 40 + 39, slot.posY, "上马瞬间应与客户端 sub_460990 对齐到格点像素 Y")
+        assertFalse(sim.observationView(0).selfCanPlaceBombNow, "上马动画硬直期间不得放泡")
 
-        // 后续移动 / 待机都必须落在骑乘段 4..11
+        // 450ms 硬直期间：不移动、不放泡、不发 UDP Move
         sink.actions[0].clear()
+        val lockedX = slot.posX
+        val lockedY = slot.posY
+        sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = true)
+        repeat(10) {
+            sim.syncClock(sim.nowMs + 30L)
+            sim.stepSingleActorIntent(0, 30L, sink)
+        }
+        assertTrue(sim.isRideAnimLocked(0))
+        assertEquals(lockedX, slot.posX, "上马动画期间不得移动")
+        assertEquals(lockedY, slot.posY, "上马动画期间不得移动")
+        assertEquals(0, sim.activeBombCount, "上马动画期间不得放泡")
+        assertTrue(sink.actions[0].isEmpty(), "上马动画期间不得发送会被客户端丢弃的 UDP Move")
+
+        // 满 450ms 后解锁：后续移动 / 待机都必须落在骑乘段 4..11
+        sim.syncClock(sim.nowMs + 200L)
+        assertFalse(sim.isRideAnimLocked(0))
         sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = false)
         repeat(3) { sim.stepSingleActorIntent(0, 33L, sink) }
         sim.setIntent(0, BotMoveDirection.NONE, placeBomb = false)
@@ -350,31 +372,84 @@ class BotRideActionTest {
 
         assertFalse(sim.isRiding(0), "首次踩火必须先脱骑")
         assertFalse(slot.isTrapped, "骑乘首次踩火不得直接进气泡")
+        assertTrue(sim.isRideAnimLocked(0), "脱骑后必须进入 1500ms 下马动画硬直 (m_nShipRideCount=-50)")
         assertEquals(listOf("dismount:0:$p0x:$p0y"), events)
 
-        // 脱骑后移动包立即回到步行段 20..23
+        // 1000ms 时仍在 1500ms 下马硬直与无敌期内：不得移动、不得放泡、不得发 UDP Move、不得再次被火困住
         val moveActions = mutableListOf<Int>()
         val moveSink = object : BattleEventSink {
             override fun onActorMoved(slotId: Int, posX: Int, posY: Int, action: Int) {
                 moveActions += action
             }
         }
-        sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = false)
-        sim.stepSingleActorIntent(0, 33L, moveSink)
-        assertTrue(BotMoveDirection.isWalkAction(moveActions.last()))
-
-        // 1000ms 时仍在 1500ms 脱骑无敌期内（且在原地再放一团火验证）
         sim.syncClock(1_000L)
+        sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = true)
+        sim.stepSingleActorIntent(0, 33L, moveSink)
+        assertEquals(p0x, slot.posX, "下马动画 1500ms 内不得移动")
+        assertEquals(0, sim.activeBombCount, "下马动画 1500ms 内不得放泡")
+        assertTrue(moveActions.isEmpty(), "下马动画 1500ms 内不得发 UDP Move")
+
         sim.board.explodeAt(centerRow = slot.gridRow, centerCol = slot.gridCol, power = 1, nowMs = sim.nowMs, ownerSlotId = 0)
         sim.stepTrappedAndFlamePhase(sink)
         assertFalse(slot.isTrapped, "脱骑无敌期内不得再次被火困住")
 
-        // 超过 1500ms 无敌期后再次踩火 -> 正常困进气泡
+        // 超过 1500ms 硬直与无敌期后：恢复步行段移动，且再踩火正常进气泡
         sim.syncClock(1_600L)
+        assertFalse(sim.isRideAnimLocked(0))
+        sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = false)
+        sim.stepSingleActorIntent(0, 33L, moveSink)
+        assertTrue(BotMoveDirection.isWalkAction(moveActions.last()))
+        assertTrue(slot.posX > p0x, "硬直结束后应恢复移动")
+
         sim.board.explodeAt(centerRow = slot.gridRow, centerCol = slot.gridCol, power = 1, nowMs = sim.nowMs, ownerSlotId = 0)
         sim.stepTrappedAndFlamePhase(sink)
         assertTrue(slot.isTrapped, "脱骑无敌结束后踩火应进气泡")
         assertTrue(events.any { it.startsWith("trap:0:") })
+    }
+
+    @Test
+    fun `已骑乘 Bot 踩到第二个载具道具不换乘也不重触发上马硬直`() {
+        val sim = newSim()
+        val slot = sim.slot(0)!!
+        sim.applyItemToSlot(0, 25) // 飞艇 (cannotEatItem=true)，改用非飞艇载具测试地面拾取
+        sim.setRiding(0, riding = true, vehicleItemType = 36) // 坦克 (cannotEatItem=false)
+        sim.board.addGroundItem(itemSeq = 905, row = slot.gridRow, col = slot.gridCol, itemType = 33, nowMs = sim.nowMs)
+
+        sim.setIntent(0, BotMoveDirection.NONE, placeBomb = false)
+        sim.stepSingleActorIntent(0, 33L)
+
+        assertEquals(36, sim.vehicleItemType(0), "已骑乘时不得被第二个地面载具替换（对齐 sub_460990）")
+        assertEquals(905, sim.board.itemSeqAt(slot.gridRow, slot.gridCol), "地面载具应保留在原地")
+        assertFalse(sim.isRideAnimLocked(0), "未发生新上马时不应触发上马硬直")
+    }
+
+    @Test
+    fun `上马动画期间踩火仍可立即被炸下马并切换为 1500ms 下马硬直`() {
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(flameWindowMs = 3_000L, mountLockMs = 450L, dismountLockMs = 1_500L, dismountInvulnMs = 1_500L, enableAutoOutcome = false),
+        )
+        val (p0x, p0y) = px(3, 1)
+        sim.reset(
+            initialTiles = openGrid(),
+            slotSpecs = listOf(SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = p0x, spawnPosY = p0y)),
+        )
+        val slot = sim.slot(0)!!
+        sim.board.addGroundItem(itemSeq = 906, row = slot.gridRow, col = slot.gridCol, itemType = 36, nowMs = sim.nowMs)
+        sim.stepSingleActorIntent(0, 33L)
+        assertTrue(sim.isRiding(0))
+        assertTrue(sim.isRideAnimLocked(0))
+        assertEquals(0L, sim.observationView(0).selfInvulnRemainingMs, "上马动画期没有无敌保护")
+
+        // 200ms 时还在 450ms 上马硬直内，脚下起火 -> 必须立刻下马并转为 1500ms 下马硬直
+        sim.syncClock(200L)
+        sim.board.explodeAt(centerRow = slot.gridRow, centerCol = slot.gridCol, power = 1, nowMs = sim.nowMs, ownerSlotId = 0)
+        sim.stepTrappedAndFlamePhase()
+        assertFalse(sim.isRiding(0))
+        assertFalse(slot.isTrapped)
+        assertEquals(1_500L, sim.observationView(0).selfRideAnimLockRemainingMs)
+        assertEquals(1_500L, sim.observationView(0).selfInvulnRemainingMs)
     }
 
     @Test
@@ -449,28 +524,63 @@ class BotRideActionTest {
             battle.onIntroFinished()
 
             // 1) 步行阶段发 22 (RIGHT)
-            runner.tick(nowMs = t0 + 30L, dtMs = 30L)
+            var curNowMs = t0 + 30L
+            runner.tick(nowMs = curNowMs, dtMs = 30L)
             assertEquals(22, sentActions.last())
 
-            // 2) 走过 (openPair.first, openPair.second + 1) 捡起坦克 -> op 143 下发且后续 UDP Move 切为 4..11
-            repeat(10) { i -> runner.tick(nowMs = t0 + (i + 2) * 30L, dtMs = 30L) }
-            assertTrue(battle.sim.isRiding(botSlot), "在线 Bot 踩到坦克后必须置为骑乘态")
+            // 2) 走过 (openPair.first, openPair.second + 1) 捡起坦克 -> op 143 下发，进入 450ms 上马硬直
+            var mountedAtMs = -1L
+            while (curNowMs <= t0 + 1_000L) {
+                curNowMs += 30L
+                runner.tick(nowMs = curNowMs, dtMs = 30L)
+                if (battle.sim.isRiding(botSlot)) {
+                    mountedAtMs = curNowMs
+                    break
+                }
+            }
+            assertTrue(mountedAtMs > 0L, "在线 Bot 踩到坦克后必须置为骑乘态")
+            assertTrue(battle.sim.isRideAnimLocked(botSlot), "刚上马时必须进入 450ms 上马动画硬直")
+
+            // 450ms 上马硬直期间不得发 UDP Move
+            val sentCountAtMount = sentActions.size
+            while (curNowMs < mountedAtMs + 420L) {
+                curNowMs += 30L
+                runner.tick(nowMs = curNowMs, dtMs = 30L)
+            }
+            assertEquals(sentCountAtMount, sentActions.size, "上马硬直期间不得发送 UDP Move")
+
+            // 超过 450ms 后恢复移动 -> action 6 (4+2)
+            curNowMs = mountedAtMs + 480L
+            runner.tick(nowMs = curNowMs, dtMs = 30L)
+            assertFalse(battle.sim.isRideAnimLocked(botSlot))
             assertEquals(6, sentActions.last(), "骑乘向右移动 UDP action 必须为 4+2=6")
 
             // 停步待机 -> action 10 (8+2)
             botIntent = BotBattleIntent(move = BotMoveDirection.NONE, placeBomb = false)
-            runner.tick(nowMs = t0 + 400L, dtMs = 30L)
+            curNowMs += 30L
+            runner.tick(nowMs = curNowMs, dtMs = 30L)
             assertEquals(10, sentActions.last(), "骑乘向右待机 UDP action 必须为 8+2=10")
 
             while (ch.readOutbound<PKT>() != null) {}
 
-            // 3) Bot 踩火 -> 广播 op 146 state=1 (下马) 而非 state=2 (气泡)，并恢复步行 action 14 (12+2)
+            // 3) Bot 踩火 -> 广播 op 146 state=1 (下马) 而非 state=2 (气泡)，并锁定 1500ms 下马动画
             val botState = battle.slotState(botSlot)!!
-            battle.sim.explodeAt(centerRow = botState.gridX, centerCol = botState.gridY, power = 1, nowMs = t0 + 430L)
-            runner.tick(nowMs = t0 + 460L, dtMs = 30L)
+            val dismountAtMs = curNowMs + 30L
+            battle.sim.explodeAt(centerRow = botState.gridX, centerCol = botState.gridY, power = 1, nowMs = curNowMs)
+            runner.tick(nowMs = dismountAtMs, dtMs = 30L)
             assertFalse(battle.sim.isRiding(botSlot))
             assertFalse(botState.isTrapped)
-            assertEquals(14, sentActions.last(), "脱骑后待机动作应回到 14")
+            assertTrue(battle.sim.isRideAnimLocked(botSlot), "下马后必须进入 1500ms 下马硬直")
+
+            // 1500ms 下马动画期间不发 UDP Move，客户端不会出现原地播动画但 Bot 已跑走的不同步
+            val sentCountAtDismount = sentActions.size
+            runner.tick(nowMs = dismountAtMs + 600L, dtMs = 30L)
+            assertEquals(sentCountAtDismount, sentActions.size, "下马硬直 1500ms 内不得发送 UDP Move")
+
+            // 满 1500ms 后解锁，恢复步行待机动作 14 (12+2)
+            runner.tick(nowMs = dismountAtMs + 1_530L, dtMs = 30L)
+            assertFalse(battle.sim.isRideAnimLocked(botSlot))
+            assertEquals(14, sentActions.last(), "脱骑硬直结束后待机动作应回到 14")
 
             val outPkts = mutableListOf<Pair<Int, ByteBuf>>()
             while (true) {

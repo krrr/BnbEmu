@@ -309,11 +309,12 @@ class BattleSimulationTest {
         assertTrue(view.isPassableForSlot(0, 2, 3))
         assertFalse(view.isPassableForSlot(0, 2, 4), "穿箱载具仍不可穿不可破坏墙体")
 
-        // 下马触发无敌保护窗口
-        assertTrue(sim.dismountActor(0))
+        // 下马触发无敌保护窗口（本用例聚焦无敌窗口与放泡冷却联动，显式设 lockMs=0）
+        assertTrue(sim.dismountActor(0, lockMs = 0L))
         assertFalse(view.selfIsRiding)
         assertEquals(1_500L, view.selfInvulnRemainingMs)
         assertEquals(1_500L, view.slotInvulnRemainingMs(0))
+        assertEquals(0L, view.selfRideAnimLockRemainingMs)
 
         // 3) 角色属性上限、被动能力、朝向与放泡冷却
         val baseStats = BattleAttrCatalog.bomberStats(0)

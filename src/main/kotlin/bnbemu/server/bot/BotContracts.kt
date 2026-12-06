@@ -148,6 +148,9 @@ interface BattleObservationView {
     /** 无敌保护剩余毫秒（如下马无敌窗口；`0` 表示当前不处于无敌状态）。 */
     fun slotInvulnRemainingMs(slotId: Int): Long = 0L
 
+    /** 骑乘上马/下马动画硬直剩余毫秒（`0` 表示当前未处于硬直锁定中）。 */
+    fun slotRideAnimLockRemainingMs(slotId: Int): Long = 0L
+
     /** 受困爆泡倒计时剩余毫秒（`0` 表示未受困或已到期）。 */
     fun slotTrappedRemainingMs(slotId: Int): Long = 0L
 
@@ -181,6 +184,7 @@ interface BattleObservationView {
     val selfHasShield: Boolean get() = slotHasShield(selfSlotId)
     val selfNeedleCount: Int get() = slotNeedleCount(selfSlotId)
     val selfInvulnRemainingMs: Long get() = slotInvulnRemainingMs(selfSlotId)
+    val selfRideAnimLockRemainingMs: Long get() = slotRideAnimLockRemainingMs(selfSlotId)
     val selfTrappedRemainingMs: Long get() = slotTrappedRemainingMs(selfSlotId)
     val selfBombCooldownRemainingMs: Long get() = slotBombCooldownRemainingMs(selfSlotId)
     val selfFacingDir: BotMoveDirection get() = slotFacingDir(selfSlotId)
@@ -188,6 +192,7 @@ interface BattleObservationView {
         get() = selfHasSeat &&
             selfIsAlive &&
             !selfIsTrapped &&
+            selfRideAnimLockRemainingMs <= 0L &&
             selfActiveBombs < selfBombCapacity &&
             selfBombCooldownRemainingMs <= 0L &&
             inBounds(selfGridRow, selfGridCol) &&

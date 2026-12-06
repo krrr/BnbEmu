@@ -23,8 +23,12 @@ data class SimConfig(
      * `counter >= 200` 爆泡死亡（`sub_54E4EC`，叠加 `"Bomb/Bubble"` 起手动画帧约 6.5~7.0s）。
      */
     val trappedTimeoutMs: Long = DEFAULT_TRAPPED_TIMEOUT_MS,
+    /** 骑乘上马动画硬直时长（ms，对齐 CA.exe `sub_460990` `m_nShipRideCount = 15` 帧 × 30ms；期间角色禁止移动/放泡，客户端亦拦截 UDP Move）。 */
+    val mountLockMs: Long = DEFAULT_MOUNT_LOCK_MS,
     /** 骑乘受击下马后的短暂无敌时长（ms，对齐 CA.exe `m_nShipRideCount = -50` 帧 × 30ms）。 */
     val dismountInvulnMs: Long = 1_500L,
+    /** 骑乘受击下马动画硬直时长（ms，对齐 CA.exe `sub_460A4A` `m_nShipRideCount = -50` 帧 × 30ms；期间角色禁止移动/放泡，客户端亦拦截 UDP Move）。 */
+    val dismountLockMs: Long = DEFAULT_DISMOUNT_LOCK_MS,
     /** 同一槽位两次放泡的最小冷却间隔（ms）。 */
     val minBombCooldownMs: Long = 350L,
     /** 飞/踢水泡落地后的续命引信（ms）。 */
@@ -42,6 +46,8 @@ data class SimConfig(
         const val CLIENT_TICK_MS = 30L
         const val DEFAULT_TICK_MS = CLIENT_TICK_MS
         const val DEFAULT_TRAPPED_TIMEOUT_MS = 7_000L
+        const val DEFAULT_MOUNT_LOCK_MS = 450L
+        const val DEFAULT_DISMOUNT_LOCK_MS = 1_500L
         const val CELL_PX = 40
         const val DEFAULT_BOARD_COLS = 15
         const val DEFAULT_BOARD_ROWS = 13
@@ -187,6 +193,8 @@ class SimSlotState(val slotId: Int) {
     var isTrapped: Boolean = false
     var trappedUntilMs: Long = 0L
     var dismountInvulnUntilMs: Long = 0L
+    /** 上马 (`+15` 帧) / 下马 (`-50` 帧) 动画硬直截止时刻（ms，期间禁止移动、放泡及发 UDP Move）。 */
+    var rideAnimLockUntilMs: Long = 0L
     var posX: Int = 0
     var posY: Int = 0
     var gridRow: Int = 0
@@ -204,6 +212,8 @@ class SimSlotState(val slotId: Int) {
     val vehicleItemType: Int
         get() = stats.vehicleItemType
 
+    fun isRideAnimLocked(nowMs: Long): Boolean = nowMs < rideAnimLockUntilMs
+
     /** 本帧待执行的意图（无分配写入）。 */
     var intentMove: BotMoveDirection = BotMoveDirection.NONE
     var intentPlaceBomb: Boolean = false
@@ -217,6 +227,7 @@ class SimSlotState(val slotId: Int) {
         isTrapped = false
         trappedUntilMs = 0L
         dismountInvulnUntilMs = 0L
+        rideAnimLockUntilMs = 0L
         posX = 0
         posY = 0
         gridRow = 0
