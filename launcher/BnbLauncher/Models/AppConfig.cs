@@ -1,6 +1,7 @@
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using BnbLauncher.Services;
 
 namespace BnbLauncher.Models;
 
@@ -72,7 +73,7 @@ public static class JsonStore
             if (!File.Exists(path)) return fallback();
             var json = File.ReadAllText(path);
             if (string.IsNullOrWhiteSpace(json)) return fallback();
-            return JsonSerializer.Deserialize(json, typeof(T), LauncherJsonContext.Default) as T ?? fallback();
+            return JsonSerializer.Deserialize(json, typeof(T), Options) as T ?? fallback();
         }
         catch
         {
@@ -85,20 +86,26 @@ public static class JsonStore
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            var json = JsonSerializer.Serialize(value, typeof(T), LauncherJsonContext.Default);
-            File.WriteAllText(path, json);
+            SaveStrict(path, value);
         }
         catch
         {
             // ignore
         }
     }
+
+    public static void SaveStrict<T>(string path, T value)
+    {
+        var json = JsonSerializer.Serialize(value, typeof(T), Options);
+        FileOps.WriteAllTextAtomic(path, json);
+    }
 }
 
 [JsonSerializable(typeof(AppConfig))]
 [JsonSerializable(typeof(AppState))]
 [JsonSerializable(typeof(BuildStamp))]
+[JsonSerializable(typeof(ClientBuildStamp))]
+[JsonSerializable(typeof(Dictionary<string, string>))]
 [JsonSerializable(typeof(UpdateFeed))]
 [JsonSerializable(typeof(PendingUpdate))]
 [JsonSerializable(typeof(AzulPackageDto[]))]

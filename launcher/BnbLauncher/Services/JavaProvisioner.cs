@@ -86,12 +86,7 @@ public static partial class JavaProvisioner
         if (!File.Exists(zipPath) || new FileInfo(zipPath).Length < 20L * 1024 * 1024)
         {
             progress?.Report(new SetupProgress("Downloading JDK 21", 0));
-            var inner = new Progress<DownloadProgress>(p =>
-            {
-                var pct = p.Total > 0 ? p.Percent : -1;
-                progress?.Report(new SetupProgress($"Downloading JDK 21 ({TimeText.Size(p.Bytes)} / {TimeText.Size(p.Total)})", pct));
-            });
-            await Downloader.DownloadAsync(url, zipPath, inner, ct);
+            await Downloader.DownloadAsync(url, zipPath, Downloader.ForwardProgress(progress, "Downloading JDK 21"), ct);
         }
 
         var temp = Path.Combine(AppPaths.CacheDir, "jdk-extract-" + Guid.NewGuid().ToString("N")[..6]);
@@ -99,17 +94,26 @@ public static partial class JavaProvisioner
         {
             progress?.Report(SetupProgress.Indeterminate("Extracting JDK"));
             var inner = new Progress<double>(p => progress?.Report(new SetupProgress("Extracting JDK", p)));
-            await ZipHelper.ExtractAsync(zipPath, temp, stripSingleRoot: true, inner, ct);
+            try
+            {
+                await ZipHelper.ExtractAsync(zipPath, temp, stripSingleRoot: true, inner, ct);
+            }
+            catch (InvalidDataException)
+            {
+                // 缓存的压缩包可能已损坏（截断/内容异常）：丢弃后抛错，保证下次重试重新下载而不是永久复用坏包
+                ZipHelper.DiscardArchive(zipPath);
+                throw;
+            }
 
             if (!File.Exists(Path.Combine(temp, "bin", "java.exe")))
                 throw new InvalidOperationException("Unexpected JDK archive contents: bin\\java.exe is missing");
 
             progress?.Report(SetupProgress.Indeterminate("Installing JDK"));
-            await Task.Run(() => ReplaceDirectory(temp, AppPaths.JdkDir), ct);
+            await Task.Run(() => FileOps.ReplaceDirectory(temp, AppPaths.JdkDir), ct);
         }
         finally
         {
-            ZipHelper.TryDeleteDirectory(temp);
+            FileOps.TryDeleteDirectory(temp);
         }
 
         var info = GetLocal() ?? throw new InvalidOperationException("JDK verification failed after installation");
@@ -125,10 +129,16 @@ public static partial class JavaProvisioner
     {
         try
         {
-            var json = await Downloader.Http.GetStringAsync(ZuluApi, ct);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            var json = await Downloader.Http.GetStringAsync(ZuluApi, timeout.Token);
             var packages = JsonSerializer.Deserialize(json, LauncherJsonContext.Default.AzulPackageDtoArray);
             var url = packages?.FirstOrDefault()?.DownloadUrl;
             if (!string.IsNullOrWhiteSpace(url)) return url;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {
@@ -136,17 +146,6 @@ public static partial class JavaProvisioner
         }
 
         throw new InvalidOperationException("Could not get the Zulu JDK download URL from Azul. Choose Amazon Corretto instead.");
-    }
-
-    /// <summary>把 src 目录替换到 dest（dest 已存在时先删）。</summary>
-    public static void ReplaceDirectory(string src, string dest)
-    {
-        if (Directory.Exists(dest))
-        {
-            Directory.Delete(dest, recursive: true);
-        }
-        Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-        Directory.Move(src, dest);
     }
 
     public static bool MajorAtLeast(string version, int major)

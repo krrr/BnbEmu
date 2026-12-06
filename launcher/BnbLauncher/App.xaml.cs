@@ -1,3 +1,5 @@
+using System.IO;
+using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
@@ -111,6 +113,18 @@ public partial class App : Application
     private void OnUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
         e.Handled = true;
+        try
+        {
+            Directory.CreateDirectory(AppPaths.LogsDir);
+            var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} [ERR ] [UNHANDLED] {e.Exception}{Environment.NewLine}";
+            File.AppendAllText(Path.Combine(AppPaths.LogsDir, $"launcher-{DateTime.Now:yyyyMMdd}.log"),
+                line, FileOps.Utf8NoBom);
+        }
+        catch
+        {
+            // ignore
+        }
+
         try
         {
             MessageBox.Show(e.Exception.Message, "Unhandled Error",

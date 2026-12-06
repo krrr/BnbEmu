@@ -1,5 +1,6 @@
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using BnbLauncher.Models;
 using LibGit2Sharp;
 using LibGit2Sharp.Handlers;
@@ -25,10 +26,6 @@ internal static class GitNetwork
     [
         "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy",
     ];
-
-    private static readonly object SystemProxyGate = new();
-    private static bool _systemProxyProbed;
-    private static string? _systemProxy;
 
     /// <summary>给日志/自检用的一句话网络说明。</summary>
     public static string Note(AppConfig cfg)
@@ -111,30 +108,22 @@ internal static class GitNetwork
 
     private static string? SystemProxy()
     {
-        lock (SystemProxyGate)
+        try
         {
-            if (_systemProxyProbed) return _systemProxy;
-            _systemProxyProbed = true;
-            try
-            {
-                var proxy = WebRequest.DefaultWebProxy;
-                if (proxy is null) return null;
+            // 不做进程级静态缓存：用户可能在启动器运行期间才开启系统代理
+            var proxy = HttpClient.DefaultProxy;
+            var probe = new Uri("https://github.com");
+            if (proxy.IsBypassed(probe)) return null;
 
-                var probe = new Uri("https://github.com");
-                if (proxy.IsBypassed(probe)) return null;
+            var uri = proxy.GetProxy(probe);
+            if (uri is null || uri == probe) return null;
+            if (uri.Host is "127.0.0.1" or "localhost" && uri.Port == 0) return null;
 
-                var uri = proxy.GetProxy(probe);
-                if (uri is null || uri == probe) return null;
-                if (uri.Host is "127.0.0.1" or "localhost" && uri.Port == 0) return null;
-
-                _systemProxy = uri.ToString();
-            }
-            catch
-            {
-                _systemProxy = null;
-            }
-
-            return _systemProxy;
+            return uri.ToString();
+        }
+        catch
+        {
+            return null;
         }
     }
 

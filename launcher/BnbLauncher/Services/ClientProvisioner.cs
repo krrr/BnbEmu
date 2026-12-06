@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.IO;
-using System.Text.Json;
 using BnbLauncher.Models;
 
 namespace BnbLauncher.Services;
@@ -37,12 +36,8 @@ public sealed class ClientProvisioner
     private const string StampFileName = "idd-stamps.json";
     private const string ClientStampFileName = "client-stamp.json";
 
-    private sealed class ClientBuildStamp
-    {
-        public string? ResourceSha { get; set; }
-    }
-
     private readonly LogBus _log;
+    private readonly object _procGate = new();
     private Process? _client;
 
     public ClientProvisioner(LogBus log) => _log = log;
@@ -65,13 +60,16 @@ public sealed class ClientProvisioner
     {
         get
         {
-            try
+            lock (_procGate)
             {
-                return _client is { HasExited: false };
-            }
-            catch
-            {
-                return false;
+                try
+                {
+                    return _client is { HasExited: false };
+                }
+                catch
+                {
+                    return false;
+                }
             }
         }
     }
@@ -80,13 +78,16 @@ public sealed class ClientProvisioner
     {
         get
         {
-            try
+            lock (_procGate)
             {
-                return _client?.Id ?? 0;
-            }
-            catch
-            {
-                return 0;
+                try
+                {
+                    return _client?.Id ?? 0;
+                }
+                catch
+                {
+                    return 0;
+                }
             }
         }
     }
@@ -224,14 +225,14 @@ public sealed class ClientProvisioner
             // 避免先把几百 MB 的资源包删掉才发现 exe 被占用。
             if (File.Exists(ExePath))
             {
-                ClearReadOnly(ExePath);
+                FileOps.ClearReadOnly(ExePath);
                 File.Delete(ExePath);
             }
 
             foreach (var file in Directory.EnumerateFiles(AppPaths.ClientDir, "*", SearchOption.AllDirectories))
             {
                 ct.ThrowIfCancellationRequested();
-                ClearReadOnly(file);
+                FileOps.ClearReadOnly(file);
             }
 
             Directory.Delete(AppPaths.ClientDir, recursive: true);
@@ -240,15 +241,6 @@ public sealed class ClientProvisioner
         {
             throw new InvalidOperationException(
                 $"Cannot clear {AppPaths.ClientDir} — close the running client and try again.", ex);
-        }
-    }
-
-    private static void ClearReadOnly(string path)
-    {
-        var attrs = File.GetAttributes(path);
-        if ((attrs & FileAttributes.ReadOnly) != 0)
-        {
-            File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
         }
     }
 
@@ -354,46 +346,17 @@ public sealed class ClientProvisioner
     }
 
     private static Dictionary<string, string> LoadStamps()
-    {
-        var path = Path.Combine(AppPaths.ClientDir, StampFileName);
-        try
-        {
-            if (!File.Exists(path)) return new Dictionary<string, string>();
-            return JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path))
-                   ?? new Dictionary<string, string>();
-        }
-        catch
-        {
-            return new Dictionary<string, string>();
-        }
-    }
+        => JsonStore.Load(Path.Combine(AppPaths.ClientDir, StampFileName), () => new Dictionary<string, string>());
 
     private static void SaveStamps(Dictionary<string, string> stamps)
-    {
-        try
-        {
-            Directory.CreateDirectory(AppPaths.ClientDir);
-            File.WriteAllText(Path.Combine(AppPaths.ClientDir, StampFileName),
-                JsonSerializer.Serialize(stamps, new JsonSerializerOptions { WriteIndented = true }));
-        }
-        catch
-        {
-            // 记不住指纹最多下次重新打包，不影响启动
-        }
-    }
+        => JsonStore.Save(Path.Combine(AppPaths.ClientDir, StampFileName), stamps);
 
     private static ClientBuildStamp? LoadClientStamp()
     {
         var path = Path.Combine(AppPaths.ClientDir, ClientStampFileName);
-        try
-        {
-            if (!File.Exists(path)) return null;
-            return JsonSerializer.Deserialize<ClientBuildStamp>(File.ReadAllText(path));
-        }
-        catch
-        {
-            return null;
-        }
+        if (!File.Exists(path)) return null;
+        var stamp = JsonStore.Load(path, () => new ClientBuildStamp());
+        return string.IsNullOrEmpty(stamp.ResourceSha) ? null : stamp;
     }
 
     private static void SaveClientStamp()
@@ -402,17 +365,8 @@ public sealed class ClientProvisioner
         var sha = sub.LocalSha ?? sub.PinnedSha;
         if (string.IsNullOrEmpty(sha)) return;
 
-        try
-        {
-            Directory.CreateDirectory(AppPaths.ClientDir);
-            File.WriteAllText(Path.Combine(AppPaths.ClientDir, ClientStampFileName),
-                JsonSerializer.Serialize(new ClientBuildStamp { ResourceSha = sha },
-                    new JsonSerializerOptions { WriteIndented = true }));
-        }
-        catch
-        {
-            // 写不进不影响启动，最多下次按子模块状态判断
-        }
+        JsonStore.Save(Path.Combine(AppPaths.ClientDir, ClientStampFileName),
+            new ClientBuildStamp { ResourceSha = sha });
     }
 
     // ── 启动 / 跟踪 ────────────────────────────────────────────────────
@@ -420,44 +374,64 @@ public sealed class ClientProvisioner
     /// <summary>启动客户端。已在运行时不会再起一个。</summary>
     public void Launch()
     {
-        if (IsRunning)
+        lock (_procGate)
         {
-            Say(LogLevel.Warn, $"Client is already running (PID {ProcessId})");
-            return;
+            if (_client is { HasExited: false })
+            {
+                Say(LogLevel.Warn, $"Client is already running (PID {SafePid(_client)})");
+                return;
+            }
+
+            if (!File.Exists(ExePath))
+            {
+                throw new FileNotFoundException($"Client executable not found: {ExePath}", ExePath);
+            }
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = ExePath,
+                WorkingDirectory = AppPaths.ClientDir,
+                // 不用 ShellExecute：需要真实进程句柄才能跟踪退出
+                UseShellExecute = false,
+            };
+
+            var proc = Process.Start(psi) ?? throw new InvalidOperationException("Unable to start the client process");
+            proc.EnableRaisingEvents = true;
+            proc.Exited += OnClientExited;
+
+            _client = proc;
+            Say(LogLevel.Success, $"Client started (PID {proc.Id}), working directory {AppPaths.ClientDir}");
         }
+    }
 
-        if (!File.Exists(ExePath))
-        {
-            throw new FileNotFoundException($"Client executable not found: {ExePath}", ExePath);
-        }
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = ExePath,
-            WorkingDirectory = AppPaths.ClientDir,
-            // 不用 ShellExecute：需要真实进程句柄才能跟踪退出
-            UseShellExecute = false,
-        };
-
-        var proc = Process.Start(psi) ?? throw new InvalidOperationException("Unable to start the client process");
-        proc.EnableRaisingEvents = true;
-        proc.Exited += OnClientExited;
-
-        _client = proc;
-        Say(LogLevel.Success, $"Client started (PID {proc.Id}), working directory {AppPaths.ClientDir}");
+    private static int SafePid(Process proc)
+    {
+        try { return proc.Id; } catch { return 0; }
     }
 
     private void OnClientExited(object? sender, EventArgs e)
     {
         var code = -1;
-        try
+        if (sender is Process p)
         {
-            code = sender is Process p ? p.ExitCode : -1;
-            (sender as Process)?.Dispose();
-        }
-        catch
-        {
-            // ignore
+            lock (_procGate)
+            {
+                if (ReferenceEquals(_client, p)) _client = null;
+            }
+
+            try
+            {
+                p.Exited -= OnClientExited;
+                code = p.ExitCode;
+            }
+            catch
+            {
+                // ignore
+            }
+            finally
+            {
+                try { p.Dispose(); } catch { }
+            }
         }
 
         Exited?.Invoke(code);
@@ -465,11 +439,19 @@ public sealed class ClientProvisioner
 
     public void Dispose()
     {
-        // 客户端是独立进程，退出启动器时不管它；这里只解绑事件避免泄漏
-        if (_client is null) return;
+        // 客户端是独立进程，退出启动器时不管它；这里只解绑事件并释放句柄，避免泄漏和竞态
+        Process? proc;
+        lock (_procGate)
+        {
+            proc = _client;
+            _client = null;
+        }
+
+        if (proc is null) return;
         try
         {
-            _client.Exited -= OnClientExited;
+            proc.Exited -= OnClientExited;
+            proc.Dispose();
         }
         catch
         {

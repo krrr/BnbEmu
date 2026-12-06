@@ -44,3 +44,9 @@ public sealed class BuildStamp
 
     [JsonPropertyName("builtAt")] public string? BuiltAt { get; set; }
 }
+
+/// <summary>客户端打包对应的 resource 子模块提交凭证，写在 runtime\client\client-stamp.json。</summary>
+public sealed class ClientBuildStamp
+{
+    [JsonPropertyName("resourceSha")] public string? ResourceSha { get; set; }
+}

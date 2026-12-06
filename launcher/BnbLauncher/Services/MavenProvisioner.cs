@@ -113,10 +113,8 @@ public static partial class MavenProvisioner
             // 把源写进进度文案：国内镜像 / dlcdn 的差别以后出现在用户截图里就能直接定位
             var host = new Uri(baseUrl).Host;
             progress?.Report(new SetupProgress($"Downloading Maven {version} from {host}", 0));
-            var inner = new Progress<DownloadProgress>(p => progress?.Report(new SetupProgress(
-                $"Downloading Maven {version} ({TimeText.Size(p.Bytes)} / {TimeText.Size(p.Total)})",
-                p.Total > 0 ? p.Percent : -1)));
-            await Downloader.DownloadAsync($"{baseUrl}/apache-maven-{version}-bin.zip", zipPath, inner, ct);
+            await Downloader.DownloadAsync($"{baseUrl}/apache-maven-{version}-bin.zip", zipPath,
+                Downloader.ForwardProgress(progress, $"Downloading Maven {version}"), ct);
         }
 
         var temp = Path.Combine(AppPaths.CacheDir, "mvn-extract-" + Guid.NewGuid().ToString("N")[..6]);
@@ -124,17 +122,25 @@ public static partial class MavenProvisioner
         {
             progress?.Report(SetupProgress.Indeterminate("Extracting Maven"));
             var inner = new Progress<double>(p => progress?.Report(new SetupProgress("Extracting Maven", p)));
-            await ZipHelper.ExtractAsync(zipPath, temp, stripSingleRoot: true, inner, ct);
+            try
+            {
+                await ZipHelper.ExtractAsync(zipPath, temp, stripSingleRoot: true, inner, ct);
+            }
+            catch (InvalidDataException)
+            {
+                ZipHelper.DiscardArchive(zipPath);
+                throw;
+            }
 
             if (!File.Exists(Path.Combine(temp, "bin", "mvn.cmd")))
                 throw new InvalidOperationException("Unexpected Maven archive contents: bin\\mvn.cmd is missing");
 
             progress?.Report(SetupProgress.Indeterminate("Installing Maven"));
-            await Task.Run(() => JavaProvisioner.ReplaceDirectory(temp, AppPaths.MavenDir), ct);
+            await Task.Run(() => FileOps.ReplaceDirectory(temp, AppPaths.MavenDir), ct);
         }
         finally
         {
-            ZipHelper.TryDeleteDirectory(temp);
+            FileOps.TryDeleteDirectory(temp);
         }
 
         var info = GetLocal() ?? throw new InvalidOperationException("Maven verification failed after installation");
@@ -163,9 +169,8 @@ public static partial class MavenProvisioner
             }
         }
 
-        // 官方 CDN 不掐表：它是原来唯一的路，索引慢但文件快的情况真实存在（实测索引 0.3s~11s 抖动），
-        // 超时反而会把它误判成不可用、退到 archive 那个 11 KB/s 的坑里。
-        if (await TryResolveFromIndexAsync(DlcdnIndex, verifyZip: false, probeTimeout: null, ct) is { } official)
+        // 官方 CDN 给较宽松的 30s 超时（索引抖动 0.3~11s 常见，但也不能死等）
+        if (await TryResolveFromIndexAsync(DlcdnIndex, verifyZip: false, TimeSpan.FromSeconds(30), ct) is { } official)
             return official;
 
         foreach (var v in PinnedFallback)
@@ -173,8 +178,14 @@ public static partial class MavenProvisioner
             var url = $"https://archive.apache.org/dist/maven/maven-3/{v}/binaries/apache-maven-{v}-bin.zip";
             try
             {
-                using var head = await Downloader.Http.SendAsync(new HttpRequestMessage(HttpMethod.Head, url), ct);
+                using var headCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                headCts.CancelAfter(ProbeTimeout);
+                using var head = await Downloader.Http.SendAsync(new HttpRequestMessage(HttpMethod.Head, url), headCts.Token);
                 if (head.IsSuccessStatusCode) return (v, $"https://archive.apache.org/dist/maven/maven-3/{v}/binaries");
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
             }
             catch
             {

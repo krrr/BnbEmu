@@ -114,7 +114,7 @@ public static class LauncherUpdater
         }
 
         if (last is not null) throw last;
-        if (!sawFeed) throw new InvalidOperationException("所有更新源都还没有 latest.json（这个版本之前应该还没发过启动器 release）");
+        if (!sawFeed) throw new InvalidOperationException("None of the update feeds have a latest.json manifest yet (no launcher release may have been published yet)");
         return null;
     }
 
@@ -186,8 +186,8 @@ public static class LauncherUpdater
 
         if (!await VerifyAsync(staged, update, ct))
         {
-            TryDelete(staged);
-            TryDelete(staged + ".part");
+            FileOps.TryDeleteFile(staged);
+            FileOps.TryDeleteFile(staged + ".part");
             throw new InvalidOperationException("The downloaded launcher failed verification (length or SHA-256 mismatch) and was discarded");
         }
 
@@ -329,8 +329,9 @@ exit /b 0
                 if (pending.ConfirmedRuns >= 1)
                 {
                     // 第二次成功启动：新版本已经证明自己能跑，回退窗口可以关了
-                    TryDelete(AppPaths.PrevExePath);
-                    TryDelete(AppPaths.PendingUpdatePath);
+                    FileOps.TryDeleteFile(AppPaths.PrevExePath);
+                    FileOps.TryDeleteFile(AppPaths.PendingUpdatePath);
+                    FileOps.TryDeleteFile(AppPaths.UpdateScriptPath);
                     log.Success("UPDATE", $"Launcher updated to v{CurrentVersion}; previous version cleaned up");
                 }
                 else
@@ -346,8 +347,9 @@ exit /b 0
             {
                 log.Warn("UPDATE", $"The scheduled update to v{pending.TargetVersion} did not apply (still v{CurrentVersion}); " +
                                    "it has been reset — click update again in the UI");
-                TryDelete(AppPaths.PendingUpdatePath);
-                TryDelete(AppPaths.StagedUpdatePath);
+                FileOps.TryDeleteFile(AppPaths.PendingUpdatePath);
+                FileOps.TryDeleteFile(AppPaths.StagedUpdatePath);
+                FileOps.TryDeleteFile(AppPaths.UpdateScriptPath);
             }
         }
         catch (Exception ex)
@@ -364,10 +366,10 @@ exit /b 0
             if (Directory.Exists(AppPaths.UpdateDir))
             {
                 foreach (var file in Directory.EnumerateFiles(AppPaths.UpdateDir, "new-*"))
-                    TryDelete(file);
+                    FileOps.TryDeleteFile(file);
             }
 
-            if (!keepStaged) TryDelete(AppPaths.StagedUpdatePath);
+            if (!keepStaged) FileOps.TryDeleteFile(AppPaths.StagedUpdatePath);
         }
         catch
         {
@@ -452,18 +454,6 @@ exit /b 0
         catch
         {
             return true;
-        }
-    }
-
-    public static void TryDelete(string path)
-    {
-        try
-        {
-            if (File.Exists(path)) File.Delete(path);
-        }
-        catch
-        {
-            // 被占用就留着，下次启动再清
         }
     }
 }

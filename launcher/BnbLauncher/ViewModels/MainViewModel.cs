@@ -158,6 +158,7 @@ public sealed class MainViewModel : ObservableObject
     private bool _updateMandatory;
     private string _updateDetail = "";
     private bool _restartForUpdate;
+    private bool _isCheckingLauncher;
 
     // 本进程启动时「自动把服务拉起来」的那一次：后台查出强制更新时只收掉这一个，
     // 用户自己点起来的服务不在这条链的处置范围内
@@ -210,7 +211,7 @@ public sealed class MainViewModel : ObservableObject
         // 同一颗按钮：正常态 = clone / pull；回退态 = 回到最新（见 SourceActionAsync）
         UpdateSourceCommand = new AsyncRelayCommand(SourceActionAsync, () => CanDownload);
         ShowCommitsCommand = new AsyncRelayCommand(ShowCommitsAsync, () => !IsBusy);
-        InstallJdkCommand = new AsyncRelayCommand(() => InstallJdkAsync(force: true), () => !IsBusy && !IsServerRunning);
+        InstallJdkCommand = new AsyncRelayCommand(InstallJdkAsync, () => !IsBusy && !IsServerRunning);
         InstallMavenCommand = new AsyncRelayCommand(InstallMavenAsync, () => !IsBusy && !IsServerRunning);
         // 启动/停止共用一个按钮：由 ServerState 决定点击时执行哪个动作
         ToggleServerCommand = new AsyncRelayCommand(ToggleServerAsync, () => CanStart || IsServerRunning);
@@ -662,6 +663,7 @@ public sealed class MainViewModel : ObservableObject
 
     private async Task CheckLauncherUpdateAsync(bool silent)
     {
+        if (_isCheckingLauncher) return;
         if (_launcherUpdate is not null)
         {
             RaiseUpdateUi();
@@ -674,6 +676,7 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
+        _isCheckingLauncher = true;
         try
         {
             _log.Info("UPDATE", $"Checking launcher update · current v{AppVersion} · feed {string.Join(" / ", LauncherUpdater.FeedUrls(_config))}");
@@ -703,6 +706,10 @@ public sealed class MainViewModel : ObservableObject
         {
             _log.Info("UPDATE", "Launcher update check failed: " + ex.Message);
             if (!silent) StatusText = "Launcher update check failed";
+        }
+        finally
+        {
+            _isCheckingLauncher = false;
         }
     }
 
@@ -874,7 +881,7 @@ public sealed class MainViewModel : ObservableObject
         // （JDK/Maven "Not installed"、Source "not checked"），看起来就是「启动卡死」。
         LauncherUpdater.Reconcile(_log);
         Downloader.Configure(_config);
-        RefreshAll();
+        await RefreshAllAsync();
 
         // 远端检查彻底丢后台，不 await、也不设等待上限：
         // 这条链是 github.com → raw.githubusercontent.com 两次 HTTP，国内常见 2s 以上，慢起来十几秒，
@@ -899,7 +906,7 @@ public sealed class MainViewModel : ObservableObject
             await RunOperationAsync("Cloning latest source", ct => SyncSourceAsync(ct), silent: false);
         }
 
-        RefreshAll();
+        await RefreshAllAsync();
 
         if (_config.AutoCheckUpdates)
         {
@@ -963,7 +970,7 @@ public sealed class MainViewModel : ObservableObject
             ProgressValue = 0;
             _opCts?.Dispose();
             _opCts = null;
-            RefreshAll();
+            await RefreshAllAsync();
         }
     }
 
@@ -1066,7 +1073,7 @@ public sealed class MainViewModel : ObservableObject
         UpdateMavenUi();
     }
 
-    private Task InstallJdkAsync(bool force)
+    private Task InstallJdkAsync()
     {
         return RunOperationAsync("Installing JDK 21", async ct =>
         {
@@ -1151,7 +1158,7 @@ public sealed class MainViewModel : ObservableObject
                     $"Found {status.Ahead} new commits: {status.LocalHead?.ShortSha} → {status.RemoteHead?.ShortSha}");
             }
 
-            SyncStateFromRepo();
+            await SyncStateFromRepoAsync();
             _hasChecked = true;
             SetCheckFailed(false);
         }
@@ -1168,7 +1175,7 @@ public sealed class MainViewModel : ObservableObject
             _state.LastCheckUtc = DateTime.UtcNow.ToString("O");
             SaveState();
             RefreshCheckText();
-            RefreshSourceUi();
+            await RefreshSourceUiAsync();
             CommandManager.InvalidateRequerySuggested();
         }
     }
@@ -1313,12 +1320,13 @@ public sealed class MainViewModel : ObservableObject
         {
             await GitSource.CheckoutCommitAsync(_config, commit.Sha, CreateProgress(), ct);
 
-            ApplyInstalled(GitSource.TryReadHead());
+            var head = await Task.Run(GitSource.TryReadHead, ct);
+            ApplyInstalled(head);
             _pendingCommits = [];
             HasUpdate = false;
             UpdateCount = 0;
-            RefreshSourceUi();
-            RefreshClientUi();
+            await RefreshSourceUiAsync();
+            await RefreshClientUiAsync();
 
             _log.Warn("GIT",
                 $"Source switched to {commit.ShortSha} \"{commit.Title}\" " +
@@ -1326,7 +1334,7 @@ public sealed class MainViewModel : ObservableObject
             // 切换后必须重编译：build-stamp 里的 sha 和当前 HEAD 对不上，下次启动会自己编。
             // 这里先说出来，免得用户看到启动时突然编译十几秒以为出了问题。
             _log.Info("BUILD", "The server will be recompiled from this commit on the next start");
-            if (GitSource.SubmoduleOutdated())
+            if (await Task.Run(GitSource.SubmoduleOutdated, ct))
                 _log.Info("CLIENT",
                     "Client resources are pinned by the source commit; click \"Update\" on the client card to rebuild them for this version");
 
@@ -1356,8 +1364,8 @@ public sealed class MainViewModel : ObservableObject
             _pendingCommits = [];
             HasUpdate = false;
             UpdateCount = 0;
-            RefreshSourceUi();
-            RefreshClientUi();
+            await RefreshSourceUiAsync();
+            await RefreshClientUiAsync();
 
             _log.Success("GIT",
                 $"Back on {_config.Branch} at {tip.ShortSha}; the server is recompiled on the next start");
@@ -1385,14 +1393,18 @@ public sealed class MainViewModel : ObservableObject
     }
 
     /// <summary>state.json 里的版本可能因为外部 git 操作而过期，统一以仓库 HEAD 为准。</summary>
-    private void SyncStateFromRepo()
+    private async Task SyncStateFromRepoAsync()
     {
-        var head = GitSource.TryReadHead();
+        var head = await Task.Run(GitSource.TryReadHead);
+        ApplySyncStateFromHead(head);
+    }
+
+    private void ApplySyncStateFromHead(CommitInfo? head)
+    {
         if (head is null) return;
         if (string.Equals(_state.InstalledSha, head.Sha, StringComparison.OrdinalIgnoreCase)) return;
 
         ApplyInstalled(head);
-        RefreshSourceUi();
     }
 
     private async Task ShowCommitsAsync()
@@ -1400,10 +1412,12 @@ public sealed class MainViewModel : ObservableObject
         try
         {
             // 完整历史从本地对象库遍历（优先远端跟踪引用），不截断、不联网。
-            var all = await Task.Run(() => GitSource.AllCommits(_config));
-            var head = await Task.Run(GitSource.TryReadHead);
+            var (all, head, checkout) = await Task.Run(() => (
+                GitSource.AllCommits(_config),
+                GitSource.TryReadHead(),
+                GitSource.ReadCheckout(_config)));
             // 弹窗里的「Current 徽标 / 回退阶段」都以仓库实时状态为准，不依赖上次刷新的缓存
-            _checkout = GitSource.ReadCheckout(_config);
+            _checkout = checkout;
             var pending = _pendingCommits.Count;
             var hasUpdates = pending > 0;
 
@@ -1450,7 +1464,7 @@ public sealed class MainViewModel : ObservableObject
 
     private async Task StartServerAsync()
     {
-        if (IsServerRunning) return;
+        if (IsServerRunning || IsBusy) return;
 
         // 先清掉「自动启动」标记：这一次是用户点的，强制更新不该反过来把它停掉。
         // 启动流程里那次自动启动会在 StartServerAsync 返回后把标记重新置为 true。
@@ -1467,7 +1481,7 @@ public sealed class MainViewModel : ObservableObject
             }
 
             // 端口检查放在编译之前：端口冲突时不该让用户先白等十几秒编译
-            var busy = PortProbe.BusyPorts(3838, 47611);
+            var busy = await Task.Run(() => PortProbe.BusyPorts(3838, 47611));
             if (busy.Length > 0)
             {
                 _log.Warn("SERVER", "Ports in use: " + string.Join(", ", busy));
@@ -1521,6 +1535,8 @@ public sealed class MainViewModel : ObservableObject
     /// </summary>
     private async Task<BuildOutcome> RunBuildAsync(JdkInfo jdk, MavenInfo maven, bool force, string busyText)
     {
+        if (IsBusy) throw new InvalidOperationException("Another operation is already in progress.");
+
         IsBusy = true;
         BusyText = busyText;
         IsIndeterminate = true;
@@ -1554,7 +1570,7 @@ public sealed class MainViewModel : ObservableObject
     /// </summary>
     private async Task ForceRebuildAsync()
     {
-        if (IsServerRunning) return;
+        if (IsServerRunning || IsBusy) return;
 
         if (_jdk is null) await EnsureJavaAsync(true, false, CancellationToken.None);
         if (_maven is null) await EnsureMavenAsync(true, CancellationToken.None);
@@ -1586,11 +1602,22 @@ public sealed class MainViewModel : ObservableObject
         if (!IsServerRunning) return;
         ServerState = ServerState.Stopping;
         _log.Info("SERVER", "Stopping server…");
-        await _server.StopAsync();
-        ServerState = ServerState.Stopped;
-        _serverPid = 0;
-        StatusText = "Server stopped";
-        _log.Warn("SERVER", "Server stopped");
+        try
+        {
+            await _server.StopAsync();
+            StatusText = "Server stopped";
+            _log.Warn("SERVER", "Server stopped");
+        }
+        catch (Exception ex)
+        {
+            _log.Error("SERVER", "Failed to stop server: " + ex.Message);
+            StatusText = "Stop failed";
+        }
+        finally
+        {
+            ServerState = ServerState.Stopped;
+            _serverPid = 0;
+        }
     }
 
     private void OnServerExited(int code)
@@ -1641,7 +1668,7 @@ public sealed class MainViewModel : ObservableObject
             StatusText = "Failed to launch client";
             _log.Error("CLIENT", "Launch failed: " + ex.Message);
             MessageBox.Show(ex.Message, "Failed to Launch Client", MessageBoxButton.OK, MessageBoxImage.Warning);
-            RefreshClientUi();
+            _ = RefreshClientUiAsync();
         }
     }
 
@@ -1655,6 +1682,8 @@ public sealed class MainViewModel : ObservableObject
             return false;
         }
 
+        if (IsBusy) return false;
+
         ClientState = ClientState.Preparing;
         StatusText = forceReinstall ? "Reinstalling client…" : "Preparing client…";
 
@@ -1667,7 +1696,7 @@ public sealed class MainViewModel : ObservableObject
 
         // 异常/取消时 Preparing 不会被清掉（RunOperationAsync 只负责 IsBusy 那套），
         // 这里强制按磁盘实际状态落回去：失败就回到「未准备」，用户可以直接再点一次。
-        RefreshClientUi(settle: true);
+        await RefreshClientUiAsync(settle: true);
 
         if (ok && ClientProvisioner.IsPrepared)
         {
@@ -1692,7 +1721,16 @@ public sealed class MainViewModel : ObservableObject
     /// 子模块更新抛异常）时状态会卡在 Preparing，这里必须强制落回真实状态，
     /// 否则卡片会一直显示"正在准备客户端/准备中"，启动按钮也点不动。</para>
     /// </summary>
-    private void RefreshClientUi(bool settle = false)
+    private async Task RefreshClientUiAsync(bool settle = false)
+    {
+        var status = await Task.Run(() =>
+            !_client.IsRunning && ClientProvisioner.IsPrepared
+                ? ClientProvisioner.CheckOutdated()
+                : default);
+        ApplyClientUi(status, settle);
+    }
+
+    private void ApplyClientUi(ClientResourceStatus resourceStatus, bool settle = false)
     {
         if (_client.IsRunning)
         {
@@ -1710,7 +1748,7 @@ public sealed class MainViewModel : ObservableObject
             }
             else
             {
-                _clientResourceStatus = ClientProvisioner.CheckOutdated();
+                _clientResourceStatus = resourceStatus;
                 if (_clientResourceStatus.IsOutdated)
                 {
                     ClientState = ClientState.Outdated;
@@ -1740,7 +1778,7 @@ public sealed class MainViewModel : ObservableObject
     private void OnClientExited(int code)
     {
         _clientPid = 0;
-        RefreshClientUi();
+        _ = RefreshClientUiAsync();
 
         if (code == 0)
         {
@@ -1790,12 +1828,21 @@ public sealed class MainViewModel : ObservableObject
             _pendingCommits = [];
             HasUpdate = false;
             UpdateCount = 0;
-            RefreshSourceUi();
+            _ = RefreshSourceUiAsync();
             _ = CheckUpdatesAsync(silent: true);
-        }
 
-        // 更新源/仓库/通道变了就重新查一次；之前发现过的更新不重复提示
-        if (repoChanged || proxyChanged || mirrorChanged) _ = CheckLauncherUpdateAsync(silent: true);
+            // 若更新还没下完/还没开始下载，改了仓库/代理/通道后允许按新源重新检查一次
+            if (_updateStage is UpdateStage.None or UpdateStage.Available or UpdateStage.Failed)
+            {
+                _launcherUpdate = null;
+                _updateMandatory = false;
+                _updateStage = UpdateStage.None;
+                UpdateDetail = "";
+                RaiseUpdateUi();
+            }
+
+            _ = CheckLauncherUpdateAsync(silent: true);
+        }
 
         // 供应商只在设置里改，改完已装好的 JDK 不会自己换：提示一下该点哪儿
         if (vendorChanged && _jdk is not null)
@@ -1806,13 +1853,21 @@ public sealed class MainViewModel : ObservableObject
 
     private void SaveState() => JsonStore.Save(AppPaths.StatePath, _state);
 
-    private void RefreshAll()
+    private async Task RefreshAllAsync()
     {
-        SyncStateFromRepo();
+        var cfg = _config;
+        var (head, checkout, clientStatus) = await Task.Run(() => (
+            GitSource.TryReadHead(),
+            GitSource.ReadCheckout(cfg),
+            !_client.IsRunning && ClientProvisioner.IsPrepared
+                ? ClientProvisioner.CheckOutdated()
+                : default));
+
+        ApplySyncStateFromHead(head);
         UpdateJdkUi();
         UpdateMavenUi();
-        RefreshSourceUi();
-        RefreshClientUi();
+        ApplySourceUi(checkout);
+        ApplyClientUi(clientStatus);
         OnPropertyChanged(nameof(CanStart));
         OnPropertyChanged(nameof(UpdateButtonText));
         OnPropertyChanged(nameof(ServerText));
@@ -1822,11 +1877,16 @@ public sealed class MainViewModel : ObservableObject
         CommandManager.InvalidateRequerySuggested();
     }
 
-    private void RefreshSourceUi()
+    private async Task RefreshSourceUiAsync()
     {
-        // 每次刷新都重新读一遍 checkout 状态：回退态来自仓库本身（detached HEAD），
-        // 这样外部 git 操作、后台静默 check 之后界面不会停在旧结论上。
-        _checkout = GitSource.ReadCheckout(_config);
+        var cfg = _config;
+        var checkout = await Task.Run(() => GitSource.ReadCheckout(cfg));
+        ApplySourceUi(checkout);
+    }
+
+    private void ApplySourceUi(CheckoutState checkout)
+    {
+        _checkout = checkout;
 
         if (!GitSource.Exists)
         {

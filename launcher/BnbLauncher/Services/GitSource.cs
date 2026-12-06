@@ -90,6 +90,8 @@ public static class GitSource
     private const string RemoteName = "origin";
 
     private static readonly object InitGate = new();
+    private static readonly SemaphoreSlim RepoGate = new(1, 1);
+    private static readonly SemaphoreSlim SubmoduleGate = new(1, 1);
     private static bool _initialized;
 
     public static string Version { get; private set; } = "(not initialized)";
@@ -146,8 +148,50 @@ public static class GitSource
         }
     }
 
+    private static T WithRepoLock<T>(CancellationToken ct, Func<T> action)
+    {
+        RepoGate.Wait(ct);
+        try
+        {
+            return action();
+        }
+        finally
+        {
+            RepoGate.Release();
+        }
+    }
+
+    private static void WithRepoLock(CancellationToken ct, Action action)
+    {
+        RepoGate.Wait(ct);
+        try
+        {
+            action();
+        }
+        finally
+        {
+            RepoGate.Release();
+        }
+    }
+
+    private static void WithSubmoduleLock(CancellationToken ct, Action action)
+    {
+        SubmoduleGate.Wait(ct);
+        try
+        {
+            action();
+        }
+        finally
+        {
+            SubmoduleGate.Release();
+        }
+    }
+
     /// <summary>读取本地 HEAD（没有仓库时返回 null）。</summary>
     public static CommitInfo? TryReadHead()
+        => WithRepoLock(CancellationToken.None, TryReadHeadCore);
+
+    private static CommitInfo? TryReadHeadCore()
     {
         if (!Exists) return null;
 
@@ -169,6 +213,9 @@ public static class GitSource
     /// 全程只读本地对象库，不发网络请求。
     /// </summary>
     public static List<CommitInfo> AllCommits(AppConfig cfg)
+        => WithRepoLock(CancellationToken.None, () => AllCommitsCore(cfg));
+
+    private static List<CommitInfo> AllCommitsCore(AppConfig cfg)
     {
         if (!Exists) return [];
 
@@ -184,6 +231,9 @@ public static class GitSource
 
     /// <summary>工作区是否有未提交改动（拉取会直接丢弃它们）。</summary>
     public static bool HasLocalChanges()
+        => WithRepoLock(CancellationToken.None, HasLocalChangesCore);
+
+    private static bool HasLocalChangesCore()
     {
         if (!Exists) return false;
 
@@ -208,6 +258,9 @@ public static class GitSource
     /// 反过来，服务运行期可能在源码根目录写日志/缓存，这些不在过滤范围里，不会让指纹抖动。
     /// </summary>
     public static WorkTreeState ReadWorkTree()
+        => WithRepoLock(CancellationToken.None, ReadWorkTreeCore);
+
+    private static WorkTreeState ReadWorkTreeCore()
     {
         if (!Exists) return new WorkTreeState(false, "no-repo");
 
@@ -257,7 +310,7 @@ public static class GitSource
     // ── 检查更新 ────────────────────────────────────────────────────────
 
     public static Task<SourceStatus> CheckAsync(AppConfig cfg, CancellationToken ct = default)
-        => Task.Run(() => Check(cfg, ct), ct);
+        => Task.Run(() => WithRepoLock(ct, () => Check(cfg, ct)), ct);
 
     private static SourceStatus Check(AppConfig cfg, CancellationToken ct)
     {
@@ -314,7 +367,7 @@ public static class GitSource
     /// </summary>
     public static Task<SyncResult> SyncAsync(AppConfig cfg, IProgress<SetupProgress>? progress,
         CancellationToken ct = default)
-        => Task.Run(() => Exists ? Update(cfg, progress, ct) : Clone(cfg, progress, ct), ct);
+        => Task.Run(() => WithRepoLock(ct, () => Exists ? Update(cfg, progress, ct) : Clone(cfg, progress, ct)), ct);
 
     private static SyncResult Clone(AppConfig cfg, IProgress<SetupProgress>? progress, CancellationToken ct)
     {
@@ -372,7 +425,7 @@ public static class GitSource
         }
         catch (Exception ex)
         {
-            TryDeleteDirectory(target);
+            FileOps.TryDeleteDirectory(target, clearReadOnly: true);
             if (backup is not null && !Directory.Exists(target))
             {
                 try { Directory.Move(backup, target); } catch { }
@@ -381,9 +434,9 @@ public static class GitSource
             throw Map(ex, cfg);
         }
 
-        if (backup is not null) ZipHelper.TryDeleteDirectory(backup);
+        if (backup is not null) FileOps.TryDeleteDirectory(backup, clearReadOnly: true);
 
-        var head = TryReadHead();
+        var head = TryReadHeadCore();
         progress?.Report(new SetupProgress($"Source cloned {head?.ShortSha}", 100));
 
         return new SyncResult { Cloned = true, Head = head, CommitCount = 0 };
@@ -492,6 +545,9 @@ public static class GitSource
     /// 都从这里派生，所以外部用 git 切走、或别处 pull 过，界面下一次刷新就会跟上。
     /// </summary>
     public static CheckoutState ReadCheckout(AppConfig cfg)
+        => WithRepoLock(CancellationToken.None, () => ReadCheckoutCore(cfg));
+
+    private static CheckoutState ReadCheckoutCore(AppConfig cfg)
     {
         if (!Exists) return new CheckoutState(false, null, cfg.Branch, null, 0);
 
@@ -528,7 +584,7 @@ public static class GitSource
     /// <summary>把源码切到指定提交（detached HEAD）。本地未提交改动会被丢弃。</summary>
     public static Task CheckoutCommitAsync(AppConfig cfg, string sha, IProgress<SetupProgress>? progress,
         CancellationToken ct = default)
-        => Task.Run(() => CheckoutCommit(cfg, sha, progress, ct), ct);
+        => Task.Run(() => WithRepoLock(ct, () => CheckoutCommit(cfg, sha, progress, ct)), ct);
 
     private static void CheckoutCommit(AppConfig cfg, string sha, IProgress<SetupProgress>? progress, CancellationToken ct)
     {
@@ -579,7 +635,7 @@ public static class GitSource
     /// </summary>
     public static Task<CommitInfo> ReturnToLatestAsync(AppConfig cfg, IProgress<SetupProgress>? progress,
         CancellationToken ct = default)
-        => Task.Run(() => ReturnToLatest(cfg, progress, ct), ct);
+        => Task.Run(() => WithRepoLock(ct, () => ReturnToLatest(cfg, progress, ct)), ct);
 
     private static CommitInfo ReturnToLatest(AppConfig cfg, IProgress<SetupProgress>? progress, CancellationToken ct)
     {
@@ -651,20 +707,25 @@ public static class GitSource
         Initialize();
         ThrowIfInitFailed();
 
-        if (!Exists) throw new InvalidOperationException("The source has not downloaded yet, so client resources cannot be fetched.");
-
         const string name = "resource";
-        using var repo = new Repository(AppPaths.SourceDir);
-        var sub = repo.Submodules[name]
-                  ?? throw new InvalidOperationException("The source has no resource submodule (.gitmodules is missing or has been modified)");
+        // 只短暂持父仓库锁读取子模块元数据，长时间的网络拉取只锁 SubmoduleGate，避免卡住父仓库的更新检查/状态读取
+        var (target, url, want) = WithRepoLock(ct, () =>
+        {
+            if (!Exists) throw new InvalidOperationException("The source has not downloaded yet, so client resources cannot be fetched.");
 
-        var target = Path.IsPathRooted(sub.Path) ? sub.Path : Path.Combine(AppPaths.SourceDir, sub.Path);
-        // 相对地址按父仓库（可能已经带镜像前缀）拼成绝对地址；如果 .gitmodules 直接写了 github.com
-        // 的绝对地址，这里再补一次镜像前缀 —— Rewrite 幂等，拼过的不会套两层。
-        var url = GitMirror.Rewrite(ResolveRelativeUrl(cfg.CloneUrl, sub.Url), cfg.Mirror);
+            using var repo = new Repository(AppPaths.SourceDir);
+            var sub = repo.Submodules[name]
+                      ?? throw new InvalidOperationException("The source has no resource submodule (.gitmodules is missing or has been modified)");
 
-        // 源码仓库 pin 的子模块提交：HEAD 树里的 gitlink，索引缺失时再退回 index
-        var want = sub.HeadCommitId ?? sub.IndexCommitId;
+            var t = Path.IsPathRooted(sub.Path) ? sub.Path : Path.Combine(AppPaths.SourceDir, sub.Path);
+            // 相对地址按父仓库（可能已经带镜像前缀）拼成绝对地址；如果 .gitmodules 直接写了 github.com
+            // 的绝对地址，这里再补一次镜像前缀 —— Rewrite 幂等，拼过的不会套两层。
+            var u = GitMirror.Rewrite(ResolveRelativeUrl(cfg.CloneUrl, sub.Url), cfg.Mirror);
+
+            // 源码仓库 pin 的子模块提交：HEAD 树里的 gitlink，索引缺失时再退回 index
+            var w = sub.HeadCommitId ?? sub.IndexCommitId;
+            return (t, u, w);
+        });
 
         // 刻意不用 repo.Submodules.Update()：
         //   LibGit2Sharp 0.32 的 SubmoduleUpdateOptions 没有 allow_fetch 开关（原生结构体恒为 0），
@@ -677,72 +738,75 @@ public static class GitSource
 
         progress?.Report(SetupProgress.Indeterminate("Downloading client resources (the first pull is large)"));
 
-        try
+        WithSubmoduleLock(ct, () =>
         {
-            if (!TryOpenRepository(target, out var subRepo))
+            try
             {
-                // 目录不存在 / 只剩半截 .git / 根本不成仓库：连 .git\modules\resource 空壳一起清掉再 clone
-                DeleteSubmoduleLeftovers(name, target);
-
-                if (Directory.Exists(target) && Directory.EnumerateFileSystemEntries(target).Any())
+                if (!TryOpenRepository(target, out var subRepo))
                 {
-                    throw new InvalidOperationException(
-                        $"The client resource folder is broken and cannot be deleted: {target}. " +
-                        "Close anything using it (Explorer preview, antivirus) and try again.");
-                }
+                    // 目录不存在 / 只剩半截 .git / 根本不成仓库：连 .git\modules\resource 空壳一起清掉再 clone
+                    DeleteSubmoduleLeftovers(name, target);
 
-                Repository.Clone(url, target, new CloneOptions(
-                    CreateFetchOptions(cfg, progress, "Downloading client resources", ct))
-                {
-                    Checkout = true,
-                    IsBare = false,
-                    RecurseSubmodules = false,
-                });
-
-                subRepo = new Repository(target);
-            }
-
-            using (subRepo)
-            {
-                if (want is not null && subRepo.Lookup<Commit>(want) is null)
-                {
-                    // 本地缺 pin 的提交：fetch 一次（已有对象不会重下；中断过的半成品在这里续传）
-                    progress?.Report(SetupProgress.Indeterminate("Downloading client resources (resuming)"));
-                    FetchSubmodule(subRepo, url, cfg, progress, ct);
-
-                    if (subRepo.Lookup<Commit>(want) is null)
+                    if (Directory.Exists(target) && Directory.EnumerateFileSystemEntries(target).Any())
                     {
                         throw new InvalidOperationException(
-                            $"The client resource submodule {url} has no commit {want.Sha}, which the source repo pins. " +
-                            "Push the submodule first, or update its gitlink in the source repo.");
+                            $"The client resource folder is broken and cannot be deleted: {target}. " +
+                            "Close anything using it (Explorer preview, antivirus) and try again.");
+                    }
+
+                    Repository.Clone(url, target, new CloneOptions(
+                        CreateFetchOptions(cfg, progress, "Downloading client resources", ct))
+                    {
+                        Checkout = true,
+                        IsBare = false,
+                        RecurseSubmodules = false,
+                    });
+
+                    subRepo = new Repository(target);
+                }
+
+                using (subRepo)
+                {
+                    if (want is not null && subRepo.Lookup<Commit>(want) is null)
+                    {
+                        // 本地缺 pin 的提交：fetch 一次（已有对象不会重下；中断过的半成品在这里续传）
+                        progress?.Report(SetupProgress.Indeterminate("Downloading client resources (resuming)"));
+                        FetchSubmodule(subRepo, url, cfg, progress, ct);
+
+                        if (subRepo.Lookup<Commit>(want) is null)
+                        {
+                            throw new InvalidOperationException(
+                                $"The client resource submodule {url} has no commit {want.Sha}, which the source repo pins. " +
+                                "Push the submodule first, or update its gitlink in the source repo.");
+                        }
+                    }
+
+                    // clone 拿的是远端分支 tip，可能和父仓库 pin 的不一致（作者刚推了新资源 / pin 回退了），统一对齐到 pin
+                    if (want is not null && subRepo.Head.Tip?.Sha != want.Sha)
+                    {
+                        progress?.Report(SetupProgress.Indeterminate("Checking out client resources"));
+                        Commands.Checkout(subRepo, subRepo.Lookup<Commit>(want)!, new CheckoutOptions
+                        {
+                            CheckoutModifiers = CheckoutModifiers.Force,
+                        });
                     }
                 }
-
-                // clone 拿的是远端分支 tip，可能和父仓库 pin 的不一致（作者刚推了新资源 / pin 回退了），统一对齐到 pin
-                if (want is not null && subRepo.Head.Tip?.Sha != want.Sha)
-                {
-                    progress?.Report(SetupProgress.Indeterminate("Checking out client resources"));
-                    Commands.Checkout(subRepo, subRepo.Lookup<Commit>(want)!, new CheckoutOptions
-                    {
-                        CheckoutModifiers = CheckoutModifiers.Force,
-                    });
-                }
             }
-        }
-        catch (UserCancelledException)
-        {
-            throw new OperationCanceledException(ct);
-        }
-        catch (Exception ex) when (ex is LibGit2SharpException or IOException or UnauthorizedAccessException)
-        {
-            // 已经下到的对象留着（下次 fetch 能续传）；但把"看着像仓库、其实用不了"的残骸清掉，
-            // 否则下次打开成功又走不到 clone，永远停在原地。
-            if (!TryOpenRepository(target, out var probe)) DeleteSubmoduleLeftovers(name, target);
-            else probe.Dispose();
+            catch (UserCancelledException)
+            {
+                throw new OperationCanceledException(ct);
+            }
+            catch (Exception ex) when (ex is LibGit2SharpException or IOException or UnauthorizedAccessException)
+            {
+                // 已经下到的对象留着（下次 fetch 能续传）；但把"看着像仓库、其实用不了"的残骸清掉，
+                // 否则下次打开成功又走不到 clone，永远停在原地。
+                if (!TryOpenRepository(target, out var probe)) DeleteSubmoduleLeftovers(name, target);
+                else probe.Dispose();
 
-            var mapped = Map(ex, cfg);
-            throw new InvalidOperationException("Failed to download client resources. " + mapped.Message, mapped);
-        }
+                var mapped = Map(ex, cfg);
+                throw new InvalidOperationException("Failed to download client resources. " + mapped.Message, mapped);
+            }
+        });
 
         ct.ThrowIfCancellationRequested();
         progress?.Report(new SetupProgress("Client resources ready", 100));
@@ -756,19 +820,34 @@ public static class GitSource
     {
         try
         {
-            if (!Exists) return default;
-
-            using var repo = new Repository(AppPaths.SourceDir);
-            var sub = repo.Submodules["resource"];
-            if (sub is null) return default;
-
-            var want = (sub.HeadCommitId ?? sub.IndexCommitId)?.Sha;
-            var target = Path.IsPathRooted(sub.Path) ? sub.Path : Path.Combine(AppPaths.SourceDir, sub.Path);
-            if (!TryOpenRepository(target, out var subRepo)) return new ResourceSubmoduleInfo(want, null);
-
-            using (subRepo)
+            var (want, target) = WithRepoLock(CancellationToken.None, () =>
             {
-                return new ResourceSubmoduleInfo(want, subRepo.Head.Tip?.Sha);
+                if (!Exists) return ((string?)null, (string?)null);
+
+                using var repo = new Repository(AppPaths.SourceDir);
+                var sub = repo.Submodules["resource"];
+                if (sub is null) return ((string?)null, (string?)null);
+
+                var w = (sub.HeadCommitId ?? sub.IndexCommitId)?.Sha;
+                var t = Path.IsPathRooted(sub.Path) ? sub.Path : Path.Combine(AppPaths.SourceDir, sub.Path);
+                return (w, t);
+            });
+
+            if (target is null) return default;
+
+            SubmoduleGate.Wait();
+            try
+            {
+                if (!TryOpenRepository(target, out var subRepo)) return new ResourceSubmoduleInfo(want, null);
+
+                using (subRepo)
+                {
+                    return new ResourceSubmoduleInfo(want, subRepo.Head.Tip?.Sha);
+                }
+            }
+            finally
+            {
+                SubmoduleGate.Release();
             }
         }
         catch
@@ -817,8 +896,8 @@ public static class GitSource
     /// <summary>清掉子模块的两种残留：工作区目录，以及 .git\modules\&lt;name&gt; 那个空壳仓库。</summary>
     private static void DeleteSubmoduleLeftovers(string name, string target)
     {
-        TryDeleteTree(target);
-        TryDeleteTree(Path.Combine(AppPaths.SourceDir, ".git", "modules", name));
+        FileOps.TryDeleteDirectory(target, clearReadOnly: true);
+        FileOps.TryDeleteDirectory(Path.Combine(AppPaths.SourceDir, ".git", "modules", name), clearReadOnly: true);
     }
 
     /// <summary>把 <c>../BnbEmuResource.git</c> 这种相对子模块地址按父仓库地址拼成绝对 URL。</summary>
@@ -993,53 +1072,18 @@ public static class GitSource
         {
             foreach (var file in Directory.EnumerateFiles(AppPaths.CacheDir, "source-*.zip"))
             {
-                try { File.Delete(file); } catch { }
+                FileOps.TryDeleteFile(file);
             }
 
             foreach (var dir in Directory.EnumerateDirectories(AppPaths.CacheDir, "source-extract-*"))
             {
-                ZipHelper.TryDeleteDirectory(dir);
+                FileOps.TryDeleteDirectory(dir);
             }
         }
         catch
         {
             // 清理是尽力而为
         }
-    }
-
-    private static void TryDeleteDirectory(string path)
-    {
-        try
-        {
-            if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
-        }
-        catch
-        {
-            ZipHelper.TryDeleteDirectory(path);
-        }
-    }
-
-    /// <summary>
-    /// 删一个可能装过 git 仓库的目录：对象文件在 Windows 上是只读的，
-    /// 直接 Directory.Delete 会抛 UnauthorizedAccessException；先把属性清掉再删。
-    /// </summary>
-    private static void TryDeleteTree(string path)
-    {
-        if (!Directory.Exists(path)) return;
-
-        try
-        {
-            foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
-            {
-                try { File.SetAttributes(file, FileAttributes.Normal); } catch { }
-            }
-        }
-        catch
-        {
-            // 扫不动就当没扫，交给下面的删除尽力而为
-        }
-
-        TryDeleteDirectory(path);
     }
 
     // ── 错误翻译 ────────────────────────────────────────────────────────

@@ -79,34 +79,10 @@ public static class ZipHelper
         return slash > 0 ? first![..slash] : null;
     }
 
-    public static void TryDeleteDirectory(string path)
-    {
-        try
-        {
-            if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
-        }
-        catch
-        {
-            // 文件被占用时留到下次清理
-        }
-    }
-
-    public static void TryDeleteFile(string path)
-    {
-        try
-        {
-            if (File.Exists(path)) File.Delete(path);
-        }
-        catch
-        {
-            // 文件被占用时留到下次清理
-        }
-    }
-
     /// <summary>装成功后丢弃下载包及 .part 残片（JDK 那份 194MB，留着白占地方）；失败路径不调用。</summary>
     public static void DiscardArchive(string zipPath)
     {
-        TryDeleteFile(zipPath);
-        TryDeleteFile(zipPath + ".part");
+        FileOps.TryDeleteFile(zipPath);
+        FileOps.TryDeleteFile(zipPath + ".part");
     }
 }

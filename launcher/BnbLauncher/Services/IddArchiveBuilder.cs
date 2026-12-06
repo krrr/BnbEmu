@@ -172,8 +172,8 @@ public static class IddArchiveBuilder
         var idxTmp = idxPath + ".tmp";
 
         Directory.CreateDirectory(Path.GetDirectoryName(outputBase)!);
-        TryDelete(iddTmp);
-        TryDelete(idxTmp);
+        FileOps.TryDeleteFile(iddTmp);
+        FileOps.TryDeleteFile(idxTmp);
 
         // ── 4. 准备块复用源 ──────────────────────────────────────────────
         // 优先复用上一次的产物（就在启动器目录里，机器无关）；没有历史产物时
@@ -217,6 +217,9 @@ public static class IddArchiveBuilder
                         rebuilt++;
                     }
 
+                    if (outFs.Position + block.Length > uint.MaxValue)
+                        throw new InvalidOperationException($"Archive {archiveName} exceeds 4 GB limit");
+
                     e.Offset = (uint)outFs.Position;
                     e.Size = (uint)block.Length;
                     outFs.Write(block);
@@ -241,8 +244,8 @@ public static class IddArchiveBuilder
         catch
         {
             reuse?.Dispose();
-            TryDelete(iddTmp);
-            TryDelete(idxTmp);
+            FileOps.TryDeleteFile(iddTmp);
+            FileOps.TryDeleteFile(idxTmp);
             throw;
         }
 
@@ -372,7 +375,11 @@ public static class IddArchiveBuilder
 
                 var raw = new byte[got.Size];
                 fs.Position = got.Offset;
-                if (fs.Read(raw, 0, raw.Length) != raw.Length)
+                try
+                {
+                    fs.ReadExactly(raw);
+                }
+                catch (EndOfStreamException)
                 {
                     problems.Add($"Short read at {i}: {got.Name}");
                     continue;
@@ -482,18 +489,6 @@ public static class IddArchiveBuilder
             JsonValueKind.String => ParseHex(e.GetString()),
             _ => 0,
         };
-    }
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            if (File.Exists(path)) File.Delete(path);
-        }
-        catch
-        {
-            // 清理是尽力而为
-        }
     }
 
     // ── 内部类型 ────────────────────────────────────────────────────────

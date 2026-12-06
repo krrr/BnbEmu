@@ -141,6 +141,7 @@ public partial class MainWindow : Window
         }
 
         _shuttingDown = true;
+        _scrollTimer.Stop();
         try
         {
             await _vm.ShutdownAsync();

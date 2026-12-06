@@ -1,8 +1,6 @@
 using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
-using System.Text;
-using System.Text.Json;
 using System.Text.RegularExpressions;
 using BnbLauncher.Models;
 
@@ -123,9 +121,15 @@ public static class ServerBuild
         {
             reason = "rebuild requested";
         }
-        else if (!NeedsBuild(jdk, out reason))
+        else
         {
-            return new BuildOutcome(false, reason, TimeSpan.Zero);
+            var check = await Task.Run(() =>
+            {
+                var needed = NeedsBuild(jdk, out var r);
+                return (needed, r);
+            }, ct);
+            if (!check.needed) return new BuildOutcome(false, check.r, TimeSpan.Zero);
+            reason = check.r;
         }
 
         return await BuildAsync(jdk, maven, reason, log, ct);
@@ -137,7 +141,7 @@ public static class ServerBuild
         Action<string> log, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
-        ResetArtifacts(log);
+        await Task.Run(() => ResetArtifacts(log), ct);
         log(AppPaths.UseUserMavenRepo
             ? $"Maven repo: {AppPaths.MavenRepoDir} (user .m2 detected)"
             : $"Maven repo: {AppPaths.MavenRepoDir} (no .m2, using bundled)");
@@ -151,8 +155,11 @@ public static class ServerBuild
                              " -Dmdep.outputFile=\"" + AppPaths.ServerClasspathFile + "\"";
         await RunMavenAsync(jdk, maven, classpathGoals, log, "resolve dependencies", ct);
 
-        Validate();
-        WriteStamp(jdk);
+        await Task.Run(() =>
+        {
+            Validate();
+            WriteStamp(jdk);
+        }, ct);
         return new BuildOutcome(true, reason, sw.Elapsed);
     }
 
@@ -169,7 +176,7 @@ public static class ServerBuild
     /// </summary>
     private static void ResetArtifacts(Action<string> log)
     {
-        try { File.Delete(AppPaths.BuildStampFile); } catch { }
+        FileOps.TryDeleteFile(AppPaths.BuildStampFile);
 
         var dir = AppPaths.ServerClassesDir;
         if (!Directory.Exists(dir)) return;
@@ -285,12 +292,7 @@ public static class ServerBuild
         };
 
         Directory.CreateDirectory(AppPaths.BuildDir);
-
-        // 先写临时文件再改名：避免中途被杀留下半截 JSON（坏凭证比没有凭证更危险）
-        var temp = AppPaths.BuildStampFile + ".tmp";
-        var json = JsonSerializer.Serialize(stamp, LauncherJsonContext.Default.BuildStamp);
-        File.WriteAllText(temp, json);
-        File.Move(temp, AppPaths.BuildStampFile, overwrite: true);
+        JsonStore.SaveStrict(AppPaths.BuildStampFile, stamp);
     }
 
     // ── 运行时用的 classpath ────────────────────────────────────────────

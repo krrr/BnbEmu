@@ -56,14 +56,4 @@ public static class TimeText
         if (delta.TotalDays < 30) return $"{(int)(delta.TotalDays / 7)} w ago";
         return local.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
     }
-
-    public static string Size(long bytes)
-    {
-        if (bytes <= 0) return "0 B";
-        string[] units = ["B", "KB", "MB", "GB"];
-        double v = bytes;
-        int i = 0;
-        while (v >= 1024 && i < units.Length - 1) { v /= 1024; i++; }
-        return i == 0 ? $"{bytes} B" : $"{v:0.0} {units[i]}";
-    }
 }

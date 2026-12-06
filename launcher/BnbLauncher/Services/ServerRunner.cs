@@ -84,7 +84,7 @@ public sealed class ServerRunner : IDisposable
     private void OnProcessExited(object? sender, EventArgs e)
     {
         int code;
-        try { code = _proc?.ExitCode ?? -1; }
+        try { code = (sender as Process)?.ExitCode ?? -1; }
         catch { code = -1; }
         if (!_stopping) Exited?.Invoke(code);
     }
@@ -119,7 +119,8 @@ public sealed class ServerRunner : IDisposable
         try
         {
             if (!proc.HasExited) await proc.WaitForExitAsync().WaitAsync(TimeSpan.FromMilliseconds(timeoutMs));
-            proc.WaitForExit(); // 等异步输出读完
+            // 仅给有限时间刷新异步输出，避免子进程继承管道句柄时无参 WaitForExit() 永久卡死
+            await Task.Run(() => proc.WaitForExit(1000));
         }
         catch
         {
@@ -127,13 +128,32 @@ public sealed class ServerRunner : IDisposable
         }
 
         try { proc.Dispose(); } catch { }
-        _proc = null;
+        if (ReferenceEquals(_proc, proc)) _proc = null;
         _stopping = false;
     }
 
     public void Dispose()
     {
-        try { _ = StopAsync(3000); } catch { }
-        if (_job != IntPtr.Zero) NativeMethods.CloseHandle(_job);
+        _stopping = true;
+        if (_job != IntPtr.Zero)
+        {
+            NativeMethods.CloseHandle(_job);
+            _job = IntPtr.Zero;
+        }
+
+        var proc = _proc;
+        _proc = null;
+        if (proc is null) return;
+
+        try
+        {
+            if (!proc.HasExited) proc.Kill(entireProcessTree: true);
+        }
+        catch
+        {
+            // ignore
+        }
+
+        try { proc.Dispose(); } catch { }
     }
 }

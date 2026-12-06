@@ -101,7 +101,8 @@ public static class ProcessUtil
             return -1;
         }
 
-        proc.WaitForExit(); // 等异步输出读完，否则最后几行日志会丢
+        // 等异步输出读完（设上限，避免残留孙进程握着管道句柄导致无限阻塞）
+        await Task.Run(() => proc.WaitForExit(1000));
         return proc.ExitCode;
     }
 }

@@ -69,6 +69,22 @@ public static class Downloader
         return client;
     }
 
+    private static readonly TimeSpan StallTimeout = TimeSpan.FromSeconds(60);
+
+    public static IProgress<DownloadProgress>? ForwardProgress(
+        IProgress<SetupProgress>? progress, string label)
+    {
+        if (progress is null) return null;
+        return new Progress<DownloadProgress>(p =>
+        {
+            var sizeText = p.Total > 0
+                ? $"{ByteSize.Format(p.Bytes)} / {ByteSize.Format(p.Total)}"
+                : ByteSize.Format(p.Bytes);
+            var pct = p.Total > 0 ? p.Percent : -1;
+            progress.Report(new SetupProgress($"{label} ({sizeText})", pct));
+        });
+    }
+
     /// <summary>
     /// 下载到 destPath（先写 .part 再改名，避免半截文件）。
     /// resume = true 时，如果 .part 还在就发 Range 续传：启动器那个 59MB 的 exe 掉线重下太疼。
@@ -88,12 +104,16 @@ public static class Downloader
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         if (already > 0) request.Headers.Range = new RangeHeaderValue(already, null);
 
-        using var resp = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        headerCts.CancelAfter(StallTimeout);
+        using var resp = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headerCts.Token);
+        // 解除响应头超时定时器，避免大文件传输超过 60s 时把底层响应流掐断
+        headerCts.CancelAfter(Timeout.InfiniteTimeSpan);
 
         // 断点已经超过远端文件长度（换版本了 / 文件被替换）：丢掉重来一次，别卡死在这儿
         if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && already > 0)
         {
-            try { File.Delete(partPath); } catch { }
+            FileOps.TryDeleteFile(partPath);
             await DownloadAsync(url, destPath, progress, ct, resume: false);
             return;
         }
@@ -115,10 +135,23 @@ public static class Downloader
         {
             var buffer = new byte[1 << 16];
             long read = 0;
-            int n;
             var lastReport = 0L;
-            while ((n = await src.ReadAsync(buffer, ct)) > 0)
+            while (true)
             {
+                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                readCts.CancelAfter(StallTimeout);
+                int n;
+                try
+                {
+                    n = await src.ReadAsync(buffer, readCts.Token);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    throw new TimeoutException($"Download stalled (no data received for {(int)StallTimeout.TotalSeconds}s): {url}");
+                }
+
+                if (n <= 0) break;
+
                 await dst.WriteAsync(buffer.AsMemory(0, n), ct);
                 read += n;
                 if (read - lastReport >= 256 * 1024 || (total > 0 && already + read >= total))
@@ -130,7 +163,7 @@ public static class Downloader
             progress?.Report(new DownloadProgress(already + read, total > 0 ? total : already + read));
         }
 
-        if (File.Exists(destPath)) File.Delete(destPath);
+        FileOps.TryDeleteFile(destPath);
         File.Move(partPath, destPath);
     }
 }
