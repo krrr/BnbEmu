@@ -3,6 +3,7 @@ package bnbemu.server.bot
 import bnbemu.data.BattleItemCategory
 import bnbemu.data.TileKind
 import bnbemu.domain.CharacterType
+import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.domain.PlayerProfile
 import java.util.concurrent.ConcurrentHashMap
 
@@ -67,6 +68,9 @@ interface BattleObservationView {
     /** 同一槽位两次放泡最小冷却间隔（ms）。 */
     val minBombCooldownMs: Long get() = 350L
 
+    /** 持续顶住可移动箱子触发推动所需蓄力时长（ms）。 */
+    val boxPushHoldMs: Long get() = 180L
+
     fun inBounds(row: Int, col: Int): Boolean = row in 0 until boardRows && col in 0 until boardCols
 
     fun tileKindAt(row: Int, col: Int): TileKind
@@ -82,6 +86,31 @@ interface BattleObservationView {
     fun isDestructible(row: Int, col: Int): Boolean = tileKindAt(row, col).destructible
 
     fun isMovableBox(row: Int, col: Int): Boolean = tileKindAt(row, col) == TileKind.MOVABLE_BOX
+
+    /** 可移动箱子单格滑行动画剩余毫秒（`0` = 非滑行中或无可移动箱）。 */
+    fun boxSlideRemainingMsAt(row: Int, col: Int): Int = 0
+
+    /** 判定槽位能否将 `(boxRow, boxCol)` 处的可移动箱子沿 `dir` 推入下一格（与仿真规则一致）。 */
+    fun canPushMovableBox(slotId: Int, boxRow: Int, boxCol: Int, dir: BotMoveDirection): Boolean {
+        if (dir == BotMoveDirection.NONE || slotCanPassBox(slotId)) return false
+        if (!inBounds(boxRow, boxCol) || !isMovableBox(boxRow, boxCol)) return false
+        if (boxSlideRemainingMsAt(boxRow, boxCol) > 0) return false
+        val toRow = boxRow + dir.dy
+        val toCol = boxCol + dir.dx
+        if (!inBounds(toRow, toCol) || !tileKindAt(toRow, toCol).walkable) return false
+        if (hasBombAt(toRow, toCol) || hasObstacleAt(toRow, toCol)) return false
+        val itemType = itemTypeAt(toRow, toCol)
+        if (itemType == 138 || itemType == 139) return false
+        for (s in 0 until MAX_SESSION_SLOTS) {
+            if (!slotHasSeat(s) || !slotIsAlive(s)) continue
+            if (slotGridRow(s) == toRow && slotGridCol(s) == toCol) return false
+        }
+        return true
+    }
+
+    /** 当前自身能否将 `(boxRow, boxCol)` 处的可移动箱子沿 `dir` 推入下一格。 */
+    fun selfCanPushMovableBox(boxRow: Int, boxCol: Int, dir: BotMoveDirection): Boolean =
+        canPushMovableBox(selfSlotId, boxRow, boxCol, dir)
 
     fun isPassableHide(row: Int, col: Int): Boolean = tileKindAt(row, col) == TileKind.PASSABLE_HIDE
 

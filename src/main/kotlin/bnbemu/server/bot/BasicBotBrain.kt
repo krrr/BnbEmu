@@ -31,6 +31,7 @@ class BasicBotBrain(
 
     private val grid = BotSpaceTimeGrid()
     private val simGrid = BotSpaceTimeGrid()
+    private val pushPlanner = BotBoxPushPlanner()
 
     // 每实例复用缓冲区（运行期零堆分配）
     private var bufCells = 0
@@ -100,6 +101,7 @@ class BasicBotBrain(
         blockedCell = -1
         blockedDir = -1
         blockedUntilMs = 0L
+        pushPlanner.reset()
     }
 
     override fun decideRoom(obs: BotRoomObservation): BotRoomIntent =
@@ -126,11 +128,19 @@ class BasicBotBrain(
         // 防卡死检测
         updateStallDetector(obs, selfCell, nowMs)
 
-        // 节流：若未满 replanIntervalMs 且世界未明显变化（格子未变、泡数未变、无突发危险），沿用上轮移动方向
+        // 节流：若未满 replanIntervalMs 且世界未明显变化（格子未变、泡数未变、脚下与前方无突发危险），沿用上轮移动方向
+        val frontDangerImminent = if (plannedMove != BotMoveDirection.NONE) {
+            val fr = selfRow + plannedMove.dy
+            val fc = selfCol + plannedMove.dx
+            obs.inBounds(fr, fc) && obs.dangerAt(fr, fc) in 0..900
+        } else {
+            false
+        }
         val needReplan = nowMs - lastPlanAtMs >= replanIntervalMs ||
             selfCell != lastSelfCell ||
             obs.bombCount != lastBombCount ||
-            obs.dangerAt(selfRow, selfCol) in 0..800
+            obs.dangerAt(selfRow, selfCol) in 0..800 ||
+            frontDangerImminent
 
         if (!needReplan) {
             return cachedIntent(plannedMove, placeBomb = false)
@@ -190,7 +200,7 @@ class BasicBotBrain(
         )
         var chosenDir = if (baseFound) scBestDir else scFallbackDir
         if (!baseFound && selfDangerNow) {
-            val emerg = pickEmergencyEscapeDir(
+            val immediateSafeEmerg = pickEmergencyEscapeDir(
                 g = grid,
                 selfCell = selfCell,
                 selfPosX = selfPosX,
@@ -198,10 +208,40 @@ class BasicBotBrain(
                 selfSpeedPx = selfSpeedPx,
                 canPassBox = canPassBox,
                 blockMask = blockMask,
-                onlyImmediateSafe = chosenDir >= 0,
+                onlyImmediateSafe = true,
             )
-            if (emerg in 0..3) {
-                chosenDir = emerg
+            if (immediateSafeEmerg in 0..3) {
+                chosenDir = immediateSafeEmerg
+            } else {
+                val pushEscape = pushPlanner.planEmergencyPushDir(
+                    obs = obs,
+                    grid = grid,
+                    simGrid = simGrid,
+                    selfCell = selfCell,
+                    selfPosX = selfPosX,
+                    selfPosY = selfPosY,
+                    selfSpeedPx = selfSpeedPx,
+                    stepMs = stepMs,
+                    invulnBuckets = invulnBuckets,
+                    blockMask = blockMask,
+                )
+                if (pushEscape in 0..3) {
+                    chosenDir = pushEscape
+                } else if (chosenDir < 0) {
+                    val emerg = pickEmergencyEscapeDir(
+                        g = grid,
+                        selfCell = selfCell,
+                        selfPosX = selfPosX,
+                        selfPosY = selfPosY,
+                        selfSpeedPx = selfSpeedPx,
+                        canPassBox = canPassBox,
+                        blockMask = blockMask,
+                        onlyImmediateSafe = false,
+                    )
+                    if (emerg in 0..3) {
+                        chosenDir = emerg
+                    }
+                }
             }
         }
         var shouldPlaceBomb = false
@@ -438,6 +478,44 @@ class BasicBotBrain(
             }
         }
 
+        // 5.6) 主动推可移动箱子规划（仅在真正锁闭困局、受困目标破壁或无路兜底时触发，避免干扰正常走位）
+        if (!rescuing && !selfDangerNow && !shouldPlaceBomb && !canPassBox && grid.movableBoxCount > 0) {
+            var hasTrappedTarget = hasTrappedAlly()
+            if (!hasTrappedTarget) {
+                for (e in 0 until enemyCount) {
+                    if (enemyTrapped[e]) {
+                        hasTrappedTarget = true
+                        break
+                    }
+                }
+            }
+            if (chosenDir < 0 || !hasOpenPathToEnemy || hasTrappedTarget) {
+                val pushFound = pushPlanner.planPushBox(
+                    obs = obs,
+                    grid = grid,
+                    simGrid = simGrid,
+                    selfCell = selfCell,
+                    selfPosX = selfPosX,
+                    selfPosY = selfPosY,
+                    selfSpeedPx = selfSpeedPx,
+                    stepMs = stepMs,
+                    blockMask = blockMask,
+                    hasOpenPathToEnemy = hasOpenPathToEnemy,
+                    enemyCells = enemyCells,
+                    enemyTrapped = enemyTrapped,
+                    enemyCount = enemyCount,
+                    allyCells = allyCells,
+                    allyTrapped = allyTrapped,
+                    allyCount = allyCount,
+                    walkCostBefore = walkCostBefore,
+                    hasChosenMove = chosenDir >= 0,
+                )
+                if (pushFound) {
+                    chosenDir = pushPlanner.outFirstDir
+                }
+            }
+        }
+
         if (chosenDir in 0..3) {
             lastDirIdx = chosenDir
             plannedMove = BotSpaceTimeGrid.DIR_ENUMS[chosenDir]
@@ -486,7 +564,10 @@ class BasicBotBrain(
             return
         }
         val spd = obs.selfSpeedPxPerSec.coerceAtLeast(60L)
-        val thresholdMs = ((40_000L / spd) + 150L).coerceIn(300L, 700L)
+        var thresholdMs = ((40_000L / spd) + 150L).coerceIn(300L, 700L)
+        if (pushPlanner.isActivePushInProgress(obs, obs.selfGridRow, obs.selfGridCol, curDir)) {
+            thresholdMs = max(thresholdMs, obs.boxPushHoldMs + 500L)
+        }
         if (nowMs - stallTrackSinceMs >= thresholdMs) {
             blockedCell = selfCell
             blockedDir = curDir

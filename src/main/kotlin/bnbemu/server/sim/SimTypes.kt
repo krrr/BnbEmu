@@ -31,6 +31,10 @@ data class SimConfig(
     val dismountLockMs: Long = DEFAULT_DISMOUNT_LOCK_MS,
     /** 同一槽位两次放泡的最小冷却间隔（ms）。 */
     val minBombCooldownMs: Long = 350L,
+    /** 持续顶住可移动箱子触发推动的蓄力时长（ms，对齐 CA.exe `sub_5393C2` 6 帧 × 30ms = 180ms）。 */
+    val boxPushHoldMs: Long = DEFAULT_BOX_PUSH_HOLD_MS,
+    /** 可移动箱子单格滑行动画时长（ms，对齐 CA.exe `CGOTileMovableBox::Update` `sub_4770DE` 4px/帧 × 10 帧 = 300ms）。 */
+    val boxSlideMs: Long = DEFAULT_BOX_SLIDE_MS,
     /** 飞/踢水泡落地后的续命引信（ms）。 */
     val defaultLandingFuseMs: Long = 2_000L,
     /** 对局超时上限（ms，<= 0 表示不超时）。 */
@@ -48,6 +52,8 @@ data class SimConfig(
         const val DEFAULT_TRAPPED_TIMEOUT_MS = 7_000L
         const val DEFAULT_MOUNT_LOCK_MS = 450L
         const val DEFAULT_DISMOUNT_LOCK_MS = 1_500L
+        const val DEFAULT_BOX_PUSH_HOLD_MS = 180L
+        const val DEFAULT_BOX_SLIDE_MS = 300L
         const val CELL_PX = 40
         const val DEFAULT_BOARD_COLS = 15
         const val DEFAULT_BOARD_ROWS = 13
@@ -210,6 +216,12 @@ class SimSlotState(val slotId: Int) {
     var lastMoveDir: BotMoveDirection = BotMoveDirection.DOWN
     /** 亚像素步进余数（分母为 [SimConfig.CLIENT_TICK_MS] = 30ms：`effectiveSpeedLevel * dtMs % 30`）。 */
     var moveRemainderSubPx: Long = 0L
+    /** 当前正在蓄力推动的可移动箱子格下标（`-1` 表示未在推箱）。 */
+    var pushTargetCell: Int = -1
+    /** 当前正在蓄力推动的方向。 */
+    var pushDir: BotMoveDirection = BotMoveDirection.NONE
+    /** 已连续顶住该箱子的累计蓄力时长（ms）。 */
+    var pushHoldMs: Long = 0L
     var lastBombAtMs: Long = Long.MIN_VALUE / 4
     var stats: ActorBattleStats = ActorBattleStats.fromBase()
 
@@ -242,6 +254,9 @@ class SimSlotState(val slotId: Int) {
         action = BotMoveDirection.DOWN.idleAction
         lastMoveDir = BotMoveDirection.DOWN
         moveRemainderSubPx = 0L
+        pushTargetCell = -1
+        pushDir = BotMoveDirection.NONE
+        pushHoldMs = 0L
         lastBombAtMs = Long.MIN_VALUE / 4
         stats = ActorBattleStats.fromBase()
         intentMove = BotMoveDirection.NONE
@@ -303,6 +318,7 @@ interface BattleEventSink {
     fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {}
     fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {}
     fun onBoxDestroyed(row: Int, col: Int, revealedItemSeq: Int, revealedItemType: Int, ownerSlotId: Int) {}
+    fun onBoxPushed(slotId: Int, boxSeq: Int, fromRow: Int, fromCol: Int, toRow: Int, toCol: Int) {}
     fun onItemPicked(slotId: Int, row: Int, col: Int, itemSeq: Int, itemType: Int) {}
     fun onObstacleConsumed(slotId: Int, row: Int, col: Int) {}
     fun onActorTrapped(slotId: Int, posX: Int, posY: Int, attackerSlotId: Int) {}
@@ -328,6 +344,7 @@ data class SlotMatchMetrics(
     val itemsPicked: Int,
     val bombsPlaced: Int,
     val stepsMoved: Int,
+    val boxesPushed: Int = 0,
 )
 
 /**
@@ -342,6 +359,7 @@ class SimMetricsSink : BattleEventSink {
     val trapsSuffered = IntArray(MAX_SESSION_SLOTS)
     val rescues = IntArray(MAX_SESSION_SLOTS)
     val boxesDestroyed = IntArray(MAX_SESSION_SLOTS)
+    val boxesPushed = IntArray(MAX_SESSION_SLOTS)
     val itemsPicked = IntArray(MAX_SESSION_SLOTS)
     val bombsPlaced = IntArray(MAX_SESSION_SLOTS)
     val stepsMoved = IntArray(MAX_SESSION_SLOTS)
@@ -358,6 +376,7 @@ class SimMetricsSink : BattleEventSink {
         trapsSuffered.fill(0)
         rescues.fill(0)
         boxesDestroyed.fill(0)
+        boxesPushed.fill(0)
         itemsPicked.fill(0)
         bombsPlaced.fill(0)
         stepsMoved.fill(0)
@@ -382,6 +401,10 @@ class SimMetricsSink : BattleEventSink {
 
     override fun onBoxDestroyed(row: Int, col: Int, revealedItemSeq: Int, revealedItemType: Int, ownerSlotId: Int) {
         if (ownerSlotId in 0 until MAX_SESSION_SLOTS) boxesDestroyed[ownerSlotId]++
+    }
+
+    override fun onBoxPushed(slotId: Int, boxSeq: Int, fromRow: Int, fromCol: Int, toRow: Int, toCol: Int) {
+        if (slotId in 0 until MAX_SESSION_SLOTS) boxesPushed[slotId]++
     }
 
     override fun onItemPicked(slotId: Int, row: Int, col: Int, itemSeq: Int, itemType: Int) {
@@ -427,6 +450,7 @@ class SimMetricsSink : BattleEventSink {
             itemsPicked = itemsPicked[s],
             bombsPlaced = bombsPlaced[s],
             stepsMoved = stepsMoved[s],
+            boxesPushed = boxesPushed[s],
         )
     }
 }

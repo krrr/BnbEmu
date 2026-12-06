@@ -446,4 +446,73 @@ class BotWorldInteractionTest {
         assertEquals(allySlot, couplePacked and 0x0F)
         assertEquals(BOMBER_STATE_SAVED, (couplePacked ushr 4) and 0x0F)
     }
+
+    @Test
+    fun `online bot on Patrit14 trapped spawn pushes movable box and broadcasts exact op142 MovableBoxMove`() {
+        val patritRef = MapCatalog.refByName("Patrit14")!!
+        val patritTpl = MapCatalog.byName.getValue("Patrit14")
+        val spawn2 = patritTpl.spawns[2] // (7,10): 仅可推 (7,11)#18->(7,12) 或 (8,10)#20->(9,10)
+        val spawn3 = patritTpl.spawns[3] // (7,4):  仅可推 (7,3)#17->(7,2) 或 (8,4)#19->(9,4)
+        assertEquals(MapCell(7, 10), spawn2)
+        assertEquals(MapCell(7, 4), spawn3)
+
+        // createNormalPvpRoom() 默认自动补足 slot 1/2/3 为 tactical Bot，正好落位 Patrit14 Spawn 1/2/3
+        val room = createNormalPvpRoom()
+        drainPackets()
+
+        val spawnsBySlot = mapOf(
+            0 to patritTpl.spawns[0].toBomberPixel(),
+            1 to patritTpl.spawns[1].toBomberPixel(),
+            2 to spawn2.toBomberPixel(),
+            3 to spawn3.toBomberPixel(),
+        )
+        val battle = room.startGame(loadedMapId = patritRef.mapId, spawnPixels = spawnsBySlot)
+        battle.stopSimulation()
+
+        val runner = BotBattleRunner(
+            battle = battle,
+            mapId = patritRef.mapId,
+            spawnPixels = spawnsBySlot,
+            sendProbe = {},
+            sendMove = { _, _, _, _, _, _ -> },
+        )
+        battle.botRunner = runner
+        val t0 = 5_000L
+        runner.init(t0)
+        battle.onIntroFinished()
+        drainPackets()
+
+        // 推进 25 帧 (750ms)：足够完成 180ms 推箱蓄力并迈入空出的箱位
+        repeat(25) { i -> runner.tick(nowMs = t0 + (i + 1) * 30L, dtMs = 30L) }
+
+        data class WirePush(val boxSeq: Int, val fromRow: Int, val fromCol: Int, val toRow: Int, val toCol: Int, val slot: Int)
+        val pushes = drainPackets()
+            .filter { it.first == 142 }
+            .map { (_, buf) ->
+                val p = WirePush(buf.Decode2, buf.Decode1, buf.Decode1, buf.Decode1, buf.Decode1, buf.Decode1)
+                assertEquals(0, buf.readableBytes(), "op 142 载荷必须精确为 7 字节")
+                p
+            }
+
+        val p2 = pushes.firstOrNull { it.slot == 2 }
+        assertNotNull(p2, "Patrit14 Spawn 2 (slot 2) 必须广播 S→C op 142 MovableBoxMove: pushes=$pushes")
+        val p2Ok = (p2!!.boxSeq == 18 && p2.fromRow == 7 && p2.fromCol == 11 && p2.toRow == 7 && p2.toCol == 12) ||
+            (p2.boxSeq == 20 && p2.fromRow == 8 && p2.fromCol == 10 && p2.toRow == 9 && p2.toCol == 10)
+        assertTrue(p2Ok, "Spawn 2 op142 字段不符: $p2")
+        assertEquals(TileKind.MOVABLE_BOX, battle.sim.board.tileKindAt(p2.toRow, p2.toCol))
+        assertEquals(p2.boxSeq, battle.sim.board.movableBoxSeqAt(p2.toRow, p2.toCol))
+
+        val p3 = pushes.firstOrNull { it.slot == 3 }
+        assertNotNull(p3, "Patrit14 Spawn 3 (slot 3) 必须广播 S→C op 142 MovableBoxMove: pushes=$pushes")
+        val p3Ok = (p3!!.boxSeq == 17 && p3.fromRow == 7 && p3.fromCol == 3 && p3.toRow == 7 && p3.toCol == 2) ||
+            (p3.boxSeq == 19 && p3.fromRow == 8 && p3.fromCol == 4 && p3.toRow == 9 && p3.toCol == 4)
+        assertTrue(p3Ok, "Spawn 3 op142 字段不符: $p3")
+        assertEquals(TileKind.MOVABLE_BOX, battle.sim.board.tileKindAt(p3.toRow, p3.toCol))
+        assertEquals(p3.boxSeq, battle.sim.board.movableBoxSeqAt(p3.toRow, p3.toCol))
+
+        val s2 = battle.slotState(2)!!
+        val s3 = battle.slotState(3)!!
+        assertTrue(s2.gridX != spawn2.row || s2.gridY != spawn2.col, "Spawn 2 Bot 推箱后应走出 (7,10)")
+        assertTrue(s3.gridX != spawn3.row || s3.gridY != spawn3.col, "Spawn 3 Bot 推箱后应走出 (7,4)")
+    }
 }

@@ -24,6 +24,14 @@ class SimBoard(
     private val tileKindOrd = ByteArray(cellCount)
     private val tileHp = ByteArray(cellCount)
     private val blockTileId = ShortArray(cellCount) { -1 }
+    /**
+     * 可移动箱子在客户端 `CGameMap` 数组 (`map + 0x19A23C + 4*seq`) 中的 0-based 序号（非可推箱为 `-1`）。
+     * 开局按行主序 (`row * width + col`) 为所有 [TileKind.MOVABLE_BOX] 顺序编号，与 CA.exe `LoadMap` 完全一致；
+     * 推箱位移时随箱子迁移至目标格，被炸毁/电钻清除时归 `-1`。
+     */
+    private val movableBoxSeqAtCell = IntArray(cellCount) { -1 }
+    /** 可移动箱子单格滑行动画结束时刻（ms）；`nowMs < boxSlideUntilAtCell[idx]` 时客户端 `sub_54CABA` 拒绝再次推动该箱。 */
+    private val boxSlideUntilAtCell = LongArray(cellCount)
     private val hiddenItemSeq = ShortArray(cellCount) { -1 }
     private val hiddenItemType = ShortArray(cellCount) { -1 }
 
@@ -87,12 +95,15 @@ class SimBoard(
         }
 
         val hiddenArr = precomputedItems.cellHiddenItems
+        var nextMovableBoxSeq = 0
         for (idx in 0 until cellCount) {
             val src = initialTiles.getOrNull(idx) ?: InitialCellTile.EMPTY
             val hidden = hiddenArr.getOrNull(idx)
             tileKindOrd[idx] = src.kind.ordinal.toByte()
             tileHp[idx] = src.durability.coerceIn(0, 127).toByte()
             blockTileId[idx] = src.blockTileId.toShort()
+            movableBoxSeqAtCell[idx] = if (src.kind == TileKind.MOVABLE_BOX) nextMovableBoxSeq++ else -1
+            boxSlideUntilAtCell[idx] = 0L
             hiddenItemSeq[idx] = (hidden?.itemSeq ?: -1).toShort()
             hiddenItemType[idx] = (hidden?.itemType ?: -1).toShort()
         }
@@ -111,6 +122,7 @@ class SimBoard(
         flameExpireAt.fill(Long.MIN_VALUE)
         flameOwnerAt.fill(-1)
         obstacleAtCell.fill(-1)
+        boxSlideUntilAtCell.fill(0L)
         for (i in 0 until activeItemCount) {
             val idx = activeItemCells[i]
             itemSeqAtCell[idx] = -1
@@ -143,6 +155,44 @@ class SimBoard(
         return tileHp[cellIndex(row, col)].toInt()
     }
 
+    fun movableBoxSeqAt(row: Int, col: Int): Int {
+        if (!inBounds(row, col)) return -1
+        return movableBoxSeqAtCell[cellIndex(row, col)]
+    }
+
+    fun isMovableBoxSliding(row: Int, col: Int, nowMs: Long): Boolean {
+        if (!inBounds(row, col)) return false
+        val idx = cellIndex(row, col)
+        return tileKindOrd[idx] == TILE_MOVABLE_BOX_ORD && nowMs < boxSlideUntilAtCell[idx]
+    }
+
+    fun boxSlideRemainingMsAt(row: Int, col: Int, nowMs: Long): Int {
+        if (!inBounds(row, col)) return 0
+        val idx = cellIndex(row, col)
+        if (tileKindOrd[idx] != TILE_MOVABLE_BOX_ORD) return 0
+        val rem = boxSlideUntilAtCell[idx] - nowMs
+        return if (rem <= 0L) 0 else rem.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    /**
+     * 棋盘侧判定目标格 `(row, col)` 是否允许被可移动箱子推入（不含水泡与角色占位，这两项由 [BattleSimulation] 校验）：
+     * 对齐 CA.exe `sub_54CABA` / `sub_5618B3` / `sub_56133D`：
+     * - 界内、地板或可穿行草丛 (`walkable`)；
+     * - 无地面陷阱/障碍物 (`obstacleAtCell < 0`)；
+     * - 无不可覆盖特殊道具 (`itemType == 138 || 139` 阻挡，常规地面道具会被压毁)。
+     */
+    fun canMovableBoxEnterCell(row: Int, col: Int): Boolean {
+        if (!inBounds(row, col)) return false
+        val idx = cellIndex(row, col)
+        if (!TILE_KINDS[tileKindOrd[idx].toInt()].walkable) return false
+        if (obstacleAtCell[idx] >= 0) return false
+        if (itemSeqAtCell[idx] >= 0) {
+            val t = itemTypeAtCell[idx]
+            if (t == UNOVERRIDABLE_ITEM_TYPE || t == UNOVERRIDABLE_ITEM_TYPE_ALT) return false
+        }
+        return true
+    }
+
     fun onBoxDestroyed(row: Int, col: Int) {
         if (!inBounds(row, col)) return
         val idx = cellIndex(row, col)
@@ -151,23 +201,35 @@ class SimBoard(
             tileKindOrd[idx] = TILE_EMPTY_ORD
             tileHp[idx] = 0
             blockTileId[idx] = -1
+            movableBoxSeqAtCell[idx] = -1
+            boxSlideUntilAtCell[idx] = 0L
             hiddenItemSeq[idx] = -1
             hiddenItemType[idx] = -1
         }
     }
 
-    fun onBoxMoved(fromRow: Int, fromCol: Int, toRow: Int, toCol: Int) {
+    fun onBoxMoved(
+        fromRow: Int,
+        fromCol: Int,
+        toRow: Int,
+        toCol: Int,
+        slideUntilMs: Long = 0L,
+        explicitBoxSeq: Int = -1,
+    ) {
         if (!inBounds(fromRow, fromCol) || !inBounds(toRow, toCol)) return
         val srcIdx = cellIndex(fromRow, fromCol)
         val dstIdx = cellIndex(toRow, toCol)
         if (srcIdx == dstIdx) return
         val movedHp = tileHp[srcIdx].toInt().let { if (it > 0) it else 1 }.toByte()
         val movedBlockId = blockTileId[srcIdx]
+        val movedBoxSeq = movableBoxSeqAtCell[srcIdx].let { if (it >= 0) it else explicitBoxSeq }
         val movedSeq = hiddenItemSeq[srcIdx]
         val movedType = hiddenItemType[srcIdx]
         tileKindOrd[srcIdx] = TILE_EMPTY_ORD
         tileHp[srcIdx] = 0
         blockTileId[srcIdx] = -1
+        movableBoxSeqAtCell[srcIdx] = -1
+        boxSlideUntilAtCell[srcIdx] = 0L
         hiddenItemSeq[srcIdx] = -1
         hiddenItemType[srcIdx] = -1
 
@@ -179,6 +241,8 @@ class SimBoard(
         tileKindOrd[dstIdx] = TILE_MOVABLE_BOX_ORD
         tileHp[dstIdx] = movedHp
         blockTileId[dstIdx] = movedBlockId
+        movableBoxSeqAtCell[dstIdx] = movedBoxSeq
+        boxSlideUntilAtCell[dstIdx] = slideUntilMs
         hiddenItemSeq[dstIdx] = movedSeq
         hiddenItemType[dstIdx] = movedType
     }
@@ -307,6 +371,8 @@ class SimBoard(
         tileKindOrd[idx] = TILE_EMPTY_ORD
         tileHp[idx] = 0
         blockTileId[idx] = -1
+        movableBoxSeqAtCell[idx] = -1
+        boxSlideUntilAtCell[idx] = 0L
         hiddenItemSeq[idx] = -1
         hiddenItemType[idx] = -1
 
@@ -626,7 +692,8 @@ class SimBoard(
         const val ITEM_NOT_FOUND = -2
         const val DEFAULT_FLAME_WINDOW_MS = 570L
         const val REMOTE_BOMB_ASSUMED_DANGER_MS = 500L
-        /** 客户端 `sub_4716A5` (`0x004716A5`) 禁止被新地面道具覆盖的特殊道具类型 ID。 */
+        /** 客户端 `sub_54CABA` / `sub_4716A5` (`0x004716A5`) 禁止被推箱/新地面道具覆盖的特殊道具类型 ID。 */
+        const val UNOVERRIDABLE_ITEM_TYPE_ALT = 138
         const val UNOVERRIDABLE_ITEM_TYPE = 139
         private const val SEQ_FAST_LIMIT = 1024
         private const val MAX_DANGER_BOMBS = 64

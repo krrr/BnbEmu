@@ -34,6 +34,14 @@ internal class BotSpaceTimeGrid {
     var terrain = ByteArray(0)
         private set
 
+    /** 每格是否为可移动箱子（[TileKind.MOVABLE_BOX]）。 */
+    var isMovableBox = BooleanArray(0)
+        private set
+
+    /** 本轮观测中棋盘上存活的可移动箱总数（为 0 时推箱规划 O(1) 短路）。 */
+    var movableBoxCount: Int = 0
+        private set
+
     /** 每格是否有地面陷阱/障碍物。 */
     var hasObstacle = BooleanArray(0)
         private set
@@ -76,6 +84,7 @@ internal class BotSpaceTimeGrid {
         this.cellCount = count
         if (terrain.size < count) {
             terrain = ByteArray(count)
+            isMovableBox = BooleanArray(count)
             hasObstacle = BooleanArray(count)
             cellFlameRemMs = IntArray(count)
             boxDestroyMs = IntArray(count)
@@ -91,9 +100,9 @@ internal class BotSpaceTimeGrid {
     fun colOf(cell: Int): Int = cell % cols
 
     /**
-     * 基于当前观测构建时空危险图；可选追加 1 颗或 2 颗假想水泡用于反事实前瞻。
+     * 基于当前观测构建时空危险图；可选追加 1~2 颗假想水泡或 1 次假想推箱位移（`pushFromCell -> pushToCell`）用于反事实前瞻。
      *
-     * @return 若假想泡放置位置非法（越界/非空地/已有泡），返回 `false`。
+     * @return 若假想泡或假想推箱位置非法，返回 `false`。
      */
     fun build(
         obs: BattleObservationView,
@@ -105,6 +114,8 @@ internal class BotSpaceTimeGrid {
         extraPower2: Int = 1,
         extraFuseMs2: Int = 0,
         extraOwner2: Int = -1,
+        pushFromCell: Int = -1,
+        pushToCell: Int = -1,
     ): Boolean {
         val rCount = obs.boardRows
         val cCount = obs.boardCols
@@ -112,6 +123,7 @@ internal class BotSpaceTimeGrid {
         ensureSize(rCount, cCount)
 
         var maxEvent = 0
+        var mBoxCount = 0
         var idx = 0
         for (r in 0 until rCount) {
             for (c in 0 until cCount) {
@@ -121,6 +133,9 @@ internal class BotSpaceTimeGrid {
                     kind.destructible -> TERRAIN_BOX
                     else -> TERRAIN_EMPTY
                 }
+                val movable = kind == TileKind.MOVABLE_BOX
+                isMovableBox[idx] = movable
+                if (movable) mBoxCount++
                 simBoxHp[idx] = if (kind.destructible) obs.tileHpAt(r, c).coerceAtLeast(1) else 0
                 hasObstacle[idx] = obs.hasObstacleAt(r, c)
                 val fRem = obs.flameRemainingMsAt(r, c).coerceIn(0, MAX_HORIZON_MS)
@@ -131,6 +146,24 @@ internal class BotSpaceTimeGrid {
                 cellBombMask[idx] = 0L
                 idx++
             }
+        }
+        movableBoxCount = mBoxCount
+
+        // 0) 可选假想推箱位移（在水柱传播之前生效，自动反映箱子位移对火焰阻断与通路的影响）
+        if (pushFromCell >= 0 || pushToCell >= 0) {
+            if (pushFromCell !in 0 until cellCount || pushToCell !in 0 until cellCount || pushFromCell == pushToCell) {
+                return false
+            }
+            if (!isMovableBox[pushFromCell] || terrain[pushToCell] != TERRAIN_EMPTY) {
+                return false
+            }
+            val movedHp = simBoxHp[pushFromCell].coerceAtLeast(1)
+            terrain[pushFromCell] = TERRAIN_EMPTY
+            isMovableBox[pushFromCell] = false
+            simBoxHp[pushFromCell] = 0
+            terrain[pushToCell] = TERRAIN_BOX
+            isMovableBox[pushToCell] = true
+            simBoxHp[pushToCell] = movedHp
         }
 
         // 1) 装载场上真实活跃水泡

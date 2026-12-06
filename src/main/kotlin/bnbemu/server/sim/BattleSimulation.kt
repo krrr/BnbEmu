@@ -153,6 +153,9 @@ class BattleSimulation(
             s.action = BotMoveDirection.DOWN.idleAction
             s.lastMoveDir = BotMoveDirection.DOWN
             s.moveRemainderSubPx = 0L
+            s.pushTargetCell = -1
+            s.pushDir = BotMoveDirection.NONE
+            s.pushHoldMs = 0L
             s.lastBombAtMs = startNowMs - config.minBombCooldownMs
             s.intentMove = BotMoveDirection.NONE
             s.intentPlaceBomb = false
@@ -529,6 +532,7 @@ class BattleSimulation(
         if (!slot.hasSeat || !slot.isSimulated || !slot.isAlive || slot.isTrapped) return
         if (slot.isRideAnimLocked(nowMs)) {
             slot.moveRemainderSubPx = 0L
+            resetPushState(slot)
             return
         }
         if (slot.intentPlaceBomb) {
@@ -546,15 +550,22 @@ class BattleSimulation(
             slot.moveRemainderSubPx = totalSubPx % SimConfig.CLIENT_TICK_MS
             (totalSubPx / SimConfig.CLIENT_TICK_MS).toInt()
         }
-        applyMovement(slot, dir, stepPx, sink)
+        applyMovement(slot, dir, stepPx, clampedDt, sink)
         handleGroundInteractions(slot, sink)
         handleTouchTrappedTargets(slot, sink)
+    }
+
+    private fun resetPushState(slot: SimSlotState) {
+        slot.pushTargetCell = -1
+        slot.pushDir = BotMoveDirection.NONE
+        slot.pushHoldMs = 0L
     }
 
     private fun applyMovement(
         slot: SimSlotState,
         dir: BotMoveDirection,
         stepPx: Int,
+        dtMs: Long,
         sink: BattleEventSink?,
     ) {
         val maxPosX = (width - 1) * SimConfig.CELL_PX
@@ -562,8 +573,9 @@ class BattleSimulation(
         val canPassBox = slot.stats.canPassBox
 
         var moved = false
+        var pushing = false
         var actualDir = dir
-        if (dir != BotMoveDirection.NONE && stepPx > 0) {
+        if (dir != BotMoveDirection.NONE) {
             slot.lastMoveDir = dir
             var remaining = stepPx
             while (remaining > 0) {
@@ -581,6 +593,11 @@ class BattleSimulation(
                     moved = true
                 } else {
                     val nudgedDir = tryAlignOrNudgeInPlace(slot, dir, chunk, maxPosX, maxPosY, canPassBox)
+                        ?: if (!canPassBox) {
+                            tryAlignTowardMovableBoxInPlace(slot, dir, chunk, maxPosX, maxPosY)
+                        } else {
+                            null
+                        }
                     if (nudgedDir != null) {
                         actualDir = nudgedDir
                         moved = true
@@ -591,17 +608,200 @@ class BattleSimulation(
             }
             if (moved) {
                 slot.lastMoveDir = actualDir
+                resetPushState(slot)
             } else {
                 slot.moveRemainderSubPx = 0L
+                pushing = tryPushMovableBox(slot, dir, dtMs, sink)
             }
+        } else {
+            resetPushState(slot)
         }
 
         val riding = slot.isRiding
-        val action = if (moved) actualDir.moveActionFor(riding) else slot.lastMoveDir.idleActionFor(riding)
+        val action = when {
+            moved -> actualDir.moveActionFor(riding)
+            pushing -> dir.moveActionFor(riding)
+            else -> slot.lastMoveDir.idleActionFor(riding)
+        }
         slot.action = action
         slot.gridRow = SimConfig.pixelToGridRow(slot.posY, height)
         slot.gridCol = SimConfig.pixelToGridCol(slot.posX, width)
         sink?.onActorMoved(slot.slotId, slot.posX, slot.posY, action)
+    }
+
+    /**
+     * 角色试图沿 `dir` 推动前方可移动箱子但垂直轴略有偏移时，将角色向该箱子所在行/列滑齐，
+     * 避免因几像素错位被邻格墙体卡住而无法触发推箱。
+     */
+    private fun tryAlignTowardMovableBoxInPlace(
+        slot: SimSlotState,
+        dir: BotMoveDirection,
+        stepPx: Int,
+        maxPosX: Int,
+        maxPosY: Int,
+    ): BotMoveDirection? {
+        val cell = SimConfig.CELL_PX
+        val curX = slot.posX
+        val curY = slot.posY
+        val curRow = SimConfig.pixelToGridRow(curY, height)
+        val curCol = SimConfig.pixelToGridCol(curX, width)
+        val boxRow = curRow + dir.dy
+        val boxCol = curCol + dir.dx
+        if (!canPushMovableBox(slot.slotId, boxRow, boxCol, dir) &&
+            !(board.isMovableBoxSliding(boxRow, boxCol, nowMs) && canPushMovableBoxTarget(boxRow, boxCol, dir))
+        ) {
+            return null
+        }
+        if (dir.dx != 0) {
+            val targetY = boxRow * cell + (cell - 1)
+            if (curY != targetY) {
+                val delta = (targetY - curY).coerceIn(-stepPx, stepPx)
+                val ny = (curY + delta).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
+                if (ny != curY && canOccupy(curX, curY, curX, ny, canPassBox = false)) {
+                    slot.posY = ny
+                    return if (ny < curY) BotMoveDirection.UP else BotMoveDirection.DOWN
+                }
+            }
+        } else if (dir.dy != 0) {
+            val targetX = boxCol * cell
+            if (curX != targetX) {
+                val delta = (targetX - curX).coerceIn(-stepPx, stepPx)
+                val nx = (curX + delta).coerceIn(SimConfig.MIN_POS_X, maxPosX)
+                if (nx != curX && canOccupy(curX, curY, nx, curY, canPassBox = false)) {
+                    slot.posX = nx
+                    return if (nx < curX) BotMoveDirection.LEFT else BotMoveDirection.RIGHT
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * 角色顶住前方可移动箱子时累计蓄力，达 [SimConfig.boxPushHoldMs] 后执行单格推箱位移并触发 [BattleEventSink.onBoxPushed]。
+     *
+     * @return 是否处于有效推箱蓄力/等待滑行状态（true 时对外保持该方向的步行推箱动画）。
+     */
+    private fun tryPushMovableBox(
+        slot: SimSlotState,
+        dir: BotMoveDirection,
+        dtMs: Long,
+        sink: BattleEventSink?,
+    ): Boolean {
+        if (slot.stats.canPassBox) {
+            resetPushState(slot)
+            return false
+        }
+        val cell = SimConfig.CELL_PX
+        val curRow = SimConfig.pixelToGridRow(slot.posY, height)
+        val curCol = SimConfig.pixelToGridCol(slot.posX, width)
+        // 必须紧贴且对齐本格，确保角色确实顶在箱子正面上
+        if (slot.posX != curCol * cell || slot.posY != curRow * cell + (cell - 1)) {
+            resetPushState(slot)
+            return false
+        }
+        val boxRow = curRow + dir.dy
+        val boxCol = curCol + dir.dx
+        if (!board.inBounds(boxRow, boxCol) || board.tileKindAt(boxRow, boxCol) != TileKind.MOVABLE_BOX) {
+            resetPushState(slot)
+            return false
+        }
+        // 箱子仍在上一推的滑行动画中：保持推箱姿态但不提前发二次推箱，对齐 CA.exe sub_54CABA 像素归位校验
+        if (board.isMovableBoxSliding(boxRow, boxCol, nowMs)) {
+            resetPushState(slot)
+            return canPushMovableBoxTarget(boxRow, boxCol, dir)
+        }
+        if (!canPushMovableBox(slot.slotId, boxRow, boxCol, dir)) {
+            resetPushState(slot)
+            return false
+        }
+
+        val boxCell = board.cellIndex(boxRow, boxCol)
+        if (slot.pushTargetCell == boxCell && slot.pushDir == dir) {
+            slot.pushHoldMs += dtMs
+        } else {
+            slot.pushTargetCell = boxCell
+            slot.pushDir = dir
+            slot.pushHoldMs = dtMs
+        }
+
+        if (slot.pushHoldMs >= config.boxPushHoldMs) {
+            val boxSeq = board.movableBoxSeqAt(boxRow, boxCol)
+            val toRow = boxRow + dir.dy
+            val toCol = boxCol + dir.dx
+            val slideUntil = if (config.boxSlideMs > 0L) nowMs + config.boxSlideMs else 0L
+            board.onBoxMoved(
+                fromRow = boxRow,
+                fromCol = boxCol,
+                toRow = toRow,
+                toCol = toCol,
+                slideUntilMs = slideUntil,
+            )
+            invalidateDangerCache()
+            resetPushState(slot)
+            sink?.onBoxPushed(slot.slotId, boxSeq, boxRow, boxCol, toRow, toCol)
+        }
+        return true
+    }
+
+    /**
+     * 判定指定槽位此刻能否将 `(boxRow, boxCol)` 处的可移动箱子沿 `dir` 推入下一格
+     * （严格对齐 CA.exe `sub_54CABA` + `sub_565CE0`）。
+     */
+    fun canPushMovableBox(slotId: Int, boxRow: Int, boxCol: Int, dir: BotMoveDirection): Boolean {
+        if (dir == BotMoveDirection.NONE) return false
+        val actor = slots.getOrNull(slotId) ?: return false
+        if (!actor.hasSeat || !actor.isAlive || actor.isTrapped || actor.stats.canPassBox) return false
+        return canPushMovableBoxFrom(boxRow, boxCol, dir)
+    }
+
+    /** 判定 `(boxRow, boxCol)` 处的可移动箱子此刻能否沿 `dir` 推入下一格（含未滑行、目标格可入、无泡、无角色占位）。 */
+    fun canPushMovableBoxFrom(boxRow: Int, boxCol: Int, dir: BotMoveDirection): Boolean {
+        if (dir == BotMoveDirection.NONE) return false
+        if (!board.inBounds(boxRow, boxCol)) return false
+        if (board.tileKindAt(boxRow, boxCol) != TileKind.MOVABLE_BOX) return false
+        if (board.movableBoxSeqAt(boxRow, boxCol) < 0) return false
+        if (board.isMovableBoxSliding(boxRow, boxCol, nowMs)) return false
+        return canPushMovableBoxTarget(boxRow, boxCol, dir)
+    }
+
+    private fun canPushMovableBoxTarget(boxRow: Int, boxCol: Int, dir: BotMoveDirection): Boolean {
+        val toRow = boxRow + dir.dy
+        val toCol = boxCol + dir.dx
+        if (!board.canMovableBoxEnterCell(toRow, toCol)) return false
+        if (hasActiveBombAt(toRow, toCol)) return false
+        if (hasActorOccupyingBoxTarget(toRow, toCol, boxRow, boxCol)) return false
+        return true
+    }
+
+    /** 对齐 CA.exe `sub_55E32C`：检查是否有任意存活角色的 40×40 包围盒与推箱目标格重叠（且未与源格重叠）。 */
+    private fun hasActorOccupyingBoxTarget(toRow: Int, toCol: Int, fromRow: Int, fromCol: Int): Boolean {
+        val cell = SimConfig.CELL_PX
+        val dstLeft = toCol * cell
+        val dstRight = dstLeft + cell
+        val dstTop = toRow * cell
+        val dstBottom = dstTop + cell
+
+        val srcLeft = fromCol * cell
+        val srcRight = srcLeft + cell
+        val srcTop = fromRow * cell
+        val srcBottom = srcTop + cell
+
+        for (other in slots) {
+            if (!other.hasSeat || !other.isAlive) continue
+            if (!other.isSimulated && other.posX == 0 && other.posY == 0) {
+                if ((other.gridRow != 0 || other.gridCol != 0) && other.gridRow == toRow && other.gridCol == toCol) {
+                    return true
+                }
+                continue
+            }
+            val ox = other.posX
+            val oyTop = other.posY - (cell - 1)
+            val overlapsSrc = ox < srcRight && ox + cell > srcLeft && oyTop < srcBottom && oyTop + cell > srcTop
+            if (overlapsSrc) continue
+            val overlapsDst = ox < dstRight && ox + cell > dstLeft && oyTop < dstBottom && oyTop + cell > dstTop
+            if (overlapsDst) return true
+        }
+        return false
     }
 
     private fun isPassableCell(row: Int, col: Int, canPassBox: Boolean): Boolean =
@@ -771,8 +971,15 @@ class BattleSimulation(
         invalidateDangerCache()
     }
 
-    fun onBoxMoved(fromRow: Int, fromCol: Int, toRow: Int, toCol: Int) {
-        board.onBoxMoved(fromRow, fromCol, toRow, toCol)
+    fun onBoxMoved(
+        fromRow: Int,
+        fromCol: Int,
+        toRow: Int,
+        toCol: Int,
+        slideUntilMs: Long = 0L,
+        explicitBoxSeq: Int = -1,
+    ) {
+        board.onBoxMoved(fromRow, fromCol, toRow, toCol, slideUntilMs = slideUntilMs, explicitBoxSeq = explicitBoxSeq)
         invalidateDangerCache()
     }
 
@@ -861,6 +1068,7 @@ class BattleSimulation(
         s.dismountInvulnUntilMs = if (invulnMs > 0L) nowMs + invulnMs else 0L
         s.rideAnimLockUntilMs = if (lockMs > 0L) nowMs + lockMs else 0L
         s.moveRemainderSubPx = 0L
+        resetPushState(s)
         s.action = s.lastMoveDir.idleActionFor(riding = false)
         val dx = if (x >= 0) x else s.posX
         val dy = if (y >= 0) y else s.posY
@@ -1163,6 +1371,7 @@ class BattleSimulation(
         s.stats.vehicleItemType = -1
         s.dismountInvulnUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
+        resetPushState(s)
         val tx = if (x >= 0) x else s.posX
         val ty = if (y >= 0) y else s.posY
         sink?.onActorTrapped(slotId, tx, ty, attackerSlotId)
@@ -1201,6 +1410,7 @@ class BattleSimulation(
         s.stats.vehicleItemType = -1
         s.dismountInvulnUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
+        resetPushState(s)
         sink?.onActorDied(slotId, killerSlotId)
         if (config.enableAutoOutcome) {
             evaluateMatchOutcome(sink)
@@ -1218,6 +1428,7 @@ class BattleSimulation(
         s.stats.vehicleItemType = -1
         s.dismountInvulnUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
+        resetPushState(s)
         return true
     }
 
@@ -1316,10 +1527,17 @@ class BattleSimulation(
         override val bombFuseMs: Long get() = this@BattleSimulation.config.bombFuseMs
         override val flameWindowMs: Long get() = this@BattleSimulation.board.flameWindowMs
         override val minBombCooldownMs: Long get() = this@BattleSimulation.config.minBombCooldownMs
+        override val boxPushHoldMs: Long get() = this@BattleSimulation.config.boxPushHoldMs
 
         override fun tileKindAt(row: Int, col: Int): TileKind = board.tileKindAt(row, col)
 
         override fun tileHpAt(row: Int, col: Int): Int = board.tileHpAt(row, col)
+
+        override fun boxSlideRemainingMsAt(row: Int, col: Int): Int =
+            board.boxSlideRemainingMsAt(row, col, this@BattleSimulation.nowMs)
+
+        override fun canPushMovableBox(slotId: Int, boxRow: Int, boxCol: Int, dir: BotMoveDirection): Boolean =
+            this@BattleSimulation.canPushMovableBox(slotId, boxRow, boxCol, dir)
 
         override fun hasBombAt(row: Int, col: Int): Boolean = this@BattleSimulation.hasActiveBombAt(row, col)
 

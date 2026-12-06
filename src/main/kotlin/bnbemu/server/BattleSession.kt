@@ -794,7 +794,15 @@ class BattleSession(
         }
         movableBoxes[boxSeq] = next
         movableBoxSentAt[boxSeq] = now
-        sim.onBoxMoved(fromRow = gridX, fromCol = gridY, toRow = targetX, toCol = targetY)
+        val slideUntil = if (sim.config.boxSlideMs > 0L) now + sim.config.boxSlideMs else 0L
+        sim.onBoxMoved(
+            fromRow = gridX,
+            fromCol = gridY,
+            toRow = targetX,
+            toCol = targetY,
+            slideUntilMs = slideUntil,
+            explicitBoxSeq = boxSeq,
+        )
 
         // 广播给所有客户端(含推箱者本人): 推箱者自己也需要这一包才会看到箱子动
         broadcast(MovableBoxMove(boxSeq, gridX, gridY, targetX, targetY, slotId))
@@ -1683,6 +1691,30 @@ class BattleSession(
                 "[BattleAudit][op139] +${elapsedAuditMs()}ms Bot放泡广播: slot=$slotId bombId=$bombId " +
                     "grid=($gridRow,$gridCol) power=$effectivePower ctx=$contextSlot " +
                     "activeBombs=${sim.activeBombCount}"
+            )
+        }
+    }
+
+    /** 广播服务端 Bot 推动可移动箱子的 S→C op 142 [MovableBoxMove]（棋盘位移已由 [sim] 完成）。 */
+    internal fun broadcastBotBoxPushed(
+        slotId: Int,
+        boxSeq: Int,
+        fromRow: Int,
+        fromCol: Int,
+        toRow: Int,
+        toCol: Int,
+    ) {
+        assertInEventLoop()
+        if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
+        if (boxSeq !in 0..0xFFFF || slotId !in 0..0xFF) return
+        val now = nowMs()
+        movableBoxes[boxSeq] = MovableBoxState(fromRow, fromCol, toRow, toCol, slotId)
+        movableBoxSentAt[boxSeq] = now
+        broadcast(MovableBoxMove(boxSeq, fromRow, fromCol, toRow, toCol, slotId))
+        if (debugMode) {
+            Logger.debug(
+                "[BattleAudit][op142] +${elapsedAuditMs(now)}ms Bot推箱广播: slot=$slotId boxSeq=$boxSeq " +
+                    "($fromRow,$fromCol)->($toRow,$toCol)"
             )
         }
     }

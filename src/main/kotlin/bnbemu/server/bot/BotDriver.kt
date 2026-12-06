@@ -67,6 +67,10 @@ class BotBattleRunner(
             battle.broadcastBotBombPlaced(slotId, bombId, row, col, power)
         }
 
+        override fun onBoxPushed(slotId: Int, boxSeq: Int, fromRow: Int, fromCol: Int, toRow: Int, toCol: Int) {
+            battle.broadcastBotBoxPushed(slotId, boxSeq, fromRow, fromCol, toRow, toCol)
+        }
+
         override fun onItemPicked(slotId: Int, row: Int, col: Int, itemSeq: Int, itemType: Int) {
             val wireType = itemType.coerceIn(0, 255)
             battle.broadcast(EatItemResult(slotId, row, col, itemSeq, wireType))
