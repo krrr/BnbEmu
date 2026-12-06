@@ -159,6 +159,10 @@ public sealed class MainViewModel : ObservableObject
     private string _updateDetail = "";
     private bool _restartForUpdate;
 
+    // 本进程启动时「自动把服务拉起来」的那一次：后台查出强制更新时只收掉这一个，
+    // 用户自己点起来的服务不在这条链的处置范围内
+    private bool _autoStartedByLaunch;
+
     private bool _isBusy;
     private bool _isChecking;
     private bool _hasChecked;
@@ -690,11 +694,52 @@ public sealed class MainViewModel : ObservableObject
                                 (_updateMandatory ? $" — mandatory update (minimum v{info.MinVersion})" : ""));
             if (!silent) StatusText = $"Launcher update v{info.Version} available";
             RaiseUpdateUi();
+
+            // 检查在后台跑：自动启动服务可能已经发生在结果回来之前。
+            // 确认强制更新后补一次收口，别让旧版启动器带着服务继续跑。
+            if (_updateMandatory) await EnforceMandatoryUpdateAsync();
         }
         catch (Exception ex)
         {
             _log.Info("UPDATE", "Launcher update check failed: " + ex.Message);
             if (!silent) StatusText = "Launcher update check failed";
+        }
+    }
+
+    /// <summary>
+    /// 强制更新的收口。启动流程不再等这次网络检查，所以「低于 minVersion」可能晚于自动启动才确认：
+    /// 按钮在此之前已经因为 CanStart=false 变灰，这里补上「已经把服务拉起来」那一半。
+    ///
+    /// 只停本进程启动时自动拉起的那一个（<see cref="_autoStartedByLaunch"/>）：
+    /// 用户自己点「Start Server」起来的服务不在这条链的处置范围内，只留一行告警。
+    /// </summary>
+    private async Task EnforceMandatoryUpdateAsync()
+    {
+        var status = $"Launcher update required (minimum v{_launcherUpdate?.MinVersion})";
+        StatusText = status;
+
+        if (!IsServerRunning) return;
+
+        if (!_autoStartedByLaunch)
+        {
+            _log.Warn("UPDATE", "This session was started by an unsupported launcher version, but the server keeps running " +
+                                "(it was started manually); stopping it is up to you");
+            return;
+        }
+
+        _log.Warn("UPDATE", "Stopping the server: this launcher version is below the minimum supported one");
+        try
+        {
+            await StopServerAsync();
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("SERVER", "Failed to stop the server after a mandatory update was detected: " + ex.Message);
+        }
+        finally
+        {
+            // StopServerAsync 会把 StatusText 改写成 "Server stopped"，这里盖回真正的结论
+            StatusText = status;
         }
     }
 
@@ -824,17 +869,21 @@ public sealed class MainViewModel : ObservableObject
         // 简体中文 + 无代理 + 未开镜像：主动提一句可以换镜像（条件判断见 SystemLocale.MirrorTip）
         if (SystemLocale.MirrorTip(_config) is { } mirrorTip) _log.Info("GIT", mirrorTip);
 
-        // 启动器自身：先对账上一次替换有没有生效，再异步查一次远端。
-        // 不直接 await：网络差的时候能卡十几秒；这里最多等 2.5 秒，够判断是否强制更新了。
+        // 启动器自身：先对账上一次替换有没有生效（纯本地文件，毫秒级），然后立刻把本地状态刷进界面。
+        // RefreshAll 必须排在联网之前：先等网络的话，界面会一直停在构造函数里的占位文案
+        // （JDK/Maven "Not installed"、Source "not checked"），看起来就是「启动卡死」。
         LauncherUpdater.Reconcile(_log);
         Downloader.Configure(_config);
+        RefreshAll();
+
+        // 远端检查彻底丢后台，不 await、也不设等待上限：
+        // 这条链是 github.com → raw.githubusercontent.com 两次 HTTP，国内常见 2s 以上，慢起来十几秒，
+        // 而它只决定「更新横幅什么时候出现」，不该决定启动流程什么时候往下走。
+        // 强制更新（minVersion）的兜底见 CheckLauncherUpdateAsync 末尾的 EnforceMandatoryUpdateAsync。
         if (_config.AutoCheckLauncher)
         {
-            var probe = CheckLauncherUpdateAsync(silent: true);
-            await Task.WhenAny(probe, Task.Delay(2500));
+            _ = CheckLauncherUpdateAsync(silent: true);
         }
-
-        RefreshAll();
 
         var firstRun = !GitSource.Exists;
         if (firstRun) _log.Info("GIT", "No local git repository (first run or legacy zip install): cloning the latest source automatically");
@@ -864,6 +913,8 @@ public sealed class MainViewModel : ObservableObject
         else if (_config.AutoStartServer && CanStart)
         {
             await StartServerAsync();
+            // 记下「服务是启动流程自己拉起来的」：后台查出强制更新时才允许收掉它
+            _autoStartedByLaunch = IsServerRunning;
         }
         else if (!AppPaths.SourceExists)
         {
@@ -1400,6 +1451,10 @@ public sealed class MainViewModel : ObservableObject
     private async Task StartServerAsync()
     {
         if (IsServerRunning) return;
+
+        // 先清掉「自动启动」标记：这一次是用户点的，强制更新不该反过来把它停掉。
+        // 启动流程里那次自动启动会在 StartServerAsync 返回后把标记重新置为 true。
+        _autoStartedByLaunch = false;
 
         try
         {
