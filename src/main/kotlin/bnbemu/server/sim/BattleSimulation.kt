@@ -1093,6 +1093,13 @@ class BattleSimulation(
             removedType >= 0 -> removedType
             else -> board.resolveItemType(itemSeq)
         }
+        // 只有「真的把东西从这一格拿了下来」才生效（注意 `-1` 表示确实移除了类型未知的道具，仅 `-2` = 未命中）：
+        // 客户端 CGameMsgCache::0x00539B63 发出 op 110 后会置 `+20 = 1` 不会单端周期重发，
+        // 但多端/Bot 并发抢吃同一格、道具被火焰/推箱销毁后的迟到上报、或重放/改包重复发 op 110
+        // 仍会导致同一格重复触发；此时格子已空（`ITEM_NOT_FOUND`），只回显 op 143、不再加属性也不再记事件。
+        // ⚠️ 不能按 itemSeq 去重：动态序号 600..999 被回收后会合法地再次出现（见
+        // BattleSession.allocateDynamicItemSeq 的跳过占用逻辑），按序号去重会挡掉真实的拾取。
+        if (removedType == SimBoard.ITEM_NOT_FOUND) return effectiveType
         val isVehicle = effectiveType >= 0 && BattleAttrCatalog.isVehicleItem(effectiveType)
         if (effectiveType >= 0 && !(isVehicle && wasRiding)) {
             s.stats.applyItem(effectiveType)

@@ -533,11 +533,11 @@ class SimBoard(
      * - 若未指定 `itemSeq`（`null` 或 `< 0`），按 `(row, col)` 移除该格当前道具。
      */
     fun removeGroundItemAt(row: Int, col: Int, itemSeq: Int? = null): Int {
-        if (!inBounds(row, col)) return -2
+        if (!inBounds(row, col)) return ITEM_NOT_FOUND
         val idx = cellIndex(row, col)
         val curSeq = itemSeqAtCell[idx]
-        if (curSeq < 0) return -2
-        if (itemSeq != null && itemSeq >= 0 && curSeq != itemSeq) return -2
+        if (curSeq < 0) return ITEM_NOT_FOUND
+        if (itemSeq != null && itemSeq >= 0 && curSeq != itemSeq) return ITEM_NOT_FOUND
         val type = itemTypeAtCell[idx]
         removeGroundItemAtIndex(idx)
         return type
@@ -622,6 +622,8 @@ class SimBoard(
 
     companion object {
         const val DANGER_SAFE = -1
+        /** [removeGroundItemAt] / [removeGroundItemBySeq] / [onClientReportedGroundItem] 未命中或序号不匹配的返回值（区别于 `-1`：格上确有道具但类型未知）。 */
+        const val ITEM_NOT_FOUND = -2
         const val DEFAULT_FLAME_WINDOW_MS = 570L
         const val REMOTE_BOMB_ASSUMED_DANGER_MS = 500L
         /** 客户端 `sub_4716A5` (`0x004716A5`) 禁止被新地面道具覆盖的特殊道具类型 ID。 */

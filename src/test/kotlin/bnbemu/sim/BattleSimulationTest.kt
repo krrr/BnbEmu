@@ -69,6 +69,48 @@ class BattleSimulationTest {
     }
 
     @Test
+    fun `duplicate pickup report grows stats only once`() {
+        val sim = BattleSimulation(width = 7, height = 7)
+        val (p0x, p0y) = px(2, 2)
+        sim.reset(
+            initialTiles = openGrid(),
+            slotSpecs = listOf(SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = p0x, spawnPosY = p0y)),
+        )
+        val powerBefore = sim.slots[0].stats.bombPower
+        assertTrue(sim.board.addGroundItem(itemSeq = 600, row = 2, col = 3, itemType = 1, nowMs = 0L), "Power +1 落地")
+
+        sim.eatGroundItem(0, 2, 3, 600, 1)
+        assertEquals(powerBefore + 1, sim.slots[0].stats.bombPower, "第一次拾取要加属性")
+        assertTrue(sim.board.itemSeqAt(2, 3) < 0, "拾取后格子必须清空")
+
+        // 多端/Bot 抢吃或重复/迟到上报同一条 C→S op 110：格子已空，只回显不再加属性
+        sim.eatGroundItem(0, 2, 3, 600, 1)
+        assertEquals(powerBefore + 1, sim.slots[0].stats.bombPower, "重复上报不得重复加属性")
+    }
+
+    @Test
+    fun `pickup of board item with unknown server type still applies caller itemType once`() {
+        val sim = BattleSimulation(width = 7, height = 7)
+        val (p0x, p0y) = px(2, 2)
+        sim.reset(
+            initialTiles = openGrid(),
+            slotSpecs = listOf(SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = p0x, spawnPosY = p0y)),
+        )
+        val powerBefore = sim.slots[0].stats.bombPower
+        // 模拟服务端仅知格子有道具序号但未掌握类型（例如 onClientReportedGroundItem 未命中预计算表，itemType = -1）
+        assertTrue(sim.board.addGroundItem(itemSeq = 601, row = 2, col = 3, itemType = -1, nowMs = 0L))
+
+        val effective = sim.eatGroundItem(0, 2, 3, 601, 1)
+        assertEquals(1, effective)
+        assertEquals(powerBefore + 1, sim.slots[0].stats.bombPower, "首次从棋盘移除未知类型道具时应采用调用方传入的 itemType 加属性")
+        assertTrue(sim.board.itemSeqAt(2, 3) < 0, "拾取后格子必须清空")
+
+        // 格子已空后的第二次上报（removedType == -2）不得再次加属性
+        sim.eatGroundItem(0, 2, 3, 601, 1)
+        assertEquals(powerBefore + 1, sim.slots[0].stats.bombPower, "格子已空后的重复上报不得再加属性")
+    }
+
+    @Test
     fun `box destruction reveals hidden item and actor picks it up to grow stats`() {
         val grid = openGrid { g ->
             g[2 * 7 + 3] = InitialCellTile(TileKind.BOX, durability = 1)
