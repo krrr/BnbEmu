@@ -154,6 +154,74 @@ class BotAiComparisonTest {
     }
 
     @Test
+    fun `Tactical avoids post-bomb safe-zone high-frequency direction oscillation`() {
+        fun isOpposite(a: bnbemu.server.bot.BotMoveDirection, b: bnbemu.server.bot.BotMoveDirection): Boolean =
+            (a == bnbemu.server.bot.BotMoveDirection.LEFT && b == bnbemu.server.bot.BotMoveDirection.RIGHT) ||
+                (a == bnbemu.server.bot.BotMoveDirection.RIGHT && b == bnbemu.server.bot.BotMoveDirection.LEFT) ||
+                (a == bnbemu.server.bot.BotMoveDirection.UP && b == bnbemu.server.bot.BotMoveDirection.DOWN) ||
+                (a == bnbemu.server.bot.BotMoveDirection.DOWN && b == bnbemu.server.bot.BotMoveDirection.UP)
+
+        var safeBoundaryEpisodes = 0
+        var totalOscEpisodes = 0
+        for (mapName in listOf("Village10", "Bula00", "Cemetery04")) {
+            val tpl = MapCatalog.byName.getValue(mapName)
+            val mapId = MapCatalog.refByName(mapName)?.mapId ?: 0
+            for (seed in 1..10) {
+                val sim = BattleSimulation(
+                    width = tpl.width,
+                    height = tpl.height,
+                    mapId = mapId,
+                    config = SimConfig(matchTimeoutMs = 60_000L, gameOverDelayMs = 0L),
+                )
+                sim.resetFromMapTemplate(
+                    template = tpl,
+                    slotSpecs = listOf(
+                        SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0),
+                        SimSlotSpec(slotId = 1, teamId = 1, bomberId = 0),
+                    ),
+                    randomSeed = seed,
+                )
+                val brains = arrayOf(TacticalBotBrain().also { it.reset() }, TacticalBotBrain().also { it.reset() })
+                val dirs = Array(2) { ArrayList<bnbemu.server.bot.BotMoveDirection>(900) }
+                val dangers = Array(2) { ArrayList<Int>(900) }
+                for (tick in 0 until 900) {
+                    for (s in 0..1) {
+                        val slot = sim.slots[s]
+                        if (!slot.isAlive || slot.isTrapped) continue
+                        val view = sim.observationView(s)
+                        val intent = brains[s].decideBattle(view)
+                        sim.setIntent(s, intent)
+                        dirs[s].add(intent.move)
+                        dangers[s].add(view.dangerAt(slot.gridRow, slot.gridCol))
+                    }
+                    sim.step(33L)
+                    if (sim.isFinished) break
+                }
+                for (s in 0..1) {
+                    val d = dirs[s]
+                    var run = 0
+                    var i = 1
+                    while (i <= d.size) {
+                        if (i < d.size && isOpposite(d[i - 1], d[i])) {
+                            run++
+                        } else {
+                            if (run >= 4) {
+                                totalOscEpisodes++
+                                val slice = (i - run - 1 until i).map { dangers[s][it] }
+                                if (slice.any { it < 0 }) safeBoundaryEpisodes++
+                            }
+                            run = 0
+                        }
+                        i++
+                    }
+                }
+            }
+        }
+        assertEquals(0, safeBoundaryEpisodes, "TacticalBotBrain 进入安全格后不应在边界高频反向抽搐")
+        assertTrue(totalOscEpisodes <= 2, "TacticalBotBrain 高频反向抽搐总数应维持极低水平: $totalOscEpisodes")
+    }
+
+    @Test
     fun `Basic and Tactical break out of known deadlock spawns and 2HP StrongBox pockets`() {
         data class SpawnCase(val mapName: String, val row: Int, val col: Int, val enemyRow: Int, val enemyCol: Int)
         val cases = listOf(

@@ -104,6 +104,15 @@ class TacticalBotBrain(
     private var lastBombCount: Int = -1
     private var lastSelfCell: Int = -1
     private var lastTrappedMask: Int = 0
+    // 减少原地抽搐
+    private var oscAnchorPosX: Int = Int.MIN_VALUE
+    private var oscAnchorPosY: Int = Int.MIN_VALUE
+    private var oscFlipCount: Int = 0
+    private var oscLastFlipAtMs: Long = Long.MIN_VALUE / 4
+    private var oscBlockedCell: Int = -1
+    private var oscBlockedDir: Int = -1
+    private var oscBlockedUntilMs: Long = 0L
+    private var oscBlockedBombCount: Int = -1
 
     private var stallTrackPosX: Int = Int.MIN_VALUE
     private var stallTrackPosY: Int = Int.MIN_VALUE
@@ -128,6 +137,14 @@ class TacticalBotBrain(
         lastBombCount = -1
         lastSelfCell = -1
         lastTrappedMask = 0
+        oscAnchorPosX = Int.MIN_VALUE
+        oscAnchorPosY = Int.MIN_VALUE
+        oscFlipCount = 0
+        oscLastFlipAtMs = Long.MIN_VALUE / 4
+        oscBlockedCell = -1
+        oscBlockedDir = -1
+        oscBlockedUntilMs = 0L
+        oscBlockedBombCount = -1
         stallTrackPosX = Int.MIN_VALUE
         stallTrackPosY = Int.MIN_VALUE
         stallTrackSinceMs = 0L
@@ -196,10 +213,16 @@ class TacticalBotBrain(
         val selfPosY = obs.selfPosY
         val selfSpeedPx = obs.selfSpeedPxPerSec
         val invulnBuckets = (obs.selfInvulnRemainingMs.toInt() / BotSpaceTimeGrid.BUCKET_MS).coerceIn(0, 15)
-        val blockMask = if (nowMs < blockedUntilMs && blockedCell == selfCell && blockedDir in 0..3) {
+        val selfDangerNow = grid.isUnsafeEver(selfCell)
+        var blockMask = if (nowMs < blockedUntilMs && blockedCell == selfCell && blockedDir in 0..3) {
             1 shl blockedDir
         } else {
             0
+        }
+        if (!selfDangerNow && nowMs < oscBlockedUntilMs && oscBlockedCell == selfCell &&
+            oscBlockedDir in 0..3 && obs.bombCount == oscBlockedBombCount
+        ) {
+            blockMask = blockMask or (1 shl oscBlockedDir)
         }
 
         // 2) 构建各类战术势场
@@ -211,7 +234,6 @@ class TacticalBotBrain(
         buildEnemyInterceptField(cols, cellCount)
 
         // 3) 基准时空评分决策
-        val selfDangerNow = grid.isUnsafeEver(selfCell)
         val canPlaceBomb = obs.selfCanPlaceBombNow
         val baseFound = runScoreCells(
             g = grid,
@@ -597,6 +619,38 @@ class TacticalBotBrain(
             if (moveToBombDir in 0..3) {
                 chosenDir = moveToBombDir
             }
+        }
+
+        if (!urgentAction && !selfDangerNow && !shouldPlaceBomb && chosenDir in 0..3 &&
+            lastDirIdx in 0..3 && chosenDir == BotSpaceTimeGrid.oppositeDirIndex(lastDirIdx)
+        ) {
+            val anchorDist = if (oscAnchorPosX == Int.MIN_VALUE) {
+                Int.MAX_VALUE
+            } else {
+                abs(selfPosX - oscAnchorPosX) + abs(selfPosY - oscAnchorPosY)
+            }
+            if (anchorDist <= OSC_ANCHOR_RADIUS_PX && nowMs - oscLastFlipAtMs <= OSC_FLIP_WINDOW_MS) {
+                oscFlipCount++
+            } else {
+                oscFlipCount = 1
+                oscAnchorPosX = selfPosX
+                oscAnchorPosY = selfPosY
+            }
+            oscLastFlipAtMs = nowMs
+            if (oscFlipCount >= 2) {
+                oscBlockedCell = selfCell
+                oscBlockedDir = chosenDir
+                oscBlockedUntilMs = nowMs + OSC_BLOCK_MS
+                oscBlockedBombCount = obs.bombCount
+                chosenDir = -1
+                lastDirIdx = -1
+                oscFlipCount = 0
+                lastPlanAtMs = nowMs - params.replanIntervalMs
+            }
+        } else if (chosenDir in 0..3 && oscAnchorPosX != Int.MIN_VALUE &&
+            abs(selfPosX - oscAnchorPosX) + abs(selfPosY - oscAnchorPosY) >= OSC_CLEAR_DIST_PX
+        ) {
+            oscFlipCount = 0
         }
 
         if (chosenDir in 0..3) {
@@ -1187,6 +1241,18 @@ class TacticalBotBrain(
             return false
         }
 
+        // 预计算起点连续原地等待可安全维持到的最大桶号，防止 FIFO 队列中“走出再走回起点”的绕路抢占 WAIT_MARK 等待链
+        var pureWaitMaxBucket = cappedStartBucket
+        run {
+            var wb = cappedStartBucket + 1
+            while (wb <= cappedMaxBucket) {
+                val cf = max(wb - 1, effectiveInvuln)
+                if (cf <= wb && g.isUnsafeBucketRange(startCell, cf, wb)) break
+                pureWaitMaxBucket = wb
+                wb++
+            }
+        }
+
         val startState = startCell + cappedStartBucket * cellCount
         stVisited[startState] = START_MARK
         var head = 0
@@ -1303,6 +1369,7 @@ class TacticalBotBrain(
                 val nextBucket = bucket + moveBuckets
                 if (nextBucket > cappedMaxBucket) continue
                 val nCell = nr * cols + nc
+                if (nCell == startCell && firstDir >= 0 && nextBucket <= pureWaitMaxBucket) continue
                 if (!g.isPassableAt(nCell, timeMs, canPassBox, avoidObstacles)) continue
                 if (checkFrom <= nextBucket) {
                     if (g.isUnsafeBucketRange(cell, checkFrom, nextBucket)) continue
@@ -1739,6 +1806,10 @@ class TacticalBotBrain(
         private const val LOCAL_THREAT_DIST = 6
         private const val MAX_BOMB_SITE_DIST = 6
         private const val TOP_BOMB_CANDIDATES = 4
+        private const val OSC_ANCHOR_RADIUS_PX = 16
+        private const val OSC_CLEAR_DIST_PX = 18
+        private const val OSC_FLIP_WINDOW_MS = 120L
+        private const val OSC_BLOCK_MS = 320L
         private const val INF_DIST = 1000
         private const val INF_WALK_COST = 1000
         private const val START_MARK: Byte = 6
