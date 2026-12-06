@@ -73,6 +73,7 @@ const val BOMBER_STATE_TRAPPED = 2       // 困住（气泡视觉）：需要目
 const val BOMBER_STATE_SAVED = 3         // 被救脱困：需要坐标 + 1 字节 saver
 const val BOMBER_STATE_DEATH_LIST = 5    // 死亡名单（官方服务端真正用的那条）
 const val BOMBER_STATE_REVIVE = 6        // 复活/重生
+const val BOMBER_STATE_SPRING = 8        // 弹簧鞋跳跃：x,y + dstRow + dstCol + ((jumpCount<<4)|dir) -> sub_45D572
 const val BOMBER_STATE_SHIELD = 9        // 开护盾：`+0x2AB8 = +0x2064`，音效 0x86
 const val BOMBER_STATE_SHIELD_END = 10   // 收护盾：`+0x2AB8 = min(..., +0x2070)`，音效 0x87（不是死亡音）
 const val BOMBER_STATE_FREE = 12         // 脱困但不改坐标（角色不会瞬移）
@@ -82,7 +83,7 @@ const val BOMBER_STATE_REVIVE_CARD = 13  // 复活卡特效（对别人使用）
 const val BOMBER_DEATH_COORD = 9999
 
 /**
- * @param x/y       只有 state 2/3/4 用到，必须是目标 bomber 的当前像素坐标。
+ * @param x/y       只有 state 2/3/4/8 用到，必须是目标 bomber 的当前像素坐标。
  *                  传 0 会让客户端把角色瞬移到 (0,0) —— 这就是"发了 trap 之后人物消失"的原因。
  * @param saverSlot 只有 state 3 用到（被谁救的），必须 >= 0 时才追加该字节。
  */
@@ -91,6 +92,30 @@ fun SetBomberState(slotId: Int, state: Int, x: Int = 0, y: Int = 0, saverSlot: I
     Encode2(x)
     Encode2(y)
     if (saverSlot >= 0) Encode1(saverSlot and 0x0F)
+}
+
+/**
+ * state = 8 的弹簧鞋跳跃变体（CA.exe `0x54E1C1 -> sub_45D572`）：
+ *   `E1((8 << 4) | slotId) + E2(curX) + E2(curY) + E1(dstRow) + E1(dstCol) + E1((jumpCount << 4) | dir)`
+ *
+ * 客户端收到后先 `SetPos(curX, curY)`，再调用 `sub_45D572(bomber, jumpCount, dir, dstRow, dstCol)`
+ * 播放动作 `31 + dir` 的抛物线弹跳动画并在落地后自动切换回待机 `12 + dir`。
+ */
+fun BomberSpringJump(
+    slotId: Int,
+    x: Int,
+    y: Int,
+    dstRow: Int,
+    dstCol: Int,
+    jumpCount: Int,
+    dir: Int,
+) = PKT {
+    Encode1(((BOMBER_STATE_SPRING and 0x0F) shl 4) or (slotId and 0x0F))
+    Encode2(x)
+    Encode2(y)
+    Encode1(dstRow and 0xFF)
+    Encode1(dstCol and 0xFF)
+    Encode1(((jumpCount and 0x0F) shl 4) or (dir and 0x0F))
 }
 
 /**

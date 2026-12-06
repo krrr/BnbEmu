@@ -42,7 +42,19 @@ enum class BattleItemCategory {
     LUCCI,
     NEEDLE,
     SHIELD,
+    DART,
+    SPRING,
     SPECIAL,
+    OTHER,
+}
+
+/** 局内单口袋主动道具类型（对应 `ItemAttr.bin` `d2 > 0` 的主动消耗品）。 */
+enum class ActiveItemKind {
+    NONE,
+    DART,
+    NEEDLE,
+    SPRING,
+    SHIELD,
     OTHER,
 }
 
@@ -65,10 +77,27 @@ data class BattleItemSpec(
     val name: String,
     val resource: String,
     val weight: Int,
+    /** 单口袋初始使用次数（`ItemAttr.bin` `d2` 字段：`0` 为即时被动/载具，>0 为主动道具：飞镖3/弹簧3/盾2/针1）。 */
+    val pocketCount: Int = 0,
     val action: Int,
     val param0: Int,
+    val param1: Int = 0,
     val category: BattleItemCategory,
-)
+) {
+    /** 映射为主动道具逻辑种类（仅 `pocketCount > 0` 时非 [ActiveItemKind.NONE]）。 */
+    val activeKind: ActiveItemKind
+        get() = if (pocketCount <= 0) {
+            ActiveItemKind.NONE
+        } else {
+            when (action) {
+                21 -> ActiveItemKind.DART
+                23, 46 -> ActiveItemKind.NEEDLE
+                26 -> ActiveItemKind.SPRING
+                29 -> ActiveItemKind.SHIELD
+                else -> ActiveItemKind.OTHER
+            }
+        }
+}
 
 /**
  * 对战角色属性与道具属性静态目录：
@@ -110,6 +139,25 @@ object BattleAttrCatalog {
 
     fun itemCategory(itemType: Int): BattleItemCategory =
         itemSpec(itemType)?.category ?: BattleItemCategory.OTHER
+
+    fun activeItemKind(itemType: Int): ActiveItemKind =
+        itemSpec(itemType)?.activeKind ?: ActiveItemKind.NONE
+
+    fun isPocketActiveItem(itemType: Int): Boolean =
+        (itemSpec(itemType)?.pocketCount ?: 0) > 0
+
+    /**
+     * 查询护盾道具总持续时长与受击闪烁剩余时长（ms，源自 `ItemAttr.bin` `param0` / `param1`，标准值为 `2000ms / 1000ms`）。
+     */
+    fun shieldDurationsMs(itemType: Int): Pair<Long, Long> {
+        val spec = itemSpec(itemType)
+        if (spec != null && spec.action == 29 && spec.param0 > 0) {
+            val total = spec.param0.toLong().coerceIn(500L, 10_000L)
+            val flash = spec.param1.toLong().coerceIn(200L, total)
+            return total to flash
+        }
+        return DEFAULT_SHIELD_DURATION_MS to DEFAULT_SHIELD_FLASH_MS
+    }
 
     fun isVehicleItem(itemType: Int): Boolean =
         itemCategory(itemType) == BattleItemCategory.VEHICLE
@@ -230,17 +278,20 @@ object BattleAttrCatalog {
             if (l2 !in 1..64 || r.remaining < l2 + 32) break
             val res = String(r.bytes(l2), StandardCharsets.ISO_8859_1)
             val weight = r.int()
-            r.int() // d2
+            val pocketCount = r.int().coerceAtLeast(0)
             val action = r.int()
             val p0 = r.int()
-            repeat(4) { r.int() }
+            val p1 = r.int()
+            repeat(3) { r.int() }
             out += BattleItemSpec(
                 itemType = idx,
                 name = name,
                 resource = res,
                 weight = weight,
+                pocketCount = pocketCount,
                 action = action,
                 param0 = p0,
+                param1 = p1,
                 category = classifyItem(action, p0, name),
             )
             idx++
@@ -261,12 +312,17 @@ object BattleAttrCatalog {
             else -> if (name.contains("Lucci", ignoreCase = true)) BattleItemCategory.LUCCI else BattleItemCategory.OTHER
         }
         2 -> BattleItemCategory.VEHICLE
+        21 -> BattleItemCategory.DART
         23, 45, 46 -> BattleItemCategory.NEEDLE
+        26 -> BattleItemCategory.SPRING
         29 -> BattleItemCategory.SHIELD
         97, 99 -> BattleItemCategory.LUCCI
-        11, 21, 26, 27, 28 -> BattleItemCategory.SPECIAL
+        11, 27, 28 -> BattleItemCategory.SPECIAL
         else -> if (name.contains("Lucci", ignoreCase = true)) BattleItemCategory.LUCCI else BattleItemCategory.OTHER
     }
+
+    const val DEFAULT_SHIELD_DURATION_MS = 2_000L
+    const val DEFAULT_SHIELD_FLASH_MS = 1_000L
 
     private fun loadBomberAttrs(): List<BomberBaseStats> {
         val data = DataResource.bytes(BOMBER_ATTR_PATH)

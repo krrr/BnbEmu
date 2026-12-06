@@ -1,5 +1,6 @@
 package bnbemu.server.bot
 
+import bnbemu.data.ActiveItemKind
 import bnbemu.packet.battle.EatItemResult
 import bnbemu.packet.battle.EatObstacleResult
 import bnbemu.server.BattleActor
@@ -102,6 +103,46 @@ class BotBattleRunner(
 
         override fun onActorRescued(slotId: Int, saverSlotId: Int, posX: Int, posY: Int) {
             battle.freeBomber(slotId, saverSlot = saverSlotId, x = posX, y = posY)
+        }
+
+        override fun onActorUsedNeedle(slotId: Int, posX: Int, posY: Int) {
+            battle.freeBomber(slotId)
+        }
+
+        override fun onActorSpringJumped(
+            slotId: Int,
+            fromX: Int,
+            fromY: Int,
+            dstRow: Int,
+            dstCol: Int,
+            jumpCount: Int,
+            dirIndex: Int,
+        ) {
+            bots[slotId]?.let { bot ->
+                bot.lastAuditPosX = Int.MIN_VALUE
+                bot.lastAuditPosY = Int.MIN_VALUE
+            }
+            battle.springJumpBomber(slotId, fromX, fromY, dstRow, dstCol, jumpCount, dirIndex)
+        }
+
+        override fun onActorShieldActivated(slotId: Int, durationMs: Long) {
+            battle.activateShield(slotId)
+        }
+
+        override fun onActorShieldBroken(slotId: Int, remainingMs: Long) {
+            battle.breakShield(slotId)
+        }
+
+        override fun onActorThrewDart(
+            slotId: Int,
+            startX: Int,
+            startY: Int,
+            dirIndex: Int,
+            rangePx: Int,
+            targetBombId: Int,
+            delayMs: Int,
+        ) {
+            battle.broadcastBotDartThrown(slotId, startX, startY, dirIndex, rangePx)
         }
 
         override fun onActorDied(slotId: Int, killerSlotId: Int) {
@@ -232,7 +273,8 @@ class BotBattleRunner(
                 sendProbe(bot.slotId)
             }
 
-            if (state.isTrapped || sim.isRideAnimLocked(bot.slotId)) continue
+            if (sim.isRideAnimLocked(bot.slotId) || sim.isSpringJumping(bot.slotId)) continue
+            if (state.isTrapped && sim.slot(bot.slotId)?.stats?.activeItemKind != ActiveItemKind.NEEDLE) continue
 
             val view = sim.observationView(bot.slotId)
             val intent = runCatching { bot.brain.decideBattle(view) }.getOrElse { e ->

@@ -147,8 +147,6 @@ Bot AI 严格遵循「**决策与协议解耦、在线与无头同源、全路�
    - 将普通 PvP 房默认 Bot 或调试指令（如 `!bot add [dummy|basic|tactical]`）映射到 `BotBrainRegistry`，支持玩家在客户端直接按难度选配“简单 (`dummy`) / 普通 (`basic`) / 困难 (`tactical`)”。
 2. **基于 `TacticalParams` 的自动化进化调优**：
    - 依托 `HeadlessMatchRunner`（60 局仅需 ~2.6s）和 `SimMetricsSink`，实现一个轻量进化调参脚本（CMA-ES / (μ+λ)-ES），以“胜率 + 击杀净胜 - 超时惩罚”为适应度，针对多张地图自动优化 `TacticalParams` 权重，**核心目标是在保持低自损的同时把对 `Basic` 的平局率从 ~75% 压到 40% 以下**。
-3. **扩大地图与特例覆盖**：
-   - 把 `Square01` 等超大奖励图、多耐久箱图、含大量 `MOVABLE_BOX` / `PASSABLE_HIDE` 的地图纳入自动化回归基准。
 
 ### 阶段 B：中期战术天花板突破（解决高平局率）
 1. **多步布雷规划（Move-Then-Bomb Search）**：
@@ -164,7 +162,6 @@ Bot AI 严格遵循「**决策与协议解耦、在线与无头同源、全路�
 若要让服务端 Bot 像高水平人类与 `basic` 完整版一样使用主动道具，需要按以下顺序补齐 5 层基础设施：
 1. **放开受困态调度锁**：移除 `BotDriver.kt`、`HeadlessMatchRunner.kt`、`BattleSimulation.kt` 中 `if (isTrapped) continue` 的硬跳过，使大脑在受困时仍能响应决策（用于自救针，并配合 `flameRemainingMsAt < 100ms` 等火退再扎针）。
 2. **扩展 `BotBattleIntent`**：增加 `activeAction`（如 `USE_NEEDLE`、`USE_SHIELD`、`THROW_DART`、`REMOTE_DETONATE`、`KICK_BOMB`），保持零堆分配枚举/原语设计。
-3. **补齐主动道具库存与冷却**：在 `ActorBattleStats` 与 `BattleObservationView` 补齐快捷栏道具（飞镖/弹簧/遥控泡）余量与冷却查询。
 4. **仿真内核执行逻辑**：在 `BattleSimulation` 实现自救针脱困、定时护盾无敌状态机、飞镖直线射线引爆、遥控水泡挂起引信与手动引爆、踢泡/抛泡物理触发。
 5. **在线协议广播同步**：在 `BattleEventSink` 与 `BotBattleRunner` 对接 EN 协议广播（自救针 `op 146 state=12`、飞镖引爆 `op 138`、遥控泡 `op 106 0x40` 挂起与引爆等）。
 

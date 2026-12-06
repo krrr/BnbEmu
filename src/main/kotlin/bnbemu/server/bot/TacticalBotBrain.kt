@@ -1,5 +1,6 @@
 package bnbemu.server.bot
 
+import bnbemu.data.ActiveItemKind
 import bnbemu.data.BattleAttrCatalog
 import bnbemu.data.BattleItemCategory
 import bnbemu.domain.MAX_SESSION_SLOTS
@@ -62,10 +63,14 @@ class TacticalBotBrain(
     private val grid = BotSpaceTimeGrid()
     private val simGrid = BotSpaceTimeGrid()
     private val pushPlanner = BotBoxPushPlanner()
+    private val activePlanner = BotActiveItemPlanner()
 
     // 每实例复用数组（零 GC）
     private var bufCells = 0
     private var itemField = IntArray(0)
+    private var avoidOverwriteItem = BooleanArray(0)
+    private var hasAvoidOverwriteItems = false
+    private var preferWireBreakout = false
     private var boxField = IntArray(0)
     private var interceptField = IntArray(0)
     private var distToEnemy = IntArray(0)
@@ -154,13 +159,26 @@ class TacticalBotBrain(
         blockedDir = -1
         blockedUntilMs = 0L
         pushPlanner.reset()
+        activePlanner.reset()
     }
 
     override fun decideRoom(obs: BotRoomObservation): BotRoomIntent =
         if (!obs.selfReady) BotRoomIntent(ready = true) else BotRoomIntent()
 
     override fun decideBattle(obs: BattleObservationView): BotBattleIntent {
-        if (!obs.selfHasSeat || !obs.selfIsAlive || obs.selfIsTrapped) {
+        if (!obs.selfHasSeat || !obs.selfIsAlive) {
+            plannedMove = BotMoveDirection.NONE
+            return IDLE_INTENT
+        }
+        if (obs.selfIsTrapped) {
+            plannedMove = BotMoveDirection.NONE
+            if (activePlanner.shouldUseNeedle(obs)) {
+                lastPlanAtMs = Long.MIN_VALUE / 4
+                return USE_ITEM_NO_MOVE_INTENT
+            }
+            return IDLE_INTENT
+        }
+        if (obs.selfIsSpringJumping) {
             plannedMove = BotMoveDirection.NONE
             return IDLE_INTENT
         }
@@ -235,17 +253,23 @@ class TacticalBotBrain(
             blockMask = blockMask or (1 shl oscBlockedDir)
         }
 
-        // 2) 构建各类战术势场
-        buildMarginalItemField(obs, cols, cellCount, stepMs)
+        // 2) 构建各类战术势场（先算敌方距离与穿箱 WalkCost，以便识别铁丝网隔断并提升弹簧鞋拾取权重与单口袋保护）
         computeEnemyDistBfs(cols, cellCount)
-        computeWalkCostDijkstra(grid, cols, cellCount)
+        computeWalkCostDijkstra(grid, cols, cellCount, allowBarbedWire = false)
+        val separatedByBarrier = enemyCount > 0 && walkCost[selfCell] >= INF_WALK_COST
+        val allowWireWalk = separatedByBarrier && obs.selfActiveItemKind == ActiveItemKind.SPRING && obs.selfActiveItemCount > 0
+        preferWireBreakout = allowWireWalk
+        if (allowWireWalk) {
+            computeWalkCostDijkstra(grid, cols, cellCount, allowBarbedWire = true)
+        }
+        buildMarginalItemField(obs, cols, cellCount, stepMs, separatedByBarrier)
         computeSafeDistBfs(grid, cols, cellCount, canPassBox)
         buildBoxYieldField(obs, cols, cellCount, farmNeed, stepMs, canPassBox)
         buildEnemyInterceptField(cols, cellCount)
 
         // 3) 基准时空评分决策
         val canPlaceBomb = obs.selfCanPlaceBombNow
-        val baseFound = runScoreCells(
+        var baseFound = runScoreCells(
             g = grid,
             startCell = selfCell,
             stepMs = stepMs,
@@ -265,8 +289,36 @@ class TacticalBotBrain(
             farmNeed = farmNeed,
             prevDirIdx = lastDirIdx,
             startBlockedMask = blockMask,
+            avoidOverwrite = hasAvoidOverwriteItems,
         )
+        if (!baseFound && hasAvoidOverwriteItems) {
+            baseFound = runScoreCells(
+                g = grid,
+                startCell = selfCell,
+                stepMs = stepMs,
+                startPosX = selfPosX,
+                startPosY = selfPosY,
+                speedPx = selfSpeedPx,
+                minBucket = 0,
+                maxBucket = MAX_SEARCH_BUCKET,
+                requireEscapeAtEnd = false,
+                scoringMode = true,
+                inDangerMode = selfDangerNow,
+                invulnBuckets = invulnBuckets,
+                canPassBox = canPassBox,
+                avoidObstacles = !selfDangerNow,
+                canPlaceBombFlag = canPlaceBomb,
+                bombPower = obs.selfBombPower,
+                farmNeed = farmNeed,
+                prevDirIdx = lastDirIdx,
+                startBlockedMask = blockMask,
+                avoidOverwrite = false,
+            )
+        }
         var chosenDir = if (baseFound) scBestDir else scFallbackDir
+        var shouldUseActiveItem = false
+        var activeItemDirIdx = -1
+
         if (!baseFound && selfDangerNow) {
             val immediateSafeEmerg = pickEmergencyEscapeDir(
                 g = grid,
@@ -281,36 +333,64 @@ class TacticalBotBrain(
             if (immediateSafeEmerg in 0..3) {
                 chosenDir = immediateSafeEmerg
             } else {
-                val pushEscape = pushPlanner.planEmergencyPushDir(
+                val springEscapeDir = activePlanner.planEmergencySpringDir(
                     obs = obs,
                     grid = grid,
-                    simGrid = simGrid,
                     selfCell = selfCell,
-                    selfPosX = selfPosX,
-                    selfPosY = selfPosY,
-                    selfSpeedPx = selfSpeedPx,
-                    stepMs = stepMs,
                     invulnBuckets = invulnBuckets,
-                    blockMask = blockMask,
                 )
-                if (pushEscape in 0..3) {
-                    chosenDir = pushEscape
-                } else if (chosenDir < 0) {
-                    val emerg = pickEmergencyEscapeDir(
-                        g = grid,
+                if (springEscapeDir in 0..3) {
+                    shouldUseActiveItem = true
+                    activeItemDirIdx = springEscapeDir
+                    chosenDir = -1
+                } else {
+                    val pushEscape = pushPlanner.planEmergencyPushDir(
+                        obs = obs,
+                        grid = grid,
+                        simGrid = simGrid,
                         selfCell = selfCell,
                         selfPosX = selfPosX,
                         selfPosY = selfPosY,
                         selfSpeedPx = selfSpeedPx,
-                        canPassBox = canPassBox,
+                        stepMs = stepMs,
+                        invulnBuckets = invulnBuckets,
                         blockMask = blockMask,
-                        onlyImmediateSafe = false,
                     )
-                    if (emerg in 0..3) {
-                        chosenDir = emerg
+                    if (pushEscape in 0..3) {
+                        chosenDir = pushEscape
+                    } else if (chosenDir < 0) {
+                        val emerg = pickEmergencyEscapeDir(
+                            g = grid,
+                            selfCell = selfCell,
+                            selfPosX = selfPosX,
+                            selfPosY = selfPosY,
+                            selfSpeedPx = selfSpeedPx,
+                            canPassBox = canPassBox,
+                            blockMask = blockMask,
+                            onlyImmediateSafe = false,
+                        )
+                        if (emerg in 0..3) {
+                            chosenDir = emerg
+                        }
                     }
                 }
             }
+        }
+        // 绝境/脚下即爆护盾保命
+        if (!shouldUseActiveItem && activePlanner.shouldActivateShield(
+                obs = obs,
+                grid = grid,
+                selfCell = selfCell,
+                selfDangerNow = selfDangerNow,
+                baseFound = baseFound,
+                chosenDir = chosenDir,
+                selfPosX = selfPosX,
+                selfPosY = selfPosY,
+                selfSpeedPx = selfSpeedPx,
+            )
+        ) {
+            shouldUseActiveItem = true
+            activeItemDirIdx = -1
         }
         var shouldPlaceBomb = false
 
@@ -403,9 +483,9 @@ class TacticalBotBrain(
                 val newBombIdx = simGrid.bombCount - 1
                 computeSafeDistBfs(simGrid, cols, cellCount, canPassBox)
 
-                // 5a) 严格护队友检查
-                var hurtsAlly = false
-                for (i in 0 until allyCount) {
+                // 5a) 严格护队友及关键地面弹簧鞋检查（被铁丝网隔离且未持弹簧鞋时绝不炸毁地面弹簧鞋）
+                var hurtsAlly = wouldBurnCriticalGroundItem(obs, simGrid, cols, newBombIdx, separatedByBarrier)
+                if (!hurtsAlly) for (i in 0 until allyCount) {
                     val aCell = allyCells[i]
                     if (!isAffectedByNewBomb(grid, simGrid, aCell, newBombIdx)) continue
                     if (allyTrapped[i]) {
@@ -461,6 +541,7 @@ class TacticalBotBrain(
                         farmNeed = farmNeed,
                         prevDirIdx = lastDirIdx,
                         startBlockedMask = blockMask,
+                        avoidOverwrite = hasAvoidOverwriteItems,
                     )
                     if (selfCanEscape) {
                         val escapeDir = scBestDir
@@ -596,7 +677,12 @@ class TacticalBotBrain(
                         // 计算放泡后是否显著拉近通往敌人的 WalkCost
                         var walkCostSaved = 0
                         if (newBoxesDestroyed > 0 && walkCostBefore < INF_WALK_COST) {
-                            computeWalkCostDijkstra(simGrid, cols, cellCount)
+                            computeWalkCostDijkstra(
+                                simGrid,
+                                cols,
+                                cellCount,
+                                allowBarbedWire = separatedByBarrier && obs.selfActiveItemKind == ActiveItemKind.SPRING,
+                            )
                             walkCostSaved = (walkCostBefore - walkCost[selfCell]).coerceAtLeast(0)
                         }
 
@@ -655,6 +741,8 @@ class TacticalBotBrain(
                 farmNeed = farmNeed,
                 blockMask = blockMask,
                 walkCostBefore = walkCostBefore,
+                allowBarbedWire = allowWireWalk,
+                separatedByBarrier = separatedByBarrier,
             )
             if (moveToBombDir in 0..3) {
                 chosenDir = moveToBombDir
@@ -708,7 +796,68 @@ class TacticalBotBrain(
             }
         }
 
-        if (!urgentAction && !pushingBox && !selfDangerNow && !shouldPlaceBomb && chosenDir in 0..3 &&
+        // 5.7) 主动道具进攻与跨障规划（飞镖狙爆 + 弹簧鞋跨越 Camp 铁丝网/隔离障）
+        var strategicSpringMove = false
+        if (!selfDangerNow && !shouldUseActiveItem) {
+            // 5.7a) 飞镖远程狙爆：不伤己不坑友且能提前瞬爆命中敌人时果断发射
+            if (obs.selfCanUseDartNow && obs.bombCount > 0) {
+                val dartDir = activePlanner.planDartShotDir(
+                    obs = obs,
+                    grid = grid,
+                    simGrid = simGrid,
+                    selfCell = selfCell,
+                    invulnBuckets = invulnBuckets,
+                    enemyCells = enemyCells,
+                    enemyTrapped = enemyTrapped,
+                    enemyCount = enemyCount,
+                    allyCells = allyCells,
+                    allyTrapped = allyTrapped,
+                    allyCount = allyCount,
+                )
+                if (dartDir in 0..3) {
+                    shouldUseActiveItem = true
+                    activeItemDirIdx = dartDir
+                }
+            }
+
+            // 5.7b) 弹簧鞋战略跨网/越障：被铁丝网或封锁隔离时优先寻路起跳跨入敌方半场或直达受困目标
+            //       若已被铁丝网隔离且存在现成跨网起跳点，优先直奔起跳点跨越（抢占纯炸箱发育泡），避免滞留半场反复刷箱
+            if (!shouldUseActiveItem && !urgentAction && (!shouldPlaceBomb || separatedByBarrier) &&
+                obs.selfActiveItemKind == ActiveItemKind.SPRING && obs.selfActiveItemCount > 0
+            ) {
+                val springFound = activePlanner.planStrategicSpringCrossing(
+                    obs = obs,
+                    grid = grid,
+                    selfCell = selfCell,
+                    selfPosX = selfPosX,
+                    selfPosY = selfPosY,
+                    selfSpeedPx = selfSpeedPx,
+                    stepMs = stepMs,
+                    blockMask = blockMask,
+                    enemyCells = enemyCells,
+                    enemyTrapped = enemyTrapped,
+                    enemyCount = enemyCount,
+                    allyCells = allyCells,
+                    allyTrapped = allyTrapped,
+                    allyCount = allyCount,
+                    avoidCells = if (hasAvoidOverwriteItems) avoidOverwriteItem else null,
+                )
+                if (springFound) {
+                    if (activePlanner.outImmediateSpring) {
+                        shouldPlaceBomb = false
+                        shouldUseActiveItem = true
+                        activeItemDirIdx = activePlanner.outDir
+                        chosenDir = -1
+                    } else if (separatedByBarrier || (!shouldPlaceBomb && activePlanner.outScore >= 3_500)) {
+                        shouldPlaceBomb = false
+                        chosenDir = activePlanner.outDir
+                        strategicSpringMove = true
+                    }
+                }
+            }
+        }
+
+        if (!urgentAction && !pushingBox && !strategicSpringMove && !shouldUseActiveItem && !selfDangerNow && !shouldPlaceBomb && chosenDir in 0..3 &&
             lastDirIdx in 0..3 && chosenDir == BotSpaceTimeGrid.oppositeDirIndex(lastDirIdx)
         ) {
             val anchorDist = if (oscAnchorPosX == Int.MIN_VALUE) {
@@ -747,6 +896,11 @@ class TacticalBotBrain(
             plannedMove = BotMoveDirection.NONE
         }
 
+        if (shouldUseActiveItem) {
+            lastPlanAtMs = Long.MIN_VALUE / 4
+            val itemDir = if (activeItemDirIdx in 0..3) BotSpaceTimeGrid.DIR_ENUMS[activeItemDirIdx] else BotMoveDirection.NONE
+            return cachedActiveIntent(plannedMove, shouldPlaceBomb, itemDir)
+        }
         return cachedIntent(plannedMove, shouldPlaceBomb)
     }
 
@@ -754,6 +908,7 @@ class TacticalBotBrain(
         if (bufCells >= cellCount) return
         bufCells = cellCount
         itemField = IntArray(cellCount)
+        avoidOverwriteItem = BooleanArray(cellCount)
         boxField = IntArray(cellCount)
         interceptField = IntArray(cellCount)
         distToEnemy = IntArray(cellCount)
@@ -814,9 +969,28 @@ class TacticalBotBrain(
         return (1f - progress).coerceIn(0f, 1f)
     }
 
-    /** 基于自身当前属性与上限计算单个地面道具的边际价值（0 表示无用/满配跳过）。 */
-    private fun marginalItemValue(obs: BattleObservationView, cat: BattleItemCategory, itemType: Int): Int {
+    /** 基于自身当前属性与上限计算单个地面道具的边际价值（0 表示无用/满配跳过，兼顾单口袋主动道具覆盖保护）。 */
+    private fun marginalItemValue(
+        obs: BattleObservationView,
+        cat: BattleItemCategory,
+        itemType: Int,
+        separatedByBarrier: Boolean,
+    ): Int {
         if (obs.selfCannotEatItem) return 0
+        val heldKind = obs.selfActiveItemKind
+        val heldCount = obs.selfActiveItemCount
+        val groundKind = BattleAttrCatalog.activeItemKind(itemType)
+        // 被铁丝网/墙体隔离且已手持弹簧鞋时，拒绝捡取其他主动道具或载具（骑乘会禁止起跳）以免破坏过河能力
+        if (separatedByBarrier && heldKind == ActiveItemKind.SPRING && heldCount > 0 &&
+            ((BattleAttrCatalog.isPocketActiveItem(itemType) && groundKind != ActiveItemKind.SPRING) ||
+                cat == BattleItemCategory.VEHICLE)
+        ) {
+            return 0
+        }
+        // 已持有支持的四大主动道具时，不要主动捡取暂不支持的其他口袋消耗品以免被顶掉
+        if (heldKind in SUPPORTED_ACTIVE_KINDS && heldCount > 0 && groundKind == ActiveItemKind.OTHER) {
+            return 0
+        }
         return when (cat) {
             BattleItemCategory.BOMB -> {
                 val cur = obs.selfBombCapacity
@@ -872,19 +1046,51 @@ class TacticalBotBrain(
                     }
                 }
             }
-            BattleItemCategory.SHIELD -> if (!obs.selfHasShield) 1300 else 200
-            BattleItemCategory.NEEDLE -> if (obs.selfNeedleCount < 3) 1200 else 300
+            BattleItemCategory.SPRING -> when {
+                separatedByBarrier && heldKind != ActiveItemKind.SPRING -> 4500
+                separatedByBarrier && heldCount < 2 -> 2200
+                heldKind == ActiveItemKind.NONE -> 1350
+                heldKind == ActiveItemKind.SPRING && heldCount < 3 -> 550
+                else -> 450
+            }
+            BattleItemCategory.SHIELD -> when {
+                heldKind == ActiveItemKind.NONE -> 1450
+                heldKind == ActiveItemKind.SHIELD && heldCount < 2 -> 600
+                heldKind == ActiveItemKind.DART -> 700
+                else -> 350
+            }
+            BattleItemCategory.NEEDLE -> when {
+                heldKind == ActiveItemKind.NONE -> 1350
+                heldKind == ActiveItemKind.NEEDLE -> 0
+                heldKind == ActiveItemKind.DART -> 600
+                else -> 300
+            }
+            BattleItemCategory.DART -> when {
+                heldKind == ActiveItemKind.NONE -> 1200
+                heldKind == ActiveItemKind.DART && heldCount < 3 -> 450
+                else -> 250
+            }
             BattleItemCategory.KICK -> if (!obs.selfCanKick) 1100 else 0
             BattleItemCategory.PUNCH -> if (!obs.selfCanPunch) 950 else 0
-            BattleItemCategory.SPECIAL -> 750
+            BattleItemCategory.SPECIAL -> if (heldKind in SUPPORTED_ACTIVE_KINDS && heldCount > 0) 0 else 400
             BattleItemCategory.LUCCI,
             BattleItemCategory.OTHER -> 0
         }
     }
 
-    private fun buildMarginalItemField(obs: BattleObservationView, cols: Int, cellCount: Int, stepMs: Int) {
+    private fun buildMarginalItemField(
+        obs: BattleObservationView,
+        cols: Int,
+        cellCount: Int,
+        stepMs: Int,
+        separatedByBarrier: Boolean,
+    ) {
         itemField.fill(0, 0, cellCount)
+        avoidOverwriteItem.fill(false, 0, cellCount)
+        hasAvoidOverwriteItems = false
         if (obs.selfCannotEatItem) return
+        val heldKind = obs.selfActiveItemKind
+        val heldCount = obs.selfActiveItemCount
         bfsInQueue.fill(false, 0, cellCount)
         var head = 0
         var tail = 0
@@ -896,7 +1102,20 @@ class TacticalBotBrain(
             if (!obs.inBounds(r, c)) continue
             val cell = r * cols + c
             if (grid.terrain[cell] != BotSpaceTimeGrid.TERRAIN_EMPTY) continue
-            val value = marginalItemValue(obs, obs.groundItemCategoryAt(i), obs.groundItemTypeAt(i))
+            val cat = obs.groundItemCategoryAt(i)
+            val itemType = obs.groundItemTypeAt(i)
+            val groundKind = BattleAttrCatalog.activeItemKind(itemType)
+            val overwritesCriticalSpring = separatedByBarrier && heldKind == ActiveItemKind.SPRING && heldCount > 0 &&
+                ((BattleAttrCatalog.isPocketActiveItem(itemType) && groundKind != ActiveItemKind.SPRING) ||
+                    cat == BattleItemCategory.VEHICLE)
+            val overwritesWithUnsupported = heldKind in SUPPORTED_ACTIVE_KINDS && heldCount > 0 &&
+                groundKind == ActiveItemKind.OTHER
+            if (overwritesCriticalSpring || overwritesWithUnsupported) {
+                avoidOverwriteItem[cell] = true
+                hasAvoidOverwriteItems = true
+                continue
+            }
+            val value = marginalItemValue(obs, cat, itemType, separatedByBarrier)
             if (value <= 0) continue
             // 若该道具很快就要被水柱烧毁，折减价值，避免白跑一趟
             val danger = obs.dangerAt(r, c)
@@ -1119,7 +1338,12 @@ class TacticalBotBrain(
         }
     }
 
-    private fun computeWalkCostDijkstra(g: BotSpaceTimeGrid, cols: Int, cellCount: Int) {
+    private fun computeWalkCostDijkstra(
+        g: BotSpaceTimeGrid,
+        cols: Int,
+        cellCount: Int,
+        allowBarbedWire: Boolean = false,
+    ) {
         walkCost.fill(INF_WALK_COST, 0, cellCount)
         walkVisited.fill(false, 0, cellCount)
         for (i in 0 until enemyCount) {
@@ -1137,10 +1361,10 @@ class TacticalBotBrain(
             }
             if (u < 0) break
             walkVisited[u] = true
-            val stepCost = if (g.terrain[u] == BotSpaceTimeGrid.TERRAIN_BOX && g.boxDestroyMs[u] == BotSpaceTimeGrid.INF_TIME) {
-                4
-            } else {
-                1
+            val stepCost = when {
+                g.terrain[u] == BotSpaceTimeGrid.TERRAIN_BARBED_WIRE -> 6
+                g.terrain[u] == BotSpaceTimeGrid.TERRAIN_BOX && g.boxDestroyMs[u] == BotSpaceTimeGrid.INF_TIME -> 4
+                else -> 1
             }
             val r = u / cols
             val c = u % cols
@@ -1150,7 +1374,9 @@ class TacticalBotBrain(
                 val nc = c + BotSpaceTimeGrid.DIR_DC[d]
                 if (nr !in 0 until rows || nc !in 0 until cols) continue
                 val v = nr * cols + nc
-                if (!BotSpaceTimeGrid.blocksMove(g.terrain[v]) && cand < walkCost[v]) {
+                val tv = g.terrain[v]
+                val blocked = if (allowBarbedWire) tv == BotSpaceTimeGrid.TERRAIN_WALL else BotSpaceTimeGrid.blocksMove(tv)
+                if (!blocked && cand < walkCost[v]) {
                     walkCost[v] = cand
                 }
             }
@@ -1236,7 +1462,8 @@ class TacticalBotBrain(
             if (minEnemyManh <= 999) {
                 val d = if (distToEnemy[cell] < INF_DIST) distToEnemy[cell] else walkCost[cell]
                 if (d < INF_WALK_COST) {
-                    score += ((params.enemyChaseBase - params.enemyChaseStepDecay * d) * chaseScale).toInt()
+                    val effChaseScale = if (preferWireBreakout) max(chaseScale, 1.45f) else chaseScale
+                    score += ((params.enemyChaseBase - params.enemyChaseStepDecay * d) * effChaseScale).toInt()
                 }
             }
 
@@ -1244,9 +1471,9 @@ class TacticalBotBrain(
             val centerDist = abs(r - centerR) + abs(c - centerC)
             score += ((14 - centerDist).coerceAtLeast(0) * 12)
 
-            // 道具边际场 + 多箱发育场 + 敌方封口场
+            // 道具边际场 + 多箱发育场 + 敌方封口场（手持弹簧破网期压低边角刷箱吸引，直奔铁丝网）
             score += itemField[cell]
-            score += boxField[cell]
+            score += if (preferWireBreakout) boxField[cell] / 3 else boxField[cell]
             score += (interceptField[cell] * chaseScale).toInt()
 
             if (trappedBonus > 0) {
@@ -1301,6 +1528,7 @@ class TacticalBotBrain(
         prevDirIdx: Int,
         startBlockedMask: Int,
         startBucket: Int = 0,
+        avoidOverwrite: Boolean = false,
     ): Boolean {
         scFound = false
         scBestDir = -1
@@ -1460,6 +1688,7 @@ class TacticalBotBrain(
                 if (nextBucket > cappedMaxBucket) continue
                 val nCell = nr * cols + nc
                 if (nCell == startCell && firstDir >= 0 && nextBucket <= pureWaitMaxBucket) continue
+                if (avoidOverwrite && avoidOverwriteItem[nCell]) continue
                 if (!g.isPassableAt(nCell, timeMs, canPassBox, avoidObstacles)) continue
                 if (checkFrom <= nextBucket) {
                     if (g.isUnsafeBucketRange(cell, checkFrom, nextBucket)) continue
@@ -1665,6 +1894,8 @@ class TacticalBotBrain(
         farmNeed: Float,
         blockMask: Int,
         walkCostBefore: Int,
+        allowBarbedWire: Boolean,
+        separatedByBarrier: Boolean,
     ): Int {
         val rows = grid.rows
         val cols = grid.cols
@@ -1726,6 +1957,7 @@ class TacticalBotBrain(
                 if (nr !in 0 until rows || nc !in 0 until cols) continue
                 val nCell = nr * cols + nc
                 if (candDist[nCell] >= 0) continue
+                if (hasAvoidOverwriteItems && avoidOverwriteItem[nCell]) continue
                 if (!grid.isPassableAt(nCell, curArrive, canPassBox, avoidObstacles = true)) continue
                 val moveMs = if (d == 0) {
                     BotSpaceTimeGrid.firstStepTimeMs(selfPosX, selfPosY, nr, nc, selfSpeedPx)
@@ -1768,8 +2000,8 @@ class TacticalBotBrain(
             val newBombIdx = simGrid.bombCount - 1
             computeSafeDistBfs(simGrid, cols, cellCount, canPassBox)
 
-            var hurtsAlly = false
-            for (a in 0 until allyCount) {
+            var hurtsAlly = wouldBurnCriticalGroundItem(obs, simGrid, cols, newBombIdx, separatedByBarrier)
+            if (!hurtsAlly) for (a in 0 until allyCount) {
                 val aCell = allyCells[a]
                 if (!isAffectedByNewBomb(grid, simGrid, aCell, newBombIdx)) continue
                 if (allyTrapped[a]) {
@@ -1825,6 +2057,7 @@ class TacticalBotBrain(
                 prevDirIdx = -1,
                 startBlockedMask = 0,
                 startBucket = arriveBucket,
+                avoidOverwrite = hasAvoidOverwriteItems,
             )
             if (!selfCanEscape) continue
             val escapeFreedom = scBestEscapeDirs
@@ -1845,7 +2078,7 @@ class TacticalBotBrain(
 
             var walkSaved = 0
             if (newBoxesDestroyed > 0 && walkCostBefore < INF_WALK_COST) {
-                computeWalkCostDijkstra(simGrid, cols, cellCount)
+                computeWalkCostDijkstra(simGrid, cols, cellCount, allowBarbedWire = allowBarbedWire)
                 walkSaved = (walkCostBefore - walkCost[selfCell]).coerceAtLeast(0)
             }
             val boxValue = ((boxProgressHalfUnits * params.bombBoxBaseScore * (0.65f + 0.75f * farmNeed)) / 2f).toInt() +
@@ -1860,6 +2093,29 @@ class TacticalBotBrain(
             }
         }
         return bestDir
+    }
+
+    private fun wouldBurnCriticalGroundItem(
+        obs: BattleObservationView,
+        sim: BotSpaceTimeGrid,
+        cols: Int,
+        newBombIdx: Int,
+        separatedByBarrier: Boolean,
+    ): Boolean {
+        if (!separatedByBarrier || (obs.selfActiveItemKind == ActiveItemKind.SPRING && obs.selfActiveItemCount > 0)) {
+            return false
+        }
+        val n = obs.groundItemCount
+        for (i in 0 until n) {
+            if (obs.groundItemCategoryAt(i) != BattleItemCategory.SPRING) continue
+            val r = obs.groundItemRowAt(i)
+            val c = obs.groundItemColAt(i)
+            if (!obs.inBounds(r, c)) continue
+            if (isAffectedByNewBomb(grid, sim, r * cols + c, newBombIdx)) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun isAffectedByNewBomb(
@@ -1906,11 +2162,44 @@ class TacticalBotBrain(
         private const val WAIT_MARK: Byte = 5
         private val DEFAULT_ALLY_SPEED_PX_PER_SEC = BattleAttrCatalog.speedLevelToPxPerSec(5)
 
+        private val SUPPORTED_ACTIVE_KINDS = setOf(
+            ActiveItemKind.DART,
+            ActiveItemKind.NEEDLE,
+            ActiveItemKind.SPRING,
+            ActiveItemKind.SHIELD,
+        )
+
         private val IDLE_INTENT = BotBattleIntent(BotMoveDirection.NONE, false)
+        private val USE_ITEM_NO_MOVE_INTENT = BotBattleIntent(BotMoveDirection.NONE, false, useActiveItem = true)
         private val INTENTS_NO_BOMB = Array(5) { BotBattleIntent(BotMoveDirection.entries[it], false) }
         private val INTENTS_WITH_BOMB = Array(5) { BotBattleIntent(BotMoveDirection.entries[it], true) }
+        private val INTENTS_USE_ITEM_NO_BOMB = Array(25) { idx ->
+            BotBattleIntent(
+                move = BotMoveDirection.entries[idx / 5],
+                placeBomb = false,
+                useActiveItem = true,
+                activeItemDir = BotMoveDirection.entries[idx % 5],
+            )
+        }
+        private val INTENTS_USE_ITEM_WITH_BOMB = Array(25) { idx ->
+            BotBattleIntent(
+                move = BotMoveDirection.entries[idx / 5],
+                placeBomb = true,
+                useActiveItem = true,
+                activeItemDir = BotMoveDirection.entries[idx % 5],
+            )
+        }
 
         private fun cachedIntent(dir: BotMoveDirection, placeBomb: Boolean): BotBattleIntent =
             if (placeBomb) INTENTS_WITH_BOMB[dir.ordinal] else INTENTS_NO_BOMB[dir.ordinal]
+
+        private fun cachedActiveIntent(
+            dir: BotMoveDirection,
+            placeBomb: Boolean,
+            itemDir: BotMoveDirection,
+        ): BotBattleIntent {
+            val idx = dir.ordinal * 5 + itemDir.ordinal
+            return if (placeBomb) INTENTS_USE_ITEM_WITH_BOMB[idx] else INTENTS_USE_ITEM_NO_BOMB[idx]
+        }
     }
 }

@@ -115,6 +115,8 @@ internal class BotSpaceTimeGrid {
         extraOwner2: Int = -1,
         pushFromCell: Int = -1,
         pushToCell: Int = -1,
+        detonateBombId: Int = -1,
+        detonateAtMs: Int = 0,
     ): Boolean {
         val rCount = obs.boardRows
         val cCount = obs.boardCols
@@ -178,12 +180,16 @@ internal class BotSpaceTimeGrid {
             if (bombAtCell[cell] >= 0) continue
 
             val rawRem = obs.bombRemainingMsAt(i)
-            val effectiveRem = when {
+            var effectiveRem = when {
                 cellFlameRemMs[cell] > 0 -> 0L
                 obs.bombIsMovingAt(i) -> rawRem + obs.bombLandingFuseMsAt(i)
                 obs.bombIsRemoteAt(i) -> min(rawRem, REMOTE_ASSUMED_MS)
                 else -> rawRem
             }.coerceIn(0L, MAX_HORIZON_MS.toLong()).toInt()
+            if (detonateBombId >= 0 && obs.bombIdAt(i) == detonateBombId) {
+                val forced = detonateAtMs.coerceIn(0, MAX_HORIZON_MS)
+                if (forced < effectiveRem) effectiveRem = forced
+            }
 
             bombCell[n] = cell
             bombPower[n] = obs.bombPowerAt(i).coerceIn(1, 15)

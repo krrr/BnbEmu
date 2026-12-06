@@ -18,10 +18,13 @@ import bnbemu.handler.battle.AirplaneDropTarget
 import bnbemu.packet.battle.BOMBER_STATE_DISMOUNT
 import bnbemu.packet.battle.BOMBER_STATE_FREE
 import bnbemu.packet.battle.BOMBER_STATE_SAVED
+import bnbemu.packet.battle.BOMBER_STATE_SHIELD
+import bnbemu.packet.battle.BOMBER_STATE_SHIELD_END
 import bnbemu.packet.battle.BOMBER_STATE_TRAPPED
 import bnbemu.packet.battle.BombKickThrow
 import bnbemu.packet.battle.BomberDeathList
 import bnbemu.packet.battle.BomberDie
+import bnbemu.packet.battle.BomberSpringJump
 import bnbemu.packet.battle.DrillResult
 import bnbemu.packet.battle.DynamicItemDrop
 import bnbemu.packet.battle.EatItemResult
@@ -43,6 +46,7 @@ import bnbemu.packet.battle.SetBombState
 import bnbemu.packet.battle.SetBombStateBatch
 import bnbemu.packet.battle.SetBomberEvent
 import bnbemu.packet.battle.SetBomberState
+import bnbemu.packet.battle.ThrowDart
 import bnbemu.packet.battle.serverClockMs
 import bnbemu.packet.battle.WINNER_TEAM_AI
 import bnbemu.packet.battle.WINNER_TEAM_DRAW
@@ -599,8 +603,8 @@ class BattleSession(
         val state1Ids = ArrayList<Int>(4)
         val monsterExplosions = ArrayList<Int>(4)
         val otherExplosions = ArrayList<Int>(4)
-        val explodedAudits = if (debugMode && sim.activeBombCount > 0) ArrayList<BombExplosionAudit>(4) else null
-        if (sim.activeBombCount > 0) {
+        val explodedAudits = if (debugMode && (sim.activeBombCount > 0 || sim.hasPendingDartDetonations)) ArrayList<BombExplosionAudit>(4) else null
+        if (sim.activeBombCount > 0 || sim.hasPendingDartDetonations) {
             sim.advanceBombsAt(now, object : BattleEventSink {
                 override fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {
                     when {
@@ -1653,6 +1657,89 @@ class BattleSession(
         val state = slotStates.getOrNull(slotId) ?: return
         state.isTrapped = false
         state.trappedUntilMs = 0L
+    }
+
+    /** 广播槽位开启护盾（S→C op 146 state=9，`0x54E20F -> sub_45E923`）。 */
+    fun activateShield(slotId: Int): Boolean {
+        assertInEventLoop()
+        if (isDestroyed || slotId !in slotStates.indices) return false
+        if (!slotStates[slotId].hasSeat) return false
+        broadcast(SetBomberState(slotId, BOMBER_STATE_SHIELD))
+        if (debugMode) {
+            Logger.debug("[BattleAudit][op146:9] +${elapsedAuditMs()}ms 开启护盾: slot=$slotId")
+        }
+        return true
+    }
+
+    /** 广播槽位护盾受击缩减/闪烁（S→C op 146 state=10，`0x54E21B -> sub_45E998`）。 */
+    fun breakShield(slotId: Int): Boolean {
+        assertInEventLoop()
+        if (isDestroyed || slotId !in slotStates.indices) return false
+        if (!slotStates[slotId].hasSeat) return false
+        broadcast(SetBomberState(slotId, BOMBER_STATE_SHIELD_END))
+        if (debugMode) {
+            Logger.debug("[BattleAudit][op146:10] +${elapsedAuditMs()}ms 护盾受击闪烁: slot=$slotId")
+        }
+        return true
+    }
+
+    /** 广播槽位使用弹簧鞋跳跃（S→C op 146 state=8，`0x54E1C1 -> sub_45D572`）。 */
+    fun springJumpBomber(
+        slotId: Int,
+        fromX: Int,
+        fromY: Int,
+        dstRow: Int,
+        dstCol: Int,
+        jumpCount: Int,
+        dir: Int,
+    ): Boolean {
+        assertInEventLoop()
+        if (isDestroyed || slotId !in slotStates.indices) return false
+        if (!slotStates[slotId].hasSeat) return false
+        if (fromX < 0 || fromY < 0 || !sim.board.inBounds(dstRow, dstCol)) return false
+        broadcast(BomberSpringJump(slotId, fromX, fromY, dstRow, dstCol, jumpCount, dir))
+        if (debugMode) {
+            Logger.debug(
+                "[BattleAudit][op146:8] +${elapsedAuditMs()}ms 弹簧鞋跳跃: slot=$slotId " +
+                    "from=($fromX,$fromY) dst=($dstRow,$dstCol) count=$jumpCount dir=$dir"
+            )
+        }
+        return true
+    }
+
+    /** 广播服务端 Bot 投掷飞镖的视觉动画（S→C op 147，`0x005496CE -> CGODart`）。 */
+    internal fun broadcastBotDartThrown(
+        slotId: Int,
+        startX: Int,
+        startY: Int,
+        dir: Int,
+        rangePx: Int,
+    ) {
+        assertInEventLoop()
+        if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
+        broadcast(ThrowDart(startX, startY, dir, rangePx))
+        if (debugMode) {
+            Logger.debug(
+                "[BattleAudit][op147] +${elapsedAuditMs()}ms Bot发射飞镖: slot=$slotId " +
+                    "start=($startX,$startY) dir=$dir range=${rangePx}px"
+            )
+        }
+    }
+
+    /** 真人使用护盾道具上报同步（C→S op 112 `action = 0x00` 且 `spec.action == 29`）。 */
+    fun onHumanShieldActivated(slotId: Int, itemType: Int) {
+        assertInEventLoop()
+        if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
+        val state = slotStates.getOrNull(slotId) ?: return
+        if (!state.hasSeat || !state.isAlive || state.isTrapped) return
+        sim.activateExternalShield(slotId, itemType)
+    }
+
+    /** 真人护盾受击上报同步（C→S op 112 `action = 0xA0`）。 */
+    fun onHumanShieldBroken(slotId: Int) {
+        assertInEventLoop()
+        if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
+        sim.breakExternalShield(slotId)
     }
 
     /** 真人使用自救针脱困（C→S op 112 `action = 0x00` 且道具为自救针）：清受困态并广播 S→C op 146 state=12。 */

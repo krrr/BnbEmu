@@ -1,5 +1,6 @@
 package bnbemu.server.sim
 
+import bnbemu.data.ActiveItemKind
 import bnbemu.data.BattleAttrCatalog
 import bnbemu.data.BattleItemCategory
 import bnbemu.data.InitialCellTile
@@ -12,6 +13,7 @@ import bnbemu.server.bot.BattleObservationView
 import bnbemu.server.bot.BotBattleIntent
 import bnbemu.server.bot.BotMoveDirection
 import kotlin.math.abs
+import kotlin.math.max
 
 /**
  * 纯确定性、零 Netty / 零锁 / 虚拟时钟驱动的泡泡堂核心战斗仿真引擎。
@@ -50,6 +52,16 @@ class BattleSimulation(
     private var chainPowers = IntArray(DEFAULT_BOMB_CAPACITY)
     private var chainOwners = IntArray(DEFAULT_BOMB_CAPACITY)
     private var chainIds = IntArray(DEFAULT_BOMB_CAPACITY)
+
+    // 飞镖延时引爆固定池（零分配，按 nowMs >= pendingDartAtMs 在 advanceBombs 中引爆目标水泡）
+    private val pendingDartBombId = IntArray(MAX_PENDING_DARTS)
+    private val pendingDartRow = IntArray(MAX_PENDING_DARTS)
+    private val pendingDartCol = IntArray(MAX_PENDING_DARTS)
+    private val pendingDartAtMs = LongArray(MAX_PENDING_DARTS)
+    var pendingDartCount: Int = 0
+        private set
+
+    val hasPendingDartDetonations: Boolean get() = pendingDartCount > 0
 
     var nowMs: Long = 0L
         private set
@@ -140,6 +152,9 @@ class BattleSimulation(
             s.trappedUntilMs = 0L
             s.dismountInvulnUntilMs = 0L
             s.rideAnimLockUntilMs = 0L
+            s.clearShield()
+            s.clearSpringJump()
+            s.lastDartAtMs = startNowMs - config.dartCooldownMs
             s.stats = ActorBattleStats.fromBase(BattleAttrCatalog.bomberStats(spec.bomberId))
             val (px, py) = if (spec.spawnPosX >= 0 && spec.spawnPosY >= 0) {
                 spec.spawnPosX to spec.spawnPosY
@@ -159,6 +174,8 @@ class BattleSimulation(
             s.lastBombAtMs = startNowMs - config.minBombCooldownMs
             s.intentMove = BotMoveDirection.NONE
             s.intentPlaceBomb = false
+            s.intentUseActiveItem = false
+            s.intentActiveItemDir = BotMoveDirection.NONE
         }
 
         nowMs = startNowMs
@@ -242,6 +259,7 @@ class BattleSimulation(
             bombPool[i].clear()
         }
         activeBombCount = 0
+        pendingDartCount = 0
         bombIndexAtCell.fill(-1)
         activeBombsBySlot.fill(0)
         invalidateDangerCache()
@@ -297,22 +315,34 @@ class BattleSimulation(
         return board.dangerBuf
     }
 
-    fun setIntent(slotId: Int, move: BotMoveDirection, placeBomb: Boolean) {
+    fun setIntent(
+        slotId: Int,
+        move: BotMoveDirection,
+        placeBomb: Boolean,
+        useActiveItem: Boolean = false,
+        activeItemDir: BotMoveDirection = BotMoveDirection.NONE,
+    ) {
         val s = slots.getOrNull(slotId) ?: return
         s.intentMove = move
         s.intentPlaceBomb = placeBomb
+        s.intentUseActiveItem = useActiveItem
+        s.intentActiveItemDir = activeItemDir
     }
 
     fun setIntent(slotId: Int, intent: BotBattleIntent) {
         val s = slots.getOrNull(slotId) ?: return
         s.intentMove = intent.move
         s.intentPlaceBomb = intent.placeBomb
+        s.intentUseActiveItem = intent.useActiveItem
+        s.intentActiveItemDir = intent.activeItemDir
     }
 
     fun clearIntents() {
         for (s in slots) {
             s.intentMove = BotMoveDirection.NONE
             s.intentPlaceBomb = false
+            s.intentUseActiveItem = false
+            s.intentActiveItemDir = BotMoveDirection.NONE
         }
     }
 
@@ -385,10 +415,57 @@ class BattleSimulation(
     }
 
     private fun advanceBombs(sink: BattleEventSink?) {
-        if (activeBombCount <= 0) return
+        if (activeBombCount <= 0 && pendingDartCount <= 0) return
 
         var chainHead = 0
         var chainTail = 0
+
+        // 0) 到期的飞镖延时引爆（优先入队，若目标泡已被早爆/移除则安全跳过）
+        var dIdx = 0
+        while (dIdx < pendingDartCount) {
+            if (nowMs < pendingDartAtMs[dIdx]) {
+                dIdx++
+                continue
+            }
+            val targetId = pendingDartBombId[dIdx]
+            val targetRow = pendingDartRow[dIdx]
+            val targetCol = pendingDartCol[dIdx]
+            val lastD = --pendingDartCount
+            if (dIdx < lastD) {
+                pendingDartBombId[dIdx] = pendingDartBombId[lastD]
+                pendingDartRow[dIdx] = pendingDartRow[lastD]
+                pendingDartCol[dIdx] = pendingDartCol[lastD]
+                pendingDartAtMs[dIdx] = pendingDartAtMs[lastD]
+            }
+            var poolIdx = -1
+            if (targetId != 0xFFFF) {
+                for (k in 0 until activeBombCount) {
+                    if (bombPool[k].active && bombPool[k].id == targetId && bombPool[k].state != 0) {
+                        poolIdx = k
+                        break
+                    }
+                }
+            }
+            if (poolIdx < 0 && board.inBounds(targetRow, targetCol)) {
+                val cellIdx = bombIndexAtCell[board.cellIndex(targetRow, targetCol)]
+                if (cellIdx >= 0 && bombPool[cellIdx].active && bombPool[cellIdx].state != 0) {
+                    poolIdx = cellIdx
+                }
+            }
+            if (poolIdx >= 0) {
+                val hit = bombPool[poolIdx]
+                if (chainTail < chainIds.size) {
+                    chainIds[chainTail] = hit.id
+                    chainOwners[chainTail] = hit.ownerSlotId
+                    chainRows[chainTail] = hit.gridRow
+                    chainCols[chainTail] = hit.gridCol
+                    chainPowers[chainTail] = hit.power
+                    chainTail++
+                }
+                removeBombAtPoolIndex(poolIdx)
+            }
+        }
+
         var i = 0
         while (i < activeBombCount) {
             val b = bombPool[i]
@@ -501,20 +578,61 @@ class BattleSimulation(
     private fun stepActorsInternal(dtMs: Long, sink: BattleEventSink?) {
         stepTrappedAndFlamePhase(sink)
         for (slot in slots) {
-            if (!slot.hasSeat || !slot.isSimulated || !slot.isAlive || slot.isTrapped) continue
+            if (!slot.hasSeat || !slot.isSimulated || !slot.isAlive) continue
             stepSingleActorIntent(slot.slotId, dtMs, sink)
         }
     }
 
-    /** 检查所有受控角色的受困态推进（救援/补刀/超时死亡）与水柱命中受困。 */
+    /** 推进弹簧鞋滞空落地（到期时将位置精确归位到目标格中心并触发落地拾取/碰触）。 */
+    private fun completeSpringJumpIfDue(slot: SimSlotState, sink: BattleEventSink?): Boolean {
+        if (!slot.hasPendingSpringLanding() || nowMs < slot.springJumpUntilMs) return false
+        val dstRow = slot.springDstRow
+        val dstCol = slot.springDstCol
+        val dir = if (slot.springDir != BotMoveDirection.NONE) slot.springDir else slot.lastMoveDir
+        slot.clearSpringJump()
+        if (board.inBounds(dstRow, dstCol)) {
+            slot.posX = dstCol * SimConfig.CELL_PX
+            slot.posY = dstRow * SimConfig.CELL_PX + (SimConfig.CELL_PX - 1)
+            slot.gridRow = dstRow
+            slot.gridCol = dstCol
+        }
+        slot.lastMoveDir = dir
+        slot.action = dir.idleActionFor(riding = slot.isRiding)
+        slot.moveRemainderSubPx = 0L
+        resetPushState(slot)
+        handleGroundInteractions(slot, sink)
+        handleTouchTrappedTargets(slot, sink)
+        return true
+    }
+
+    /** 检查所有受控角色的弹簧落地、受困态推进（救援/补刀/超时死亡）与水柱命中（护盾优先于下马优先于进泡）。 */
     fun stepTrappedAndFlamePhase(sink: BattleEventSink? = null) {
         for (slot in slots) {
             if (!slot.hasSeat || !slot.isSimulated || !slot.isAlive) continue
+            if (slot.hasPendingSpringLanding()) {
+                if (nowMs < slot.springJumpUntilMs) {
+                    // 弹簧鞋滞空期：对齐 CA.exe sub_46040D / sub_54E4EC，免疫火焰与碰触判定
+                    continue
+                }
+                completeSpringJumpIfDue(slot, sink)
+            }
             if (slot.isTrapped) {
                 handleTrappedActor(slot, sink)
                 continue
             }
             if (board.isCellOnFlame(slot.gridRow, slot.gridCol, nowMs)) {
+                if (slot.isShieldActive(nowMs)) {
+                    // 对齐 CA.exe CGameStage_CheckFlameHitBomber (0x54C8B3) -> sub_45E998：
+                    // 护盾优先级高于骑乘下马；首次挡火后将剩余时长收缩至 shieldFlashMs (1000ms) 并广播破盾闪烁。
+                    val rem = slot.shieldUntilMs - nowMs
+                    if (!slot.shieldHitTriggered) {
+                        slot.shieldHitTriggered = true
+                        val newRem = rem.coerceAtMost(slot.shieldFlashMs)
+                        slot.shieldUntilMs = nowMs + newRem
+                        sink?.onActorShieldBroken(slot.slotId, newRem)
+                    }
+                    continue
+                }
                 if (nowMs < slot.dismountInvulnUntilMs) continue
                 if (slot.isRiding) {
                     dismountActor(slot.slotId, slot.posX, slot.posY, sink = sink)
@@ -526,14 +644,46 @@ class BattleSimulation(
         }
     }
 
-    /** 按当前已注入的意图推进单个受控角色的放泡、移动、地面交互与碰触受困目标（先在观测格落泡再移动，避免贴边跨格错放）。 */
+    /** 按当前已注入的意图推进单个受控角色的主动道具、放泡、移动、地面交互与碰触受困目标（先在观测格落泡再移动，避免贴边跨格错放）。 */
     fun stepSingleActorIntent(slotId: Int, dtMs: Long, sink: BattleEventSink? = null) {
         val slot = slots.getOrNull(slotId) ?: return
-        if (!slot.hasSeat || !slot.isSimulated || !slot.isAlive || slot.isTrapped) return
+        if (!slot.hasSeat || !slot.isSimulated || !slot.isAlive) return
+        if (slot.hasPendingSpringLanding()) {
+            if (nowMs < slot.springJumpUntilMs) {
+                slot.moveRemainderSubPx = 0L
+                resetPushState(slot)
+                return
+            }
+            completeSpringJumpIfDue(slot, sink)
+        }
+        if (slot.isTrapped) {
+            if (slot.intentUseActiveItem && slot.stats.activeItemKind == ActiveItemKind.NEEDLE) {
+                tryUseNeedle(slot.slotId, sink)
+            }
+            return
+        }
         if (slot.isRideAnimLocked(nowMs)) {
             slot.moveRemainderSubPx = 0L
             resetPushState(slot)
             return
+        }
+        if (slot.intentUseActiveItem) {
+            val itemDir = when {
+                slot.intentActiveItemDir != BotMoveDirection.NONE -> slot.intentActiveItemDir
+                slot.intentMove != BotMoveDirection.NONE -> slot.intentMove
+                else -> slot.lastMoveDir
+            }
+            when (slot.stats.activeItemKind) {
+                ActiveItemKind.SHIELD -> tryUseShield(slot.slotId, sink)
+                ActiveItemKind.SPRING -> {
+                    if (tryUseSpring(slot.slotId, itemDir, sink) > 0) {
+                        // 起跳瞬间客户端立即由 op 146 state=8 驱动抛物线，本帧不得继续移动或发 UDP Move
+                        return
+                    }
+                }
+                ActiveItemKind.DART -> tryUseDart(slot.slotId, itemDir, sink)
+                else -> Unit
+            }
         }
         if (slot.intentPlaceBomb) {
             tryPlaceBotBomb(slot.slotId, sink)
@@ -1027,6 +1177,8 @@ class BattleSimulation(
         s.bomberId = bomberId
         s.dismountInvulnUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
+        s.clearShield()
+        s.clearSpringJump()
         s.stats = ActorBattleStats.fromBase(BattleAttrCatalog.bomberStats(bomberId))
     }
 
@@ -1034,7 +1186,190 @@ class BattleSimulation(
 
     fun isRideAnimLocked(slotId: Int): Boolean = slots.getOrNull(slotId)?.isRideAnimLocked(nowMs) ?: false
 
+    fun isSpringJumping(slotId: Int): Boolean = slots.getOrNull(slotId)?.isSpringJumping(nowMs) ?: false
+
+    fun isShieldActive(slotId: Int): Boolean = slots.getOrNull(slotId)?.isShieldActive(nowMs) ?: false
+
     fun vehicleItemType(slotId: Int): Int = slots.getOrNull(slotId)?.vehicleItemType ?: -1
+
+    /** 同步外部槽位（真人客户端）开启护盾，供服务端 Bot 感知其无敌保护窗。 */
+    fun activateExternalShield(slotId: Int, itemType: Int = -1) {
+        val s = slots.getOrNull(slotId) ?: return
+        if (!s.hasSeat || !s.isAlive || s.isTrapped) return
+        val (durationMs, flashMs) = BattleAttrCatalog.shieldDurationsMs(itemType)
+        s.shieldUntilMs = nowMs + durationMs
+        s.shieldFlashMs = flashMs
+        s.shieldHitTriggered = false
+    }
+
+    /** 同步外部槽位（真人客户端）护盾受击缩减至闪烁窗。 */
+    fun breakExternalShield(slotId: Int) {
+        val s = slots.getOrNull(slotId) ?: return
+        if (!s.isShieldActive(nowMs)) return
+        val rem = s.shieldUntilMs - nowMs
+        s.shieldHitTriggered = true
+        s.shieldUntilMs = nowMs + rem.coerceAtMost(s.shieldFlashMs)
+    }
+
+    // ========================================================================
+    // 主动道具执行：针 (Needle)、盾牌 (Shield)、弹簧鞋 (Spring)、飞镖 (Dart)
+    // ========================================================================
+
+    /** 受困角色使用自救针脱困（消耗 1 次口袋计数，清受困态并回调 [BattleEventSink.onActorUsedNeedle]）。 */
+    fun tryUseNeedle(slotId: Int, sink: BattleEventSink? = null): Boolean {
+        if (phase == SimPhase.FINISHED) return false
+        val s = slots.getOrNull(slotId) ?: return false
+        if (!s.hasSeat || !s.isSimulated || !s.isAlive || !s.isTrapped) return false
+        if (s.stats.activeItemKind != ActiveItemKind.NEEDLE) return false
+        if (!s.stats.consumeActiveItem(1)) return false
+        s.isTrapped = false
+        s.trappedUntilMs = 0L
+        s.action = s.lastMoveDir.idleActionFor(riding = false)
+        resetPushState(s)
+        sink?.onActorUsedNeedle(slotId, s.posX, s.posY)
+        return true
+    }
+
+    /** 激活护盾（消耗 1 次口袋计数，开启 2000ms 无敌与 1000ms 受击闪烁窗，对齐 CA.exe `sub_45E923`）。 */
+    fun tryUseShield(slotId: Int, sink: BattleEventSink? = null): Boolean {
+        if (phase == SimPhase.FINISHED) return false
+        val s = slots.getOrNull(slotId) ?: return false
+        if (!s.hasSeat || !s.isSimulated || !s.isAlive || s.isTrapped) return false
+        if (s.isRideAnimLocked(nowMs) || s.isSpringJumping(nowMs) || s.isShieldActive(nowMs)) return false
+        if (s.stats.activeItemKind != ActiveItemKind.SHIELD) return false
+        val itemType = s.stats.activeItemType
+        if (!s.stats.consumeActiveItem(1)) return false
+        val (durationMs, flashMs) = BattleAttrCatalog.shieldDurationsMs(itemType)
+        s.shieldUntilMs = nowMs + durationMs
+        s.shieldFlashMs = flashMs
+        s.shieldHitTriggered = false
+        sink?.onActorShieldActivated(slotId, durationMs)
+        return true
+    }
+
+    /**
+     * 计算从 `(fromRow, fromCol)` 沿 `dir` 使用弹簧鞋可跨越的障碍格数（`1..3`，`0` 表示不可跳跃）。
+     * 严格对齐 CA.exe `sub_4660E6`：跳过连续 `1..min(3, maxCharges)` 个障碍格
+     * （墙/箱/铁丝网/活跃水泡/地面陷阱），落在紧随其后的首个界内空地（walkable、无泡、无陷阱）。
+     */
+    fun computeSpringJumpCount(fromRow: Int, fromCol: Int, dir: BotMoveDirection, maxCharges: Int): Int {
+        if (dir == BotMoveDirection.NONE || maxCharges <= 0) return 0
+        if (!board.inBounds(fromRow, fromCol)) return 0
+        val limit = maxCharges.coerceAtMost(3)
+        for (step in 1..(limit + 1)) {
+            val r = fromRow + dir.dy * step
+            val c = fromCol + dir.dx * step
+            if (!board.inBounds(r, c)) return 0
+            val isObstacle = !board.isWalkable(r, c) || hasActiveBombAt(r, c) || board.obstacleTypeAt(r, c) >= 0
+            if (!isObstacle) {
+                return step - 1
+            }
+            if (step > limit) return 0
+        }
+        return 0
+    }
+
+    /**
+     * 触发弹簧鞋跳跃（消耗 `jumpCount` 次口袋计数，进入与 CA.exe `sub_45D572`/`sub_45D1D9` 等价的抛物线滞空态）。
+     *
+     * @return 跨越的障碍格数（`1..3`），失败返回 `0`。
+     */
+    fun tryUseSpring(slotId: Int, dir: BotMoveDirection, sink: BattleEventSink? = null): Int {
+        if (phase == SimPhase.FINISHED || dir == BotMoveDirection.NONE) return 0
+        val s = slots.getOrNull(slotId) ?: return 0
+        if (!s.hasSeat || !s.isSimulated || !s.isAlive || s.isTrapped) return 0
+        if (s.isRiding || s.isRideAnimLocked(nowMs) || s.isSpringJumping(nowMs)) return 0
+        if (s.stats.activeItemKind != ActiveItemKind.SPRING || s.stats.activeItemCount <= 0) return 0
+        val jumpCount = computeSpringJumpCount(s.gridRow, s.gridCol, dir, s.stats.activeItemCount)
+        if (jumpCount <= 0) return 0
+        val dstRow = s.gridRow + dir.dy * (jumpCount + 1)
+        val dstCol = s.gridCol + dir.dx * (jumpCount + 1)
+        if (!s.stats.consumeActiveItem(jumpCount)) return 0
+
+        val fromX = s.posX
+        val fromY = s.posY
+        val dstX = dstCol * SimConfig.CELL_PX
+        val dstY = dstRow * SimConfig.CELL_PX + (SimConfig.CELL_PX - 1)
+        val distPx = max(abs(dstX - fromX), abs(dstY - fromY))
+        // 对齐 CA.exe sub_45D1D9 (每 30ms 推进 7px) 与 sub_45D572 (UP 方向额外 2 帧弧度补偿)
+        val baseTicks = ((distPx + 6) / 7).coerceAtLeast(1)
+        val totalTicks = if (dir == BotMoveDirection.UP) baseTicks + 2 else baseTicks
+        val durationMs = totalTicks * SimConfig.CLIENT_TICK_MS
+
+        s.lastMoveDir = dir
+        s.action = SPRING_ACTION_BASE + dir.dirIndex
+        s.springDstRow = dstRow
+        s.springDstCol = dstCol
+        s.springDir = dir
+        s.springJumpUntilMs = nowMs + durationMs
+        s.moveRemainderSubPx = 0L
+        resetPushState(s)
+
+        sink?.onActorSpringJumped(slotId, fromX, fromY, dstRow, dstCol, jumpCount, dir.dirIndex)
+        return jumpCount
+    }
+
+    /**
+     * 发射飞镖（消耗 1 次口袋计数，沿 `dir` 逐格扫描至首个活跃水泡或阻挡墙/箱，对齐 CA.exe `sub_465EC8`）。
+     * - 飞镖穿过空地、草丛与铁丝网（`BARBED_WIRE`）；遇 `WALL`/`BOX`/`MOVABLE_BOX` 截断；
+     * - 命中活跃水泡时按 `delayMs = 1200 * rangePx / 1000` 排程引爆；
+     * - 触发 [BattleEventSink.onActorThrewDart] 供在线层广播 S→C op 147 飞行动画。
+     *
+     * @return 是否成功发射。
+     */
+    fun tryUseDart(slotId: Int, dir: BotMoveDirection, sink: BattleEventSink? = null): Boolean {
+        if (phase == SimPhase.FINISHED || dir == BotMoveDirection.NONE) return false
+        val s = slots.getOrNull(slotId) ?: return false
+        if (!s.hasSeat || !s.isSimulated || !s.isAlive || s.isTrapped) return false
+        if (s.isRideAnimLocked(nowMs) || s.isSpringJumping(nowMs)) return false
+        if (nowMs - s.lastDartAtMs < config.dartCooldownMs) return false
+        if (s.stats.activeItemKind != ActiveItemKind.DART) return false
+        if (!s.stats.consumeActiveItem(1)) return false
+
+        val startRow = s.gridRow
+        val startCol = s.gridCol
+        val startX = startCol * SimConfig.CELL_PX
+        val startY = (startRow + 1) * SimConfig.CELL_PX
+        var rangePx = SimConfig.CELL_PX
+        var hitBombId = -1
+        var hitRow = -1
+        var hitCol = -1
+
+        var r = startRow
+        var c = startCol
+        while (true) {
+            r += dir.dy
+            c += dir.dx
+            if (!board.inBounds(r, c)) break
+            val bIdx = bombIndexAtCell[board.cellIndex(r, c)]
+            if (bIdx >= 0) {
+                val b = bombPool[bIdx]
+                if (b.active && b.state != 0) {
+                    hitBombId = b.id
+                    hitRow = r
+                    hitCol = c
+                    break
+                }
+            }
+            // 对齐 CA.exe sub_560803：墙与箱子挡住飞镖；铁丝网 (BARBED_WIRE) 与草丛允许飞镖穿透
+            val kind = board.tileKindAt(r, c)
+            if (kind.blocksFlame) break
+            rangePx += SimConfig.CELL_PX
+        }
+
+        val delayMs = if (hitBombId >= 0) (1200 * rangePx / 1000).coerceAtLeast(0) else 0
+        if (hitBombId >= 0 && pendingDartCount < MAX_PENDING_DARTS) {
+            val idx = pendingDartCount++
+            pendingDartBombId[idx] = hitBombId
+            pendingDartRow[idx] = hitRow
+            pendingDartCol[idx] = hitCol
+            pendingDartAtMs[idx] = nowMs + delayMs
+        }
+        s.lastDartAtMs = nowMs
+        s.lastMoveDir = dir
+        sink?.onActorThrewDart(slotId, startX, startY, dir.dirIndex, rangePx, hitBombId, delayMs)
+        return true
+    }
 
     fun applyItemToSlot(slotId: Int, itemType: Int): ActorBattleStats? {
         val s = slots.getOrNull(slotId) ?: return null
@@ -1371,6 +1706,8 @@ class BattleSimulation(
         s.stats.vehicleItemType = -1
         s.dismountInvulnUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
+        s.clearShield()
+        s.clearSpringJump()
         resetPushState(s)
         val tx = if (x >= 0) x else s.posX
         val ty = if (y >= 0) y else s.posY
@@ -1408,8 +1745,11 @@ class BattleSimulation(
         s.isTrapped = false
         s.trappedUntilMs = 0L
         s.stats.vehicleItemType = -1
+        s.stats.clearActiveItem()
         s.dismountInvulnUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
+        s.clearShield()
+        s.clearSpringJump()
         resetPushState(s)
         sink?.onActorDied(slotId, killerSlotId)
         if (config.enableAutoOutcome) {
@@ -1426,8 +1766,11 @@ class BattleSimulation(
         s.isTrapped = false
         s.trappedUntilMs = 0L
         s.stats.vehicleItemType = -1
+        s.stats.clearActiveItem()
         s.dismountInvulnUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
+        s.clearShield()
+        s.clearSpringJump()
         resetPushState(s)
         return true
     }
@@ -1581,10 +1924,36 @@ class BattleSimulation(
         override fun slotCanPunch(slotId: Int): Boolean = slots.getOrNull(slotId)?.stats?.canPunch ?: false
         override fun slotHasShield(slotId: Int): Boolean = slots.getOrNull(slotId)?.stats?.hasShield ?: false
         override fun slotNeedleCount(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.needleCount ?: 0
+        override fun slotActiveItemType(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.activeItemType ?: -1
+        override fun slotActiveItemKind(slotId: Int): ActiveItemKind =
+            slots.getOrNull(slotId)?.stats?.activeItemKind ?: ActiveItemKind.NONE
+        override fun slotActiveItemCount(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.activeItemCount ?: 0
+
+        override fun slotShieldRemainingMs(slotId: Int): Long {
+            val s = slots.getOrNull(slotId) ?: return 0L
+            return (s.shieldUntilMs - this@BattleSimulation.nowMs).coerceAtLeast(0L)
+        }
+
+        override fun slotIsSpringJumping(slotId: Int): Boolean =
+            slots.getOrNull(slotId)?.isSpringJumping(this@BattleSimulation.nowMs) ?: false
+
+        override fun slotSpringJumpRemainingMs(slotId: Int): Long {
+            val s = slots.getOrNull(slotId) ?: return 0L
+            if (!s.isSpringJumping(this@BattleSimulation.nowMs)) return 0L
+            return (s.springJumpUntilMs - this@BattleSimulation.nowMs).coerceAtLeast(0L)
+        }
+
+        override fun slotDartCooldownRemainingMs(slotId: Int): Long {
+            val s = slots.getOrNull(slotId) ?: return 0L
+            return (s.lastDartAtMs + this@BattleSimulation.config.dartCooldownMs - this@BattleSimulation.nowMs)
+                .coerceAtLeast(0L)
+        }
 
         override fun slotInvulnRemainingMs(slotId: Int): Long {
             val s = slots.getOrNull(slotId) ?: return 0L
-            return (s.dismountInvulnUntilMs - this@BattleSimulation.nowMs).coerceAtLeast(0L)
+            val dismountRem = (s.dismountInvulnUntilMs - this@BattleSimulation.nowMs).coerceAtLeast(0L)
+            val shieldRem = (s.shieldUntilMs - this@BattleSimulation.nowMs).coerceAtLeast(0L)
+            return max(dismountRem, shieldRem)
         }
 
         override fun slotRideAnimLockRemainingMs(slotId: Int): Long {
@@ -1630,6 +1999,8 @@ class BattleSimulation(
     companion object {
         const val DEFAULT_BOMB_CAPACITY = 128
         const val MAX_ACTIVE_BOMBS = 1024
+        const val MAX_PENDING_DARTS = 32
+        const val SPRING_ACTION_BASE = 31
         val DEFAULT_FALLBACK_SPEED_PX_PER_SEC: Long = BattleAttrCatalog.speedLevelToPxPerSec(5)
 
         /** 补全未显式指定像素出生点（`spawnPosX < 0 || spawnPosY < 0`）的槽位规格；全部已指定时零分配原样返回。 */

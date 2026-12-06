@@ -1,5 +1,6 @@
 package bnbemu.server.bot
 
+import bnbemu.data.ActiveItemKind
 import bnbemu.data.BattleItemCategory
 import bnbemu.data.TileKind
 import bnbemu.domain.CharacterType
@@ -173,8 +174,23 @@ interface BattleObservationView {
     fun slotCanPunch(slotId: Int): Boolean = false
     fun slotHasShield(slotId: Int): Boolean = false
     fun slotNeedleCount(slotId: Int): Int = 0
+    fun slotActiveItemType(slotId: Int): Int = -1
+    fun slotActiveItemKind(slotId: Int): ActiveItemKind = ActiveItemKind.NONE
+    fun slotActiveItemCount(slotId: Int): Int = 0
 
-    /** 无敌保护剩余毫秒（如下马无敌窗口；`0` 表示当前不处于无敌状态）。 */
+    /** 护盾生效剩余毫秒（`0` 表示当前未开盾或已结束）。 */
+    fun slotShieldRemainingMs(slotId: Int): Long = 0L
+
+    /** 是否处于弹簧鞋滞空跳跃中。 */
+    fun slotIsSpringJumping(slotId: Int): Boolean = false
+
+    /** 弹簧鞋滞空跳跃剩余毫秒（`0` 表示未处于跳跃中）。 */
+    fun slotSpringJumpRemainingMs(slotId: Int): Long = 0L
+
+    /** 距下次允许投掷飞镖的冷却剩余毫秒（`0` 表示冷却已就绪）。 */
+    fun slotDartCooldownRemainingMs(slotId: Int): Long = 0L
+
+    /** 无敌保护剩余毫秒（含下马无敌与护盾激活窗口；`0` 表示当前不处于无敌状态）。 */
     fun slotInvulnRemainingMs(slotId: Int): Long = 0L
 
     /** 骑乘上马/下马动画硬直剩余毫秒（`0` 表示当前未处于硬直锁定中）。 */
@@ -188,6 +204,37 @@ interface BattleObservationView {
 
     /** 角色当前朝向（对应最近一次移动/待机方向）。 */
     fun slotFacingDir(slotId: Int): BotMoveDirection = BotMoveDirection.DOWN
+
+    /**
+     * 计算指定槽位从 `(fromRow, fromCol)` 沿 `dir` 使用弹簧鞋可跨越的障碍格数（`1..3`，`0` 表示不可跳跃）。
+     * 对齐 CA.exe `sub_4660E6`：跳过连续 1..min(3, maxCharges) 个障碍格（墙/箱/铁丝网/水泡/陷阱），
+     * 落在紧随其后的首个界内空地（walkable、无泡、无陷阱）。
+     */
+    fun computeSpringJumpCount(fromRow: Int, fromCol: Int, dir: BotMoveDirection, maxCharges: Int): Int {
+        if (dir == BotMoveDirection.NONE || maxCharges <= 0) return 0
+        if (!inBounds(fromRow, fromCol)) return 0
+        val limit = maxCharges.coerceAtMost(3)
+        for (step in 1..(limit + 1)) {
+            val r = fromRow + dir.dy * step
+            val c = fromCol + dir.dx * step
+            if (!inBounds(r, c)) return 0
+            val isObstacle = !tileKindAt(r, c).walkable || hasBombAt(r, c) || hasObstacleAt(r, c)
+            if (!isObstacle) {
+                return step - 1
+            }
+            if (step > limit) return 0
+        }
+        return 0
+    }
+
+    /** 判定当前槽位站在当前格能否立即沿 `dir` 起跳（返回跨越格数 `1..3`，不可跳返回 `0`）。 */
+    fun selfCanSpringJump(dir: BotMoveDirection): Int {
+        if (!selfHasSeat || !selfIsAlive || selfIsTrapped || selfIsRiding || selfIsSpringJumping || selfRideAnimLockRemainingMs > 0L) {
+            return 0
+        }
+        if (selfActiveItemKind != ActiveItemKind.SPRING || selfActiveItemCount <= 0) return 0
+        return computeSpringJumpCount(selfGridRow, selfGridCol, dir, selfActiveItemCount)
+    }
 
     val selfHasSeat: Boolean get() = slotHasSeat(selfSlotId)
     val selfIsAlive: Boolean get() = slotIsAlive(selfSlotId)
@@ -212,15 +259,48 @@ interface BattleObservationView {
     val selfCanPunch: Boolean get() = slotCanPunch(selfSlotId)
     val selfHasShield: Boolean get() = slotHasShield(selfSlotId)
     val selfNeedleCount: Int get() = slotNeedleCount(selfSlotId)
+    val selfActiveItemType: Int get() = slotActiveItemType(selfSlotId)
+    val selfActiveItemKind: ActiveItemKind get() = slotActiveItemKind(selfSlotId)
+    val selfActiveItemCount: Int get() = slotActiveItemCount(selfSlotId)
+    val selfShieldRemainingMs: Long get() = slotShieldRemainingMs(selfSlotId)
+    val selfIsShieldActive: Boolean get() = selfShieldRemainingMs > 0L
+    val selfIsSpringJumping: Boolean get() = slotIsSpringJumping(selfSlotId)
+    val selfSpringJumpRemainingMs: Long get() = slotSpringJumpRemainingMs(selfSlotId)
+    val selfDartCooldownRemainingMs: Long get() = slotDartCooldownRemainingMs(selfSlotId)
     val selfInvulnRemainingMs: Long get() = slotInvulnRemainingMs(selfSlotId)
     val selfRideAnimLockRemainingMs: Long get() = slotRideAnimLockRemainingMs(selfSlotId)
     val selfTrappedRemainingMs: Long get() = slotTrappedRemainingMs(selfSlotId)
     val selfBombCooldownRemainingMs: Long get() = slotBombCooldownRemainingMs(selfSlotId)
     val selfFacingDir: BotMoveDirection get() = slotFacingDir(selfSlotId)
+    val selfCanUseNeedleNow: Boolean
+        get() = selfHasSeat &&
+            selfIsAlive &&
+            selfIsTrapped &&
+            selfActiveItemKind == ActiveItemKind.NEEDLE &&
+            selfActiveItemCount > 0
+    val selfCanUseShieldNow: Boolean
+        get() = selfHasSeat &&
+            selfIsAlive &&
+            !selfIsTrapped &&
+            !selfIsSpringJumping &&
+            selfRideAnimLockRemainingMs <= 0L &&
+            !selfIsShieldActive &&
+            selfActiveItemKind == ActiveItemKind.SHIELD &&
+            selfActiveItemCount > 0
+    val selfCanUseDartNow: Boolean
+        get() = selfHasSeat &&
+            selfIsAlive &&
+            !selfIsTrapped &&
+            !selfIsSpringJumping &&
+            selfRideAnimLockRemainingMs <= 0L &&
+            selfDartCooldownRemainingMs <= 0L &&
+            selfActiveItemKind == ActiveItemKind.DART &&
+            selfActiveItemCount > 0
     val selfCanPlaceBombNow: Boolean
         get() = selfHasSeat &&
             selfIsAlive &&
             !selfIsTrapped &&
+            !selfIsSpringJumping &&
             selfRideAnimLockRemainingMs <= 0L &&
             selfActiveBombs < selfBombCapacity &&
             selfBombCooldownRemainingMs <= 0L &&
@@ -255,6 +335,9 @@ interface BattleObservationView {
 data class BotBattleIntent(
     val move: BotMoveDirection = BotMoveDirection.NONE,
     val placeBomb: Boolean = false,
+    val useActiveItem: Boolean = false,
+    /** 方向型主动道具（飞镖/弹簧鞋）的目标方向；`NONE` 时回退至 `move` 或角色当前朝向。 */
+    val activeItemDir: BotMoveDirection = BotMoveDirection.NONE,
 )
 
 /** 房间阶段只读快照。 */

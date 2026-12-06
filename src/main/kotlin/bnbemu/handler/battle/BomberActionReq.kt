@@ -62,14 +62,34 @@ val BomberActionReq = PKTHandler { c ->
             val itemType = Decode1
             val bagUsed = Decode1
             val spec = BattleAttrCatalog.itemSpec(itemType)
-            if (spec != null && (spec.action == 23 || spec.action == 46) && (pocketUsed > 0 || bagUsed > 0)) {
-                Room.current?.battle?.onHumanSelfNeedle(slotId)
+            if (spec != null && (pocketUsed > 0 || bagUsed > 0)) {
+                when (spec.action) {
+                    23, 46 -> Room.current?.battle?.onHumanSelfNeedle(slotId)
+                    29 -> Room.current?.battle?.onHumanShieldActivated(slotId, itemType)
+                }
             }
             if (debugMode) Logger.debug("[op112] slot=$slotId action=0x00 itemType=$itemType pocketUsed=$pocketUsed bagUsed=$bagUsed")
         }
 
         // 骑乘受击下马 (CA.exe 0x0054BE12 -> sub_460A4A): E1(slot|0x10) E2(x) E2(y) ...
         0x10 -> Room.current?.battle?.onHumanDismount(slotId, posX, posY)
+
+        // 弹簧鞋跳跃落点上报 (CA.exe 0x004660E6): E1(slot|0x80) E2(x) E2(y) E1(dstRow) E1(dstCol) E1((count<<4)|dir)
+        0x80 -> if (readableBytes() >= 3) {
+            val dstRow = Decode1
+            val dstCol = Decode1
+            val packed = Decode1
+            Room.current?.battle?.updateSlotGrid(slotId, dstRow, dstCol)
+            if (debugMode) {
+                Logger.debug(
+                    "[op112] slot=$slotId action=0x80 spring dst=($dstRow,$dstCol) " +
+                        "count=${packed ushr 4} dir=${packed and 0x0F}"
+                )
+            }
+        }
+
+        // 护盾受击缩减/闪烁上报 (CA.exe 0x0054C8B3): E1(slot|0xA0) E2(x) E2(y)
+        0xA0 -> Room.current?.battle?.onHumanShieldBroken(slotId)
 
         // "只剩一支队伍" 上报 → 结算。slotId 是存活方, 决定玩家胜还是 AI 胜。
         // 客户端每帧重发, BattleSession 内部用 gameOverSent 去重。

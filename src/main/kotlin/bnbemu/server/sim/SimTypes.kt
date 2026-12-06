@@ -1,5 +1,6 @@
 package bnbemu.server.sim
 
+import bnbemu.data.ActiveItemKind
 import bnbemu.data.BattleAttrCatalog
 import bnbemu.data.BattleItemCategory
 import bnbemu.data.BomberBaseStats
@@ -31,6 +32,8 @@ data class SimConfig(
     val dismountLockMs: Long = DEFAULT_DISMOUNT_LOCK_MS,
     /** 同一槽位两次放泡的最小冷却间隔（ms）。 */
     val minBombCooldownMs: Long = 350L,
+    /** 同一槽位两次投掷飞镖的最小冷却间隔（ms，对齐 CA.exe `sub_53961A` 200ms 队列节流）。 */
+    val dartCooldownMs: Long = DEFAULT_DART_COOLDOWN_MS,
     /** 持续顶住可移动箱子触发推动的蓄力时长（ms，对齐 CA.exe `sub_5393C2` 6 帧 × 30ms = 180ms）。 */
     val boxPushHoldMs: Long = DEFAULT_BOX_PUSH_HOLD_MS,
     /** 可移动箱子单格滑行动画时长（ms，对齐 CA.exe `CGOTileMovableBox::Update` `sub_4770DE` 4px/帧 × 10 帧 = 300ms）。 */
@@ -52,6 +55,9 @@ data class SimConfig(
         const val DEFAULT_TRAPPED_TIMEOUT_MS = 7_000L
         const val DEFAULT_MOUNT_LOCK_MS = 450L
         const val DEFAULT_DISMOUNT_LOCK_MS = 1_500L
+        const val DEFAULT_DART_COOLDOWN_MS = 250L
+        const val DEFAULT_SHIELD_DURATION_MS = BattleAttrCatalog.DEFAULT_SHIELD_DURATION_MS
+        const val DEFAULT_SHIELD_FLASH_MS = BattleAttrCatalog.DEFAULT_SHIELD_FLASH_MS
         const val DEFAULT_BOX_PUSH_HOLD_MS = 180L
         const val DEFAULT_BOX_SLIDE_MS = 300L
         const val CELL_PX = 40
@@ -126,10 +132,34 @@ data class ActorBattleStats(
     val maxSpeedLevel: Int,
     var canKick: Boolean = false,
     var canPunch: Boolean = false,
-    var hasShield: Boolean = false,
-    var needleCount: Int = 0,
+    /** 单口袋主动道具 `ItemAttr` 下标（`-1` 表示口袋空；对齐 CA.exe `CBomber+8196`）。 */
+    var activeItemType: Int = -1,
+    /** 单口袋主动道具剩余使用次数（对齐 CA.exe `CBomber+8208`：`d2` = 飞镖3/弹簧3/盾2/针1）。 */
+    var activeItemCount: Int = 0,
     var vehicleItemType: Int = -1,
 ) {
+    val activeItemKind: ActiveItemKind
+        get() = if (activeItemType >= 0 && activeItemCount > 0) {
+            BattleAttrCatalog.activeItemKind(activeItemType)
+        } else {
+            ActiveItemKind.NONE
+        }
+
+    val hasShield: Boolean
+        get() = activeItemKind == ActiveItemKind.SHIELD && activeItemCount > 0
+
+    val needleCount: Int
+        get() = if (activeItemKind == ActiveItemKind.NEEDLE) activeItemCount else 0
+
+    val dartCount: Int
+        get() = if (activeItemKind == ActiveItemKind.DART) activeItemCount else 0
+
+    val springCount: Int
+        get() = if (activeItemKind == ActiveItemKind.SPRING) activeItemCount else 0
+
+    val shieldCount: Int
+        get() = if (activeItemKind == ActiveItemKind.SHIELD) activeItemCount else 0
+
     val isRiding: Boolean
         get() = vehicleItemType >= 0
 
@@ -148,20 +178,47 @@ data class ActorBattleStats(
     val cannotEatItem: Boolean
         get() = activeShipSpec?.cannotEatItem ?: false
 
+    fun setActiveItem(itemType: Int, count: Int) {
+        if (itemType >= 0 && count > 0) {
+            activeItemType = itemType
+            activeItemCount = count
+        } else {
+            clearActiveItem()
+        }
+    }
+
+    fun consumeActiveItem(amount: Int = 1): Boolean {
+        if (amount <= 0 || activeItemType < 0 || activeItemCount < amount) return false
+        activeItemCount -= amount
+        if (activeItemCount <= 0) clearActiveItem()
+        return true
+    }
+
+    fun clearActiveItem() {
+        activeItemType = -1
+        activeItemCount = 0
+    }
+
     fun resetFromBase(base: BomberBaseStats) {
         bombCapacity = base.initBomb
         bombPower = base.initPower
         speedLevel = base.initSpeed
         canKick = false
         canPunch = false
-        hasShield = false
-        needleCount = 0
+        clearActiveItem()
         vehicleItemType = -1
     }
 
     fun applyItem(itemType: Int) {
         if (itemType < 0) return
-        when (BattleAttrCatalog.itemCategory(itemType)) {
+        val spec = BattleAttrCatalog.itemSpec(itemType)
+        // 对齐 CA.exe sub_66064D + C2S_Op154_Action0 (0x0046133A)：
+        // 凡 ItemAttr.d2 (pocketCount) > 0 的主动道具均覆盖单口袋槽并置次数为 d2。
+        if (spec != null && spec.pocketCount > 0) {
+            setActiveItem(itemType, spec.pocketCount)
+            return
+        }
+        when (spec?.category ?: BattleItemCategory.OTHER) {
             BattleItemCategory.BOMB -> bombCapacity = (bombCapacity + 1).coerceAtMost(maxBombCapacity)
             BattleItemCategory.POWER -> bombPower = (bombPower + 1).coerceAtMost(maxBombPower)
             BattleItemCategory.MAX_POWER -> bombPower = maxBombPower
@@ -174,9 +231,11 @@ data class ActorBattleStats(
                 bombPower = maxBombPower
                 speedLevel = maxSpeedLevel
             }
-            BattleItemCategory.NEEDLE -> needleCount = (needleCount + 1).coerceAtMost(9)
-            BattleItemCategory.SHIELD -> hasShield = true
             BattleItemCategory.VEHICLE -> vehicleItemType = itemType
+            BattleItemCategory.NEEDLE,
+            BattleItemCategory.SHIELD,
+            BattleItemCategory.DART,
+            BattleItemCategory.SPRING,
             BattleItemCategory.LUCCI,
             BattleItemCategory.SPECIAL,
             BattleItemCategory.OTHER -> Unit
@@ -208,6 +267,19 @@ class SimSlotState(val slotId: Int) {
     var dismountInvulnUntilMs: Long = 0L
     /** 上马 (`+15` 帧) / 下马 (`-50` 帧) 动画硬直截止时刻（ms，期间禁止移动、放泡及发 UDP Move）。 */
     var rideAnimLockUntilMs: Long = 0L
+    /** 护盾生效截止时刻（ms；`nowMs < shieldUntilMs` 时免疫火焰与触碰伤害）。 */
+    var shieldUntilMs: Long = 0L
+    /** 当前激活护盾的受击闪烁剩余阈值（ms，默认 1000ms）。 */
+    var shieldFlashMs: Long = SimConfig.DEFAULT_SHIELD_FLASH_MS
+    /** 本次护盾是否已触发过一次受击缩盾/闪烁（避免同护盾在火焰窗口内重复广播 op 146 state=10）。 */
+    var shieldHitTriggered: Boolean = false
+    /** 弹簧鞋空中跳跃截止时刻（ms；`springDstRow >= 0 && nowMs < springJumpUntilMs` 为跳跃滞空态）。 */
+    var springJumpUntilMs: Long = 0L
+    var springDstRow: Int = -1
+    var springDstCol: Int = -1
+    var springDir: BotMoveDirection = BotMoveDirection.NONE
+    /** 最近一次投掷飞镖时刻（ms）。 */
+    var lastDartAtMs: Long = Long.MIN_VALUE / 4
     var posX: Int = 0
     var posY: Int = 0
     var gridRow: Int = 0
@@ -233,9 +305,30 @@ class SimSlotState(val slotId: Int) {
 
     fun isRideAnimLocked(nowMs: Long): Boolean = nowMs < rideAnimLockUntilMs
 
+    fun isShieldActive(nowMs: Long): Boolean = nowMs < shieldUntilMs
+
+    fun isSpringJumping(nowMs: Long): Boolean = springDstRow >= 0 && nowMs < springJumpUntilMs
+
+    fun hasPendingSpringLanding(): Boolean = springDstRow >= 0
+
     /** 本帧待执行的意图（无分配写入）。 */
     var intentMove: BotMoveDirection = BotMoveDirection.NONE
     var intentPlaceBomb: Boolean = false
+    var intentUseActiveItem: Boolean = false
+    var intentActiveItemDir: BotMoveDirection = BotMoveDirection.NONE
+
+    fun clearSpringJump() {
+        springJumpUntilMs = 0L
+        springDstRow = -1
+        springDstCol = -1
+        springDir = BotMoveDirection.NONE
+    }
+
+    fun clearShield() {
+        shieldUntilMs = 0L
+        shieldFlashMs = SimConfig.DEFAULT_SHIELD_FLASH_MS
+        shieldHitTriggered = false
+    }
 
     fun resetEmpty() {
         hasSeat = false
@@ -247,6 +340,9 @@ class SimSlotState(val slotId: Int) {
         trappedUntilMs = 0L
         dismountInvulnUntilMs = 0L
         rideAnimLockUntilMs = 0L
+        clearShield()
+        clearSpringJump()
+        lastDartAtMs = Long.MIN_VALUE / 4
         posX = 0
         posY = 0
         gridRow = 0
@@ -261,6 +357,8 @@ class SimSlotState(val slotId: Int) {
         stats = ActorBattleStats.fromBase()
         intentMove = BotMoveDirection.NONE
         intentPlaceBomb = false
+        intentUseActiveItem = false
+        intentActiveItemDir = BotMoveDirection.NONE
     }
 }
 
@@ -324,6 +422,27 @@ interface BattleEventSink {
     fun onActorTrapped(slotId: Int, posX: Int, posY: Int, attackerSlotId: Int) {}
     fun onActorDismounted(slotId: Int, posX: Int, posY: Int) {}
     fun onActorRescued(slotId: Int, saverSlotId: Int, posX: Int, posY: Int) {}
+    fun onActorUsedNeedle(slotId: Int, posX: Int, posY: Int) {}
+    fun onActorSpringJumped(
+        slotId: Int,
+        fromX: Int,
+        fromY: Int,
+        dstRow: Int,
+        dstCol: Int,
+        jumpCount: Int,
+        dirIndex: Int,
+    ) {}
+    fun onActorShieldActivated(slotId: Int, durationMs: Long) {}
+    fun onActorShieldBroken(slotId: Int, remainingMs: Long) {}
+    fun onActorThrewDart(
+        slotId: Int,
+        startX: Int,
+        startY: Int,
+        dirIndex: Int,
+        rangePx: Int,
+        targetBombId: Int,
+        delayMs: Int,
+    ) {}
     fun onActorDied(slotId: Int, killerSlotId: Int) {}
     fun onMatchOutcomePending(outcome: SimMatchOutcome, winnerSlotId: Int) {}
     fun onMatchFinished(outcome: SimMatchOutcome) {}
@@ -345,6 +464,10 @@ data class SlotMatchMetrics(
     val bombsPlaced: Int,
     val stepsMoved: Int,
     val boxesPushed: Int = 0,
+    val needlesUsed: Int = 0,
+    val springsUsed: Int = 0,
+    val shieldsUsed: Int = 0,
+    val dartsThrown: Int = 0,
 )
 
 /**
@@ -363,6 +486,10 @@ class SimMetricsSink : BattleEventSink {
     val itemsPicked = IntArray(MAX_SESSION_SLOTS)
     val bombsPlaced = IntArray(MAX_SESSION_SLOTS)
     val stepsMoved = IntArray(MAX_SESSION_SLOTS)
+    val needlesUsed = IntArray(MAX_SESSION_SLOTS)
+    val springsUsed = IntArray(MAX_SESSION_SLOTS)
+    val shieldsUsed = IntArray(MAX_SESSION_SLOTS)
+    val dartsThrown = IntArray(MAX_SESSION_SLOTS)
     val deathTimeMs = LongArray(MAX_SESSION_SLOTS) { -1L }
     private val lastPosX = IntArray(MAX_SESSION_SLOTS) { Int.MIN_VALUE }
     private val lastPosY = IntArray(MAX_SESSION_SLOTS) { Int.MIN_VALUE }
@@ -380,6 +507,10 @@ class SimMetricsSink : BattleEventSink {
         itemsPicked.fill(0)
         bombsPlaced.fill(0)
         stepsMoved.fill(0)
+        needlesUsed.fill(0)
+        springsUsed.fill(0)
+        shieldsUsed.fill(0)
+        dartsThrown.fill(0)
         deathTimeMs.fill(-1L)
         lastPosX.fill(Int.MIN_VALUE)
         lastPosY.fill(Int.MIN_VALUE)
@@ -422,6 +553,38 @@ class SimMetricsSink : BattleEventSink {
         if (saverSlotId in 0 until MAX_SESSION_SLOTS) rescues[saverSlotId]++
     }
 
+    override fun onActorUsedNeedle(slotId: Int, posX: Int, posY: Int) {
+        if (slotId in 0 until MAX_SESSION_SLOTS) needlesUsed[slotId]++
+    }
+
+    override fun onActorSpringJumped(
+        slotId: Int,
+        fromX: Int,
+        fromY: Int,
+        dstRow: Int,
+        dstCol: Int,
+        jumpCount: Int,
+        dirIndex: Int,
+    ) {
+        if (slotId in 0 until MAX_SESSION_SLOTS) springsUsed[slotId]++
+    }
+
+    override fun onActorShieldActivated(slotId: Int, durationMs: Long) {
+        if (slotId in 0 until MAX_SESSION_SLOTS) shieldsUsed[slotId]++
+    }
+
+    override fun onActorThrewDart(
+        slotId: Int,
+        startX: Int,
+        startY: Int,
+        dirIndex: Int,
+        rangePx: Int,
+        targetBombId: Int,
+        delayMs: Int,
+    ) {
+        if (slotId in 0 until MAX_SESSION_SLOTS) dartsThrown[slotId]++
+    }
+
     override fun onActorDied(slotId: Int, killerSlotId: Int) {
         if (slotId in 0 until MAX_SESSION_SLOTS) {
             deaths[slotId]++
@@ -451,6 +614,10 @@ class SimMetricsSink : BattleEventSink {
             bombsPlaced = bombsPlaced[s],
             stepsMoved = stepsMoved[s],
             boxesPushed = boxesPushed[s],
+            needlesUsed = needlesUsed[s],
+            springsUsed = springsUsed[s],
+            shieldsUsed = shieldsUsed[s],
+            dartsThrown = dartsThrown[s],
         )
     }
 }

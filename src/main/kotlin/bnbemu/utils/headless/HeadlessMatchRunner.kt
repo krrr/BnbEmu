@@ -1,5 +1,6 @@
 package bnbemu.utils.headless
 
+import bnbemu.data.ActiveItemKind
 import bnbemu.data.MapCatalog
 import bnbemu.data.MapTemplate
 import bnbemu.server.bot.BotBrain
@@ -155,7 +156,8 @@ object HeadlessMatchRunner {
                 for (i in brainSlots.indices) {
                     val slotId = brainSlots[i]
                     val slot = sim.slots[slotId]
-                    if (!slot.isAlive || slot.isTrapped) continue
+                    if (!slot.isAlive || slot.isRideAnimLocked(sim.nowMs) || slot.isSpringJumping(sim.nowMs)) continue
+                    if (slot.isTrapped && slot.stats.activeItemKind != ActiveItemKind.NEEDLE) continue
                     val view = sim.observationView(slotId)
                     val intent = brains[i]!!.decideBattle(view)
                     sim.setIntent(slotId, intent)

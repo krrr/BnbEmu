@@ -1,5 +1,6 @@
 package bnbemu.utils.headless
 
+import bnbemu.data.ActiveItemKind
 import bnbemu.data.MapCatalog
 import bnbemu.data.MapTemplate
 import bnbemu.data.TileKind
@@ -306,10 +307,10 @@ class BattleGymEnv(
             for (i in scriptedSlots.indices) {
                 val slotId = scriptedSlots[i]
                 val slot = sim.slots[slotId]
-                if (slot.isAlive && !slot.isTrapped) {
-                    val intent = scriptedBrains[i].decideBattle(sim.observationView(slotId))
-                    sim.setIntent(slotId, intent)
-                }
+                if (!slot.isAlive || slot.isRideAnimLocked(sim.nowMs) || slot.isSpringJumping(sim.nowMs)) continue
+                if (slot.isTrapped && slot.stats.activeItemKind != ActiveItemKind.NEEDLE) continue
+                val intent = scriptedBrains[i].decideBattle(sim.observationView(slotId))
+                sim.setIntent(slotId, intent)
             }
 
             metrics.currentElapsedMs = sim.elapsedMs + dtMs

@@ -69,7 +69,9 @@ DynamicItemDrop: 295
 BomberDie: 159
 ReviveBomber: 160
 SetBomberState: 146
+BomberSpringJump: 146
 BomberDeathList: 146
+ThrowDart: 147
 InitGameResult: 169
 MonsterNextBoard: 169
 GameResult: 150
