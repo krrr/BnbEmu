@@ -74,6 +74,7 @@ MonsterLaserReq: 155
 MonsterKickReq: 168
 MonsterHitReq: 169
 NpcEventReq: 156
+HackCheckReportReq: 157
 CreateObjReq: 158
 DestroyObjReq: 159
 EatBulaReq: 160
