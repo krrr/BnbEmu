@@ -26,6 +26,15 @@
             <TextBlock Text="Commits" FontSize="18" FontWeight="SemiBold"
                        Foreground="{StaticResource TextPrimaryBrush}" />
             <TextBlock Text="{Binding Subtitle}" Style="{StaticResource CaptionText}" Margin="0,4,0,0" />
+            <!-- 回退态提示：和主界面源码卡片那条同色同语气，只在回退态出现。
+                 它解释两件事——当前停在哪条、以及怎么回最新（回最新在主界面的源码卡片上，
+                 这里不放按钮：弹窗一关就看不到状态了，按钮放在随即可见的主界面上更合理）。 -->
+            <Border Margin="0,10,0,0" CornerRadius="8" Padding="10,7"
+                    Background="#FFFBEB" BorderBrush="#F0D9A4" BorderThickness="1"
+                    Visibility="{Binding HasRollbackNote, Converter={StaticResource BoolToVis}}">
+                <TextBlock Text="{Binding RollbackNote}" FontSize="11.5" Foreground="#92400E"
+                           TextWrapping="Wrap" />
+            </Border>
             <!-- 有更新时可在「本次更新」与「完整提交历史」之间切换；两份列表都不截断 -->
             <StackPanel Orientation="Horizontal" Margin="0,10,0,0"
                         Visibility="{Binding ShowScopeSwitch, Converter={StaticResource BoolToVis}}">
@@ -50,6 +59,7 @@
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
 
                                     <Border Background="#EEF2F6" CornerRadius="5" Padding="7,2"
@@ -67,6 +77,37 @@
                                                 Text="{Binding DateText, Mode=OneWay}" /><Run Text=" · " /><Run
                                                 Text="{Binding RelativeText, Mode=OneWay}" />
                                         </TextBlock>
+                                    </StackPanel>
+
+                                    <!-- 右侧动作区：当前 HEAD 显示 Current 徽标，其余显示「Check out」。
+                                         文案用中性的 checkout 而不是 roll back：这份列表既可能是
+                                         「本次更新」（列出的全是还没拉下来的远端新提交，点它就是往前走），
+                                         也可能是完整历史（点旧提交才是回退），一句话要两种方向都成立。
+                                         按钮用链接样式而不是实心按钮：上千行的列表里每行一颗实心按钮太吵，
+                                         而切换版本本身是低频动作，悬停时才需要它显形。 -->
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"
+                                                Margin="10,0,0,0">
+                                        <Border Background="#DCFCE7" CornerRadius="5" Padding="7,2"
+                                                Visibility="{Binding CurrentVisibility, Mode=OneWay}">
+                                            <TextBlock Text="Current" FontSize="11" FontWeight="SemiBold"
+                                                       Foreground="#15803D" />
+                                        </Border>
+
+                                        <Button Content="Check out" Style="{StaticResource LinkButton}"
+                                                FontSize="12" Padding="6,3" VerticalAlignment="Center"
+                                                Tag="{Binding Commit, Mode=OneWay}"
+                                                Visibility="{Binding SwitchVisibility, Mode=OneWay}"
+                                                Click="OnSwitchClick">
+                                            <Button.ToolTip>
+                                                <ToolTip Style="{StaticResource HintToolTip}" Placement="Left">
+                                                    <StackPanel MaxWidth="300">
+                                                        <TextBlock Text="Check out this commit" FontWeight="SemiBold" />
+                                                        <TextBlock Text="Switches the source to this commit (detached HEAD) — older or newer than what is installed — and recompiles the server from it on the next start. The branch itself is not moved, so the latest commit stays one click away on the Source card."
+                                                                   TextWrapping="Wrap" Opacity="0.72" Margin="0,3,0,0" />
+                                                    </StackPanel>
+                                                </ToolTip>
+                                            </Button.ToolTip>
+                                        </Button>
                                     </StackPanel>
                                 </Grid>
                             </Border>

@@ -13,17 +13,48 @@ using BnbLauncher.Services;
 namespace BnbLauncher.ViewModels;
 
 /// <summary>
+/// 提交列表的一行：提交本身 + 「这一条是不是当前 HEAD」。
+/// 是 HEAD 就显示 Current 徽标、不出切换按钮；否则出一颗「Check out」。
+/// 按钮对「比当前版本旧」和「还没拉下来的远端新提交」都成立——两者都只是切到那一版。
+/// </summary>
+public sealed class CommitRow
+{
+    public CommitRow(CommitInfo commit, bool isCurrent)
+    {
+        Commit = commit;
+        IsCurrent = isCurrent;
+    }
+
+    public CommitInfo Commit { get; }
+    public bool IsCurrent { get; }
+
+    // 用 Visibility 而不是再写 IValueConverter：只有两态，属性一眼能看懂
+    public Visibility CurrentVisibility => IsCurrent ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility SwitchVisibility => IsCurrent ? Visibility.Collapsed : Visibility.Visible;
+
+    // 透传字段：DataTemplate 里的绑定跟以前一样，不用改成 Commit.Title 这种长路径
+    public string Sha => Commit.Sha;
+    public string ShortSha => Commit.ShortSha;
+    public string Title => Commit.Title;
+    public string Author => Commit.Author;
+    public string DateText => Commit.DateText;
+    public string RelativeText => Commit.RelativeText;
+}
+
+/// <summary>
 /// 提交记录弹窗的数据。两个视图都不截断：
 /// ContextCommits = 本次更新带来的全部提交，AllCommitList = 仓库完整提交历史。
 /// 有更新时弹窗提供切换按钮，否则只显示完整历史。
+/// 回退态下额外带上 CurrentSha / RollbackNote：前者标出「我现在停在哪条」，
+/// 后者在标题下方交代「已回退、落后多少个提交」，否则用户会把旧版本误当成最新。
 /// </summary>
 public sealed class CommitListPayload : ObservableObject
 {
-    private List<CommitInfo> _commits = [];
+    private List<CommitRow> _commits = [];
     private string _subtitle = "";
 
     /// <summary>当前显示的列表；整体替换时同时通知 Count / IsEmpty，避免多段绑定路径不刷新。</summary>
-    public List<CommitInfo> Commits
+    public List<CommitRow> Commits
     {
         get => _commits;
         private set
@@ -46,20 +77,32 @@ public sealed class CommitListPayload : ObservableObject
     public string AllSubtitle { get; init; } = "";
     public bool ShowScopeSwitch { get; init; }
 
+    /// <summary>当前 HEAD；与列表里的某条对上时，那一条显示 Current 徽标并收起切换按钮。</summary>
+    public string? CurrentSha { get; init; }
+
+    /// <summary>回退态说明（空串 = 正常态）。</summary>
+    public string RollbackNote { get; init; } = "";
+
+    public bool HasRollbackNote => RollbackNote.Length > 0;
+
     public string ContextTabText => $"This update ({ContextCommits.Count})";
     public string AllTabText => $"Full history ({AllCommitList.Count})";
 
     public void ShowContext()
     {
-        Commits = ContextCommits;
+        Commits = BuildRows(ContextCommits);
         Subtitle = ContextSubtitle;
     }
 
     public void ShowAll()
     {
-        Commits = AllCommitList;
+        Commits = BuildRows(AllCommitList);
         Subtitle = AllSubtitle;
     }
+
+    private List<CommitRow> BuildRows(List<CommitInfo> source)
+        => source.Select(c => new CommitRow(c,
+            CurrentSha is not null && string.Equals(c.Sha, CurrentSha, StringComparison.OrdinalIgnoreCase))).ToList();
 }
 
 public enum ServerState
@@ -103,6 +146,9 @@ public sealed class MainViewModel : ObservableObject
     private MavenInfo? _maven;
     private CommitInfo? _remoteHead;
     private List<CommitInfo> _pendingCommits = [];
+
+    // 源码当前停在哪：回退态（detached HEAD）下界面全靠它派生，见 RefreshSourceUi
+    private CheckoutState _checkout = new(false, null, "", null, 0);
     private CancellationTokenSource? _opCts;
 
     // 启动器自更新
@@ -157,7 +203,8 @@ public sealed class MainViewModel : ObservableObject
         _client.Exited += code => Application.Current?.Dispatcher.BeginInvoke(() => OnClientExited(code));
 
         CheckUpdateCommand = new AsyncRelayCommand(() => CheckUpdatesAsync(silent: false), () => !IsBusy && !IsChecking);
-        UpdateSourceCommand = new AsyncRelayCommand(UpdateSourceAsync, () => CanDownload);
+        // 同一颗按钮：正常态 = clone / pull；回退态 = 回到最新（见 SourceActionAsync）
+        UpdateSourceCommand = new AsyncRelayCommand(SourceActionAsync, () => CanDownload);
         ShowCommitsCommand = new AsyncRelayCommand(ShowCommitsAsync, () => !IsBusy);
         InstallJdkCommand = new AsyncRelayCommand(() => InstallJdkAsync(force: true), () => !IsBusy && !IsServerRunning);
         InstallMavenCommand = new AsyncRelayCommand(InstallMavenAsync, () => !IsBusy && !IsServerRunning);
@@ -292,6 +339,7 @@ public sealed class MainViewModel : ObservableObject
             OnPropertyChanged(nameof(SourceBadgeBg));
             OnPropertyChanged(nameof(SourceBadgeFg));
             OnPropertyChanged(nameof(UpdateButtonText));
+            OnPropertyChanged(nameof(SourceActionAccent));
             CommandManager.InvalidateRequerySuggested();
         }
     }
@@ -307,9 +355,49 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
+    // ── 回退态 ──────────────────────────────────────────────────────────
+    /// <summary>
+    /// 源码停在某个历史提交上（detached HEAD）。判定来源是仓库本身而不是 state.json：
+    /// 用户自己用 git 切走 / 切回，界面下一次刷新就会跟上，不会出现「界面说回退了、其实已经回来」。
+    /// </summary>
+    public bool IsRolledBack => _checkout.IsRolledBack;
+
+    public Visibility RollbackNoticeVisibility => IsRolledBack ? Visibility.Visible : Visibility.Collapsed;
+
+    /// <summary>提示条主行：落后多少个提交（落后 0 说明 HEAD 不在分支历史上，措辞换成「not on main」）。</summary>
+    public string RollbackNoticeTitle
+    {
+        get
+        {
+            if (!_checkout.IsRolledBack) return "";
+            return _checkout.Behind > 0
+                ? $"Rolled back · {_checkout.Behind} commits behind {_checkout.Branch}"
+                : $"Rolled back · not on {_checkout.Branch}";
+        }
+    }
+
+    /// <summary>
+    /// 提示条副行：最新到哪、以及「回退不是一次性的」——下次启动会从这份源码重新编译。
+    /// 这两点正是回退态最容易误解的地方（以为在跑新版 / 以为回退只是做样子）。
+    /// </summary>
+    public string RollbackNoticeDetail
+    {
+        get
+        {
+            if (!_checkout.IsRolledBack) return "";
+            var tip = _checkout.BranchTip;
+            var latest = tip is null
+                ? $"latest {_checkout.Branch} is unknown"
+                : $"Latest is #{tip.ShortSha} ({tip.DateText})";
+            return $"{latest}. The server is recompiled from this commit on the next start.";
+        }
+    }
+
+    // 回退态压过「有新提交」：徽标先说「你在旧版本上」，新提交数交给提示条去讲
     public Brush SourceBadgeBg => !GitSource.Exists
         ? Ui.Brush("#F3F4F6")
         : IsChecking ? Ui.Brush("#E0F2FE")
+        : IsRolledBack ? Ui.Brush("#FEF3C7")
         : _checkFailed || !_hasChecked ? Ui.Brush("#F3F4F6")
         : HasUpdate ? Ui.Brush("#FEF3C7")
         : Ui.Brush("#DCFCE7");
@@ -317,11 +405,18 @@ public sealed class MainViewModel : ObservableObject
     public Brush SourceBadgeFg => !GitSource.Exists
         ? Ui.Brush("#6B7280")
         : IsChecking ? Ui.Brush("#0369A1")
+        : IsRolledBack ? Ui.Brush("#92400E")
         : _checkFailed || !_hasChecked ? Ui.Brush("#6B7280")
         : HasUpdate ? Ui.Brush("#92400E")
         : Ui.Brush("#15803D");
 
-    public string UpdateButtonText => !GitSource.Exists ? "Clone Source" : HasUpdate ? "Pull Update" : "Re-sync";
+    public string UpdateButtonText => !GitSource.Exists ? "Clone Source"
+        : IsRolledBack ? "Return to latest"
+        : HasUpdate ? "Pull Update"
+        : "Re-sync";
+
+    /// <summary>这颗按钮什么时候用主色：有更新、或处于回退态（此时它就是「回到最新」）。</summary>
+    public bool SourceActionAccent => HasUpdate || IsRolledBack;
 
     public string JdkText { get => _jdkText; private set => SetProperty(ref _jdkText, value); }
     public string JdkBadgeText { get => _jdkBadgeText; private set => SetProperty(ref _jdkBadgeText, value); }
@@ -1069,6 +1164,13 @@ public sealed class MainViewModel : ObservableObject
             : $"Remote {head.ShortSha} (not cloned yet)";
     }
 
+    /// <summary>
+    /// 源码卡片底部那颗按钮的总入口。回退态下它就是「回到最新」：checkout 回分支并对齐到
+    /// 已知 tip，不走网络（断网时也能退出回退态），随后再静默 check 一次远端补上最新判断。
+    /// 正常态保持原来的 clone / pull 语义。
+    /// </summary>
+    private Task SourceActionAsync() => IsRolledBack ? ReturnToLatestAsync() : UpdateSourceAsync();
+
     private async Task UpdateSourceAsync()
     {
         // 源码目录归启动器管理，本地手改的东西同步时会被覆盖，先问一句
@@ -1118,6 +1220,107 @@ public sealed class MainViewModel : ObservableObject
             _log.Warn("GIT", "Local commits are not in the remote history; force-aligned to the remote branch (local changes discarded)");
     }
 
+    // ── 回退 / 回到最新 ─────────────────────────────────────────────────
+
+    /// <summary>
+    /// 把源码切到列表里选中的那个提交（detached HEAD）。由提交记录弹窗点「Check out」触发。
+    /// 目标可能比当前版本旧（回退）也可能新（「本次更新」里还没拉下来的提交），
+    /// 动作是同一个、措辞也统一成 "switch"，只有成功后界面才按实际位置说 "Rolled back"。
+    ///
+    /// 三个前置条件都要交代清楚，否则用户会踩到「源码被占着」或「手改的东西没了」：
+    ///   1) 服务在跑 —— 切换后必然要重编译（编译会清空 target\classes），先停下来；
+    ///   2) 工作区有未提交改动 —— 强制 checkout 会丢弃，跟「更新源码」同一套确认；
+    ///   3) 提交对象可能已经不在了（远端 force push）—— 由 GitSource 抛人话错误。
+    /// 切换**不影响**启动器自身，也不改分支指针，所以随时能一键回到最新。
+    /// </summary>
+    public async Task RollbackAsync(CommitInfo commit)
+    {
+        if (IsBusy || !AppPaths.SourceExists) return;
+
+        if (IsServerRunning)
+        {
+            var stop = MessageBox.Show(
+                $"Switching the source to {commit.ShortSha} recompiles the server from it, and that cannot happen while it is running.\n" +
+                "Stop the server and continue?",
+                "Switch Source", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (stop != MessageBoxResult.Yes) return;
+
+            await StopServerAsync();
+        }
+
+        if (await Task.Run(GitSource.HasLocalChanges))
+        {
+            var discard = MessageBox.Show(
+                "The local source has uncommitted changes. Switching discards them " +
+                "(equivalent to git checkout --force).\nContinue?",
+                "Switch Source", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            if (discard != MessageBoxResult.Yes) return;
+        }
+
+        var ok = false;
+        await RunOperationAsync($"Switching source to {commit.ShortSha}", async ct =>
+        {
+            await GitSource.CheckoutCommitAsync(_config, commit.Sha, CreateProgress(), ct);
+
+            ApplyInstalled(GitSource.TryReadHead());
+            _pendingCommits = [];
+            HasUpdate = false;
+            UpdateCount = 0;
+            RefreshSourceUi();
+            RefreshClientUi();
+
+            _log.Warn("GIT",
+                $"Source switched to {commit.ShortSha} \"{commit.Title}\" " +
+                $"({DescribeRollbackPosition()}); the branch pointer is untouched");
+            // 切换后必须重编译：build-stamp 里的 sha 和当前 HEAD 对不上，下次启动会自己编。
+            // 这里先说出来，免得用户看到启动时突然编译十几秒以为出了问题。
+            _log.Info("BUILD", "The server will be recompiled from this commit on the next start");
+            if (GitSource.SubmoduleOutdated())
+                _log.Info("CLIENT",
+                    "Client resources are pinned by the source commit; click \"Update\" on the client card to rebuild them for this version");
+
+            StatusText = $"Source at {commit.ShortSha}";
+            ok = true;
+        }, silent: false);
+
+        // 切换后「落后多少 / 远端在哪」也变了，静默对一次账（失败不打扰用户）
+        if (ok) _ = CheckUpdatesAsync(silent: true);
+    }
+
+    /// <summary>
+    /// 回到分支最新已知提交。不联网，随后静默 check 一次远端；这也是回退态下
+    /// 源码卡片底部那颗按钮（文案变成 Return to latest）实际执行的操作。
+    /// </summary>
+    private async Task ReturnToLatestAsync()
+    {
+        var ok = false;
+        await RunOperationAsync("Returning to the latest source", async ct =>
+        {
+            var tip = await GitSource.ReturnToLatestAsync(_config, CreateProgress(), ct);
+
+            ApplyInstalled(tip);
+            _remoteHead = tip;
+            RemoteLine = $"Remote {tip.ShortSha} · {tip.Title} · {tip.RelativeText}";
+
+            _pendingCommits = [];
+            HasUpdate = false;
+            UpdateCount = 0;
+            RefreshSourceUi();
+            RefreshClientUi();
+
+            _log.Success("GIT",
+                $"Back on {_config.Branch} at {tip.ShortSha}; the server is recompiled on the next start");
+            StatusText = $"Back on {_config.Branch} ({tip.ShortSha})";
+            ok = true;
+        }, silent: false);
+
+        if (ok) _ = CheckUpdatesAsync(silent: true);
+    }
+
+    private string DescribeRollbackPosition() => _checkout.Behind > 0
+        ? $"{_checkout.Behind} commits behind {_checkout.Branch}"
+        : $"not on {_checkout.Branch}";
+
     private void ApplyInstalled(CommitInfo? head)
     {
         if (head is null) return;
@@ -1147,6 +1350,9 @@ public sealed class MainViewModel : ObservableObject
         {
             // 完整历史从本地对象库遍历（优先远端跟踪引用），不截断、不联网。
             var all = await Task.Run(() => GitSource.AllCommits(_config));
+            var head = await Task.Run(GitSource.TryReadHead);
+            // 弹窗里的「Current 徽标 / 回退阶段」都以仓库实时状态为准，不依赖上次刷新的缓存
+            _checkout = GitSource.ReadCheckout(_config);
             var pending = _pendingCommits.Count;
             var hasUpdates = pending > 0;
 
@@ -1170,6 +1376,13 @@ public sealed class MainViewModel : ObservableObject
                 AllSubtitle = allSubtitle,
                 // 没有待更新提交（或还没克隆）时，两个视图一样，不必显示切换按钮
                 ShowScopeSwitch = hasUpdates && all.Count > 0,
+                CurrentSha = head?.Sha,
+                // 回退态在弹窗里也必须说清楚：否则「Check out」做的是相对哪条的动作、列表里
+                // 哪条是当前版本，全靠猜。正常态是一串空文本，标题下面不会多出一块。
+                RollbackNote = IsRolledBack && head is not null
+                    ? $"Rolled back to {head.ShortSha} · {DescribeRollbackPosition()} · " +
+                      $"the newest commit can be picked again from the Source card"
+                    : "",
             });
         }
         catch (Exception ex)
@@ -1556,6 +1769,10 @@ public sealed class MainViewModel : ObservableObject
 
     private void RefreshSourceUi()
     {
+        // 每次刷新都重新读一遍 checkout 状态：回退态来自仓库本身（detached HEAD），
+        // 这样外部 git 操作、后台静默 check 之后界面不会停在旧结论上。
+        _checkout = GitSource.ReadCheckout(_config);
+
         if (!GitSource.Exists)
         {
             SourceTitle = "Source not cloned";
@@ -1569,8 +1786,10 @@ public sealed class MainViewModel : ObservableObject
                 ? AppPaths.SourceDir
                 : _state.InstalledMessage!;
 
+            // 回退态优先：哪怕同时「落后 N 个提交」，徽标先说「你在旧版本上」
             SourceBadgeText = IsChecking
                 ? "Checking…"
+                : IsRolledBack ? "Rolled back"
                 : _checkFailed ? "Check failed"
                 : !_hasChecked ? "Not checked"
                 : HasUpdate
@@ -1578,15 +1797,22 @@ public sealed class MainViewModel : ObservableObject
                     : "Up to date";
         }
 
+        OnPropertyChanged(nameof(IsRolledBack));
+        OnPropertyChanged(nameof(RollbackNoticeVisibility));
+        OnPropertyChanged(nameof(RollbackNoticeTitle));
+        OnPropertyChanged(nameof(RollbackNoticeDetail));
         OnPropertyChanged(nameof(SourceBadgeBg));
         OnPropertyChanged(nameof(SourceBadgeFg));
         OnPropertyChanged(nameof(UpdateButtonText));
+        OnPropertyChanged(nameof(SourceActionAccent));
         CommandManager.InvalidateRequerySuggested();
     }
 
     /// <summary>
-    /// 源码卡片标题：日期时间 + 短 sha，例如「已安装 2026-11-15 22:19 · 2084401」。
+    /// 源码卡片标题：日期时间 + 短 sha，例如「Installed 2026-11-15 22:19  #2084401」。
     /// 光看 hash 认不出新旧，带上时间才能一眼判断装的是哪个版本。
+    /// 回退态把动词换成「Rolled back」——同一句话在这里是"当前生效的版本"的唯一总结，
+    /// 用 Installed 会让人误以为这就是最新的。
     /// 时间取提交时间（installedCommitDate）；老 state.json 没这字段时退回安装时刻（installedAt），
     /// 两者都没有就只显示 hash。
     /// </summary>
@@ -1595,10 +1821,11 @@ public sealed class MainViewModel : ObservableObject
         var sha = _state.InstalledShortSha;
         if (string.IsNullOrEmpty(sha)) return "Cloned (version unknown)";
 
+        var verb = IsRolledBack ? "Rolled back" : "Installed";
         var stamp = ParseStamp(_state.InstalledCommitDate) ?? ParseStamp(_state.InstalledAt);
         return stamp is null
-            ? $"Installed {sha}"
-            : $"Installed {stamp.Value.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)}  #{sha}";
+            ? $"{verb} {sha}"
+            : $"{verb} {stamp.Value.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)}  #{sha}";
     }
 
     /// <summary>解析 state.json 里的 ISO 时间串（带偏移），转成本地时区；解析失败返回 null。</summary>

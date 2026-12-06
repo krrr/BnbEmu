@@ -101,7 +101,13 @@ public partial class MainWindow : Window
     private void ShowCommits(CommitListPayload payload)
     {
         var window = new CommitWindow(payload) { Owner = this };
-        window.ShowDialog();
+
+        // 弹窗只负责「确认切到哪一条」；真正的 checkout 回到主窗口执行，
+        // 这样进度条、日志、以及「服务在跑 / 工作区有改动」的追问都留在用户看得见的地方。
+        if (window.ShowDialog() == true && window.SwitchTarget is { } target)
+        {
+            _ = _vm.RollbackAsync(target);
+        }
     }
 
     private void ShowSettings()

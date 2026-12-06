@@ -44,6 +44,20 @@ public sealed class SourceStatus
     public bool HasUpdate => RepoExists && !UpToDate;
 }
 
+/// <summary>
+/// 源码目录当前停在哪儿：是否处于回退态（detached HEAD）、HEAD 是哪个提交、
+/// 分支最新提交是哪个、以及落后多少个提交。
+///
+/// 回退刻意不走「把分支指针往回掰」（git reset --hard 到旧提交），而是 checkout 到
+/// 该提交的 detached HEAD：分支指针原地不动，所以「回到最新」只是一次 checkout，
+/// 不需要重新联网、也不会让本地的 main 从此变成一条落后的分支。
+/// 状态全部从仓库本身读，不落 state.json —— 用户在外部用 git 切走，界面会跟着变。
+/// </summary>
+public readonly record struct CheckoutState(bool Detached, CommitInfo? Head, string Branch, CommitInfo? BranchTip, int Behind)
+{
+    public bool IsRolledBack => Detached && Head is not null;
+}
+
 /// <summary>一次 clone / pull 的结果。</summary>
 public sealed class SyncResult
 {
@@ -471,6 +485,153 @@ public static class GitSource
         };
     }
 
+    // ── 回退到历史版本 / 回到最新 ───────────────────────────────────────
+
+    /// <summary>
+    /// 当前 checkout 状态。全程只读本地仓库、不联网：界面上的「回退态 / 落后几个提交」
+    /// 都从这里派生，所以外部用 git 切走、或别处 pull 过，界面下一次刷新就会跟上。
+    /// </summary>
+    public static CheckoutState ReadCheckout(AppConfig cfg)
+    {
+        if (!Exists) return new CheckoutState(false, null, cfg.Branch, null, 0);
+
+        try
+        {
+            using var repo = new Repository(AppPaths.SourceDir);
+            var head = repo.Head.Tip;
+            var tip = RemoteTip(repo, cfg.Branch) ?? repo.Branches[cfg.Branch]?.Tip;
+
+            var behind = 0;
+            if (head is not null && tip is not null && tip.Sha != head.Sha)
+            {
+                // 只数「分支最新有、HEAD 没有」的提交；HEAD 领先远端时结果为 0，不会算成负数
+                behind = repo.Commits.QueryBy(new CommitFilter
+                {
+                    IncludeReachableFrom = tip,
+                    ExcludeReachableFrom = head,
+                }).Count();
+            }
+
+            return new CheckoutState(repo.Info.IsHeadDetached,
+                head is null ? null : ToCommit(head),
+                cfg.Branch,
+                tip is null ? null : ToCommit(tip),
+                behind);
+        }
+        catch
+        {
+            // 仓库读不了就当作「没回退」，界面上的其他路径（clone / 修复）会接手
+            return new CheckoutState(false, null, cfg.Branch, null, 0);
+        }
+    }
+
+    /// <summary>把源码切到指定提交（detached HEAD）。本地未提交改动会被丢弃。</summary>
+    public static Task CheckoutCommitAsync(AppConfig cfg, string sha, IProgress<SetupProgress>? progress,
+        CancellationToken ct = default)
+        => Task.Run(() => CheckoutCommit(cfg, sha, progress, ct), ct);
+
+    private static void CheckoutCommit(AppConfig cfg, string sha, IProgress<SetupProgress>? progress, CancellationToken ct)
+    {
+        Initialize();
+        ThrowIfInitFailed();
+
+        if (!Exists)
+            throw new InvalidOperationException("The source has not been cloned yet, so there is no history to roll back to.");
+
+        using var repo = new Repository(AppPaths.SourceDir);
+
+        // 提交对象必须本地就有：历史列表本来就是从本地对象库遍历出来的，
+        // 找不到只可能是远端 force push 把对象清掉了 —— 那就先 check 一次更新。
+        var target = repo.Lookup<Commit>(sha)
+                     ?? throw new InvalidOperationException(
+                         $"Commit {ShortSha(sha)} is no longer in the local repository. Check for updates and try again.");
+
+        progress?.Report(new SetupProgress($"Switching source to {Short(target)}", 10));
+        ct.ThrowIfCancellationRequested();
+
+        try
+        {
+            Commands.Checkout(repo, target, new CheckoutOptions
+            {
+                // 强制：回退语义就是「工作区按这个提交重建」，本地手改的东西不保留
+                CheckoutModifiers = CheckoutModifiers.Force,
+                OnCheckoutProgress = (_, done, total) =>
+                {
+                    if (total <= 0) return;
+                    progress?.Report(new SetupProgress(
+                        $"Switching source to {Short(target)} ({done}/{total})", done * 100.0 / total));
+                },
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or LibGit2SharpException)
+        {
+            throw new InvalidOperationException(
+                $"Failed to switch the source to {Short(target)}; the folder may be locked by the running server. " +
+                "Stop the server and try again. (" + ex.Message + ")", ex);
+        }
+
+        progress?.Report(new SetupProgress($"Source at {Short(target)} (rolled back)", 100));
+    }
+
+    /// <summary>
+    /// 回到分支最新提交（本地已 fetch 到的那个 tip）。不联网：断网时也要能把用户从回退态拉回来，
+    /// 联网检查交给调用方随后按需触发。
+    /// </summary>
+    public static Task<CommitInfo> ReturnToLatestAsync(AppConfig cfg, IProgress<SetupProgress>? progress,
+        CancellationToken ct = default)
+        => Task.Run(() => ReturnToLatest(cfg, progress, ct), ct);
+
+    private static CommitInfo ReturnToLatest(AppConfig cfg, IProgress<SetupProgress>? progress, CancellationToken ct)
+    {
+        Initialize();
+        ThrowIfInitFailed();
+
+        if (!Exists) throw new InvalidOperationException("The source has not been cloned yet, so there is nothing to return to.");
+
+        using var repo = new Repository(AppPaths.SourceDir);
+        var tip = RemoteTip(repo, cfg.Branch) ?? repo.Branches[cfg.Branch]?.Tip
+                  ?? throw new InvalidOperationException(ExplainMissingBranch(cfg));
+
+        progress?.Report(new SetupProgress($"Switching back to {cfg.Branch} ({Short(tip)})", 40));
+        ct.ThrowIfCancellationRequested();
+
+        var branch = repo.Branches[cfg.Branch];
+        if (branch is null)
+        {
+            branch = repo.CreateBranch(cfg.Branch, tip);
+            repo.Branches.Update(branch,
+                b => b.Remote = RemoteName,
+                b => b.UpstreamBranch = $"refs/heads/{cfg.Branch}");
+        }
+
+        try
+        {
+            Commands.Checkout(repo, branch, new CheckoutOptions
+            {
+                CheckoutModifiers = CheckoutModifiers.Force,
+            });
+
+            // 回退期间分支指针没动过，但它可能本来就落后于远端 tip（上次 pull 之后作者又推了新的），
+            // 这里再硬对齐一次：等价于 git checkout <branch> && git reset --hard <tip>
+            if (!string.Equals(repo.Head.Tip?.Sha, tip.Sha, StringComparison.OrdinalIgnoreCase))
+            {
+                repo.Reset(ResetMode.Hard, tip, new CheckoutOptions
+                {
+                    CheckoutModifiers = CheckoutModifiers.Force,
+                });
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or LibGit2SharpException)
+        {
+            throw new InvalidOperationException(
+                "Failed to switch the source back to " + cfg.Branch +
+                "; the folder may be locked by the running server. Stop the server and try again. (" + ex.Message + ")", ex);
+        }
+
+        progress?.Report(new SetupProgress($"Back on {cfg.Branch} ({Short(tip)})", 100));
+        return ToCommit(tip);
+    }
+
     // ── 子模块（客户端资源） ────────────────────────────────────────────
 
     /// <summary>
@@ -814,6 +975,8 @@ public static class GitSource
             commit.Author?.When);
 
     private static string Short(Commit commit) => commit.Sha.Length > 7 ? commit.Sha[..7] : commit.Sha;
+
+    private static string ShortSha(string sha) => sha.Length > 7 ? sha[..7] : sha;
 
     private static void ThrowIfInitFailed()
     {

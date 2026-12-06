@@ -214,14 +214,31 @@
                                    ToolTip="{Binding RemoteLine}" />
                     </StackPanel>
 
+                    <!-- 回退态说明条：只在源码停在历史提交上时出现。
+                         刻意把按钮留给底部那颗（文案此时已变成 Return to latest），同一张卡片里
+                         不放两个同义按钮；这里只回答「我现在在哪、最新在哪、会有什么后果」。
+                         色板与顶部启动器更新横幅同一套（FFFBEB/F0D9A4/92400E），读作「需要注意」。
+                         位置在这个弹性空行里：正常态它是 0 高度，布局一点不变。 -->
+                    <Border Grid.Row="2" VerticalAlignment="Top" Margin="0,12,0,0" CornerRadius="8"
+                            Padding="10,7" Background="#FFFBEB" BorderBrush="#F0D9A4" BorderThickness="1"
+                            Visibility="{Binding RollbackNoticeVisibility}">
+                        <StackPanel>
+                            <TextBlock Text="{Binding RollbackNoticeTitle}" FontSize="12" FontWeight="SemiBold"
+                                       Foreground="#92400E" TextWrapping="Wrap" />
+                            <TextBlock Text="{Binding RollbackNoticeDetail}" FontSize="11.5" Foreground="#A16207"
+                                       TextWrapping="Wrap" Margin="0,3,0,0" />
+                        </StackPanel>
+                    </Border>
+
                     <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,14,0,0">
                         <Button Command="{Binding UpdateSourceCommand}" MinWidth="104">
                             <Button.Style>
                                 <Style TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
                                     <Style.Triggers>
                                         <!-- 有更新时这颗按钮就变成主按钮：面、描边、模板一起换，
-                                             少换一样都会和旁边真正的 PrimaryButton 差一档（明暗/顶边亮光/落影各缺一点）。 -->
-                                        <DataTrigger Binding="{Binding HasUpdate}" Value="True">
+                                             少换一样都会和旁边真正的 PrimaryButton 差一档（明暗/顶边亮光/落影各缺一点）。
+                                             回退态同样点亮：那时它承担的是「回到最新」，是这张卡片上唯一该做的事。 -->
+                                        <DataTrigger Binding="{Binding SourceActionAccent}" Value="True">
                                             <Setter Property="Background" Value="{StaticResource AccentBrush}" />
                                             <Setter Property="BorderBrush" Value="{StaticResource AccentDarkBrush}" />
                                             <Setter Property="Template" Value="{StaticResource PrimaryButtonTemplate}" />
