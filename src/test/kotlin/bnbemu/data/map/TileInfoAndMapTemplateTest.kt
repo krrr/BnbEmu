@@ -41,6 +41,28 @@ class TileInfoAndMapTemplateTest {
     }
 
     @Test
+    fun `barbed wire tiles block walking but not flame`() {
+        // kind=3 且 Data[1] 四向进入位全 0：铁丝网/实心建筑变体
+        assertEquals(TileKind.BARBED_WIRE, TileInfoCatalog.ofName("Tile16_Passble/Line03")?.kind, "军营铁丝网应为实体阻挡")
+        assertEquals(TileKind.BARBED_WIRE, TileInfoCatalog.ofName("Tile62_Passable/PoliceLine01")?.kind, "PoliceLine 应为实体阻挡")
+        // 对照：草丛/帐篷仍可穿行
+        assertEquals(TileKind.PASSABLE_HIDE, TileInfoCatalog.ofName("Tile16_Passble/Herb01")?.kind)
+        assertEquals(TileKind.PASSABLE_HIDE, TileInfoCatalog.ofName("Tile16_Passble/ArmyTent01")?.kind)
+
+        for (name in listOf("Camp07", "RetroCampN04")) {
+            val tpl = MapCatalog.byName.getValue(name)
+            val wireCells = tpl.initialTiles.indices.filter { tpl.initialTiles[it].kind == TileKind.BARBED_WIRE }
+            assertTrue(wireCells.isNotEmpty(), "$name 应包含铁丝网")
+            for (idx in wireCells) {
+                val row = idx / tpl.width
+                val col = idx % tpl.width
+                assertTrue(tpl.isInitiallyBlocked(row, col), "$name ($row,$col) 铁丝网必须挡人")
+                assertFalse(tpl.initialTileAt(row, col).blocksFlame, "$name ($row,$col) 铁丝网不得挡水柱")
+            }
+        }
+    }
+
+    @Test
     fun `multi-cell static buildings expand upward and rightward from bottom-left anchor`() {
         // Aqua01 (row=0, col=0) 放有 Tile30_Static/Rock07 (w=2, h=1)，右侧 (0,1) 在 .bin 中为 -1
         val aqua = MapCatalog.byName["Aqua01"]

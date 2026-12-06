@@ -57,12 +57,12 @@ data class RewardWeights(
  * 零堆分配 RL 特征编码器：直接向调用方预分配的 `FloatArray` 写入空间网格张量与标量状态向量。
  *
  * - 空间张量布局：`CHW`（`[SPATIAL_CHANNELS, boardRows, boardCols]`）：
- *   `0=WALL, 1=BOX, 2=MOVABLE_BOX, 3=PASSABLE_HIDE, 4=BOMB, 5=DANGER_URGENCY, 6=ACTIVE_FLAME, 7=ITEM, 8=SELF, 9=ALLY, 10=ENEMY, 11=TRAPPED`
+ *   `0=WALL, 1=BOX, 2=MOVABLE_BOX, 3=PASSABLE_HIDE, 4=BOMB, 5=DANGER_URGENCY, 6=ACTIVE_FLAME, 7=ITEM, 8=SELF, 9=ALLY, 10=ENEMY, 11=TRAPPED, 12=BARBED_WIRE`
  * - 标量向量布局（长度 [SCALAR_DIM] = 12）：
  *   `[posXNorm, posYNorm, bombCapNorm, activeBombsNorm, freeBombsNorm, powerNorm, speedNorm, isAlive, isTrapped, elapsedNorm, aliveAlliesNorm, aliveEnemiesNorm]`
  */
 object BattleFeatureEncoder {
-    const val SPATIAL_CHANNELS = 12
+    const val SPATIAL_CHANNELS = 13
     const val SCALAR_DIM = 12
 
     fun spatialSize(rows: Int, cols: Int): Int = SPATIAL_CHANNELS * rows * cols
@@ -92,6 +92,7 @@ object BattleFeatureEncoder {
                     TileKind.BOX -> out[offset + 1 * plane + cell] = 1f
                     TileKind.MOVABLE_BOX -> out[offset + 2 * plane + cell] = 1f
                     TileKind.PASSABLE_HIDE -> out[offset + 3 * plane + cell] = 1f
+                    TileKind.BARBED_WIRE -> out[offset + 12 * plane + cell] = 1f
                     TileKind.EMPTY -> Unit
                 }
                 if (view.hasBombAt(r, c)) {

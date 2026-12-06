@@ -249,7 +249,8 @@ data class MapTemplate(
                         }
                         // 结合 ObjectTable + TileInfoList 解析精细地形：
                         // - type=1 多格静态建筑锚点在左下角 (row, col)，向 [row-(h-1)..row] × [col..col+w-1] 展开；
-                        // - type=3 可穿行躲藏块 (Herb00 / Tent / IceHouse 等) 标记为 PASSABLE_HIDE，可正常穿行。
+                        // - type=3 且四向进入位全 0 的实心变体（铁丝网）判为 BARBED_WIRE（挡人不挡火）；
+                        //   其余 type=3（Herb / Tent / IceHouse 等）标记为 PASSABLE_HIDE，可正常穿行。
                         for (row in 0 until safeHeight) {
                             for (col in 0 until safeWidth) {
                                 val blockTileId = rawBlockIds[row * safeWidth + col]

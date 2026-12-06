@@ -718,7 +718,7 @@ class BasicBotBrain(
                 val nc = c + BotSpaceTimeGrid.DIR_DC[d]
                 if (nr !in 0 until rows || nc !in 0 until cols) continue
                 val v = nr * cols + nc
-                if (g.terrain[v] != BotSpaceTimeGrid.TERRAIN_WALL && cand < walkCost[v]) {
+                if (!BotSpaceTimeGrid.blocksMove(g.terrain[v]) && cand < walkCost[v]) {
                     walkCost[v] = cand
                 }
             }
@@ -751,7 +751,7 @@ class BasicBotBrain(
                 val nCell = nr * cols + nc
                 if (safeDist[nCell] != INF_DIST) continue
                 if (g.terrain[nCell] != BotSpaceTimeGrid.TERRAIN_EMPTY && !canPassBox) continue
-                if (g.terrain[nCell] == BotSpaceTimeGrid.TERRAIN_WALL) continue
+                if (BotSpaceTimeGrid.blocksMove(g.terrain[nCell])) continue
                 if (g.bombAtCell[nCell] >= 0) continue
                 safeDist[nCell] = nd
                 bfsQueue[tail++] = nCell

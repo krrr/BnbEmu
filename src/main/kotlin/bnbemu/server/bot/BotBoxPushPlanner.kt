@@ -698,7 +698,7 @@ internal class BotBoxPushPlanner {
                 val nc = c + BotSpaceTimeGrid.DIR_DC[d]
                 if (nr !in 0 until rows || nc !in 0 until cols) continue
                 val v = nr * cols + nc
-                if (g.terrain[v] != BotSpaceTimeGrid.TERRAIN_WALL && cand < simWalkCost[v]) {
+                if (!BotSpaceTimeGrid.blocksMove(g.terrain[v]) && cand < simWalkCost[v]) {
                     simWalkCost[v] = cand
                 }
             }

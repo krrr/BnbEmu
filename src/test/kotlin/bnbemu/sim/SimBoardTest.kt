@@ -28,6 +28,24 @@ class SimBoardTest {
     }
 
     @Test
+    fun `barbed wire blocks walking but lets flame through and cannot be destroyed`() {
+        val board = buildBoard { g ->
+            g[3 * 7 + 4] = InitialCellTile(TileKind.BARBED_WIRE, blockTileId = 2240)
+        }
+
+        assertFalse(board.isWalkable(3, 4))
+
+        // 水柱从 (3,3) 打向右侧：必须穿过铁丝网并继续命中 (3,5)
+        val cells = board.computeFlameCells(centerRow = 3, centerCol = 3, power = 3).toSet()
+        assertTrue(board.cellIndex(3, 4) in cells, "铁丝网格本身应被水柱覆盖")
+        assertTrue(board.cellIndex(3, 5) in cells, "水柱应穿过铁丝网继续外扩")
+
+        // 引爆后仍保持原地形（不可破坏）
+        board.explodeAt(centerRow = 3, centerCol = 3, power = 3, nowMs = 1_000L)
+        assertEquals(TileKind.BARBED_WIRE, board.tileKindAt(3, 4))
+    }
+
+    @Test
     fun `flame propagation stops at WALL and BOX but passes through PASSABLE_HIDE`() {
         val board = buildBoard { g ->
             g[3 * 7 + 4] = InitialCellTile(TileKind.WALL)          // (3,4) 墙

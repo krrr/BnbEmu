@@ -1,7 +1,6 @@
 package bnbemu.server.bot
 
 import bnbemu.data.TileKind
-import kotlin.math.max
 import kotlin.math.min
 
 /**
@@ -30,7 +29,7 @@ internal class BotSpaceTimeGrid {
     var latestEventMs: Int = 0
         private set
 
-    /** 每格静态地形分类（0=空/草丛, 1=墙, 2=箱子）。 */
+    /** 每格静态地形分类（0=空/草丛, 1=墙, 2=箱子, 3=挡人不挡火的铁丝网）。 */
     var terrain = ByteArray(0)
         private set
 
@@ -130,6 +129,7 @@ internal class BotSpaceTimeGrid {
                 val kind = obs.tileKindAt(r, c)
                 terrain[idx] = when {
                     kind == TileKind.WALL -> TERRAIN_WALL
+                    kind == TileKind.BARBED_WIRE -> TERRAIN_BARBED_WIRE
                     kind.destructible -> TERRAIN_BOX
                     else -> TERRAIN_EMPTY
                 }
@@ -251,6 +251,7 @@ internal class BotSpaceTimeGrid {
                     if (nr !in 0 until rCount || nc !in 0 until cCount) break
                     val ncIdx = nr * cCount + nc
                     val t = terrain[ncIdx]
+                    // 只有墙截断水柱；铁丝网（TERRAIN_BARBED_WIRE）挡人不挡火，射线照常穿过。
                     if (t == TERRAIN_WALL) break
 
                     if (t == TERRAIN_BOX && simBoxHp[ncIdx] > 0) {
@@ -341,7 +342,7 @@ internal class BotSpaceTimeGrid {
     fun isPassableAt(cell: Int, timeMs: Int, canPassBox: Boolean, avoidObstacles: Boolean): Boolean {
         if (cell !in 0 until cellCount) return false
         val t = terrain[cell]
-        if (t == TERRAIN_WALL) return false
+        if (blocksMove(t)) return false
         if (t == TERRAIN_BOX && !canPassBox && boxDestroyMs[cell] >= timeMs) return false
         val bIdx = bombAtCell[cell]
         if (bIdx >= 0 && bombExplodeMs[bIdx] >= timeMs) return false
@@ -475,6 +476,10 @@ internal class BotSpaceTimeGrid {
         const val TERRAIN_EMPTY: Byte = 0
         const val TERRAIN_WALL: Byte = 1
         const val TERRAIN_BOX: Byte = 2
+        const val TERRAIN_BARBED_WIRE: Byte = 3
+
+        /** 该地形是否阻挡角色移动（墙与铁丝网；箱子另按耐久/穿箱能力单独判定）。 */
+        fun blocksMove(t: Byte): Boolean = t == TERRAIN_WALL || t == TERRAIN_BARBED_WIRE
 
         /** 方向顺序与 [BotMoveDirection] 对齐：0=LEFT, 1=UP, 2=RIGHT, 3=DOWN。 */
         val DIR_DR = intArrayOf(0, -1, 0, 1)

@@ -84,6 +84,36 @@ class BotAiComparisonTest {
     }
 
     @Test
+    fun `BotSpaceTimeGrid blocks barbed wire for movement but flame still crosses it`() {
+        val grid = Array(7 * 7) { InitialCellTile.EMPTY }.apply {
+            this[3 * 7 + 4] = InitialCellTile(TileKind.BARBED_WIRE)
+        }
+        val sim = BattleSimulation(width = 7, height = 7, config = SimConfig(bombFuseMs = 2_800L, flameWindowMs = 570L))
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = px(3, 3).first, spawnPosY = px(3, 3).second),
+                SimSlotSpec(slotId = 1, teamId = 1, spawnPosX = px(0, 0).first, spawnPosY = px(0, 0).second),
+            ),
+            startNowMs = 1_000L,
+        )
+        sim.registerBomb(bombId = 1, ownerSlotId = 0, row = 3, col = 3, power = 3, fuseMs = 500L)
+
+        val st = BotSpaceTimeGrid()
+        assertTrue(st.build(sim.observationView(0)))
+
+        val wireCell = st.cellIndex(3, 4)
+        assertEquals(BotSpaceTimeGrid.TERRAIN_BARBED_WIRE, st.terrain[wireCell])
+        assertFalse(st.isPassableAt(wireCell, 0, canPassBox = false, avoidObstacles = false), "铁丝网必须挡人")
+        assertFalse(st.isPassableAt(wireCell, 0, canPassBox = true, avoidObstacles = false), "穿箱载具也不能过铁丝网")
+        // 水柱穿过铁丝网：铁丝网格与 (3,5) 都在 500ms 引爆时被波及
+        assertTrue(st.isUnsafeMsRange(wireCell, 500, 600))
+        assertTrue(st.isUnsafeMsRange(st.cellIndex(3, 5), 500, 600))
+        // 铁丝网格不能放泡
+        assertEquals(0, st.countNewBoxesHitAt(wireCell, 3))
+    }
+
+    @Test
     fun `both Basic and Tactical escape imminent chain bombs without getting trapped`() {
         val brains: List<() -> BotBrain> = listOf({ BasicBotBrain() }, { TacticalBotBrain() })
         for (factory in brains) {

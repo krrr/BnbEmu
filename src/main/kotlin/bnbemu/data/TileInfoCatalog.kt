@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets
  * - [BOX]：可破坏普通方块（不可通行、水柱覆盖该格后截断，支持多击耐久）
  * - [MOVABLE_BOX]：可推可炸方块（不可通行、可随 `op 109` 推动位移）
  * - [PASSABLE_HIDE]：可穿行躲藏块（草丛/帐篷/冰屋等，**可通行**、不阻挡角色移动）
+ * - [BARBED_WIRE]：实体阻挡但**不挡水柱**（坦克营铁丝网）
  */
 enum class TileKind(
     val walkable: Boolean,
@@ -21,6 +22,15 @@ enum class TileKind(
     BOX(walkable = false, destructible = true, blocksFlame = true),
     MOVABLE_BOX(walkable = false, destructible = true, blocksFlame = true),
     PASSABLE_HIDE(walkable = true, destructible = false, blocksFlame = false),
+    /**
+     * `Data[0] == 3` 且 `Data[1]` 四向进入位全为 0：角色四个方向都踏不进去，但水柱可以穿过。
+     *
+     * 客户端依据 `Data[1]` 的 4 个方向字节判定能否进入（`sub_478376`），火焰则只按 `Data[0]` 传播；
+     * 因此 `Line01..04` / `PoliceLine01..04` 这类铁丝网，以及实心 `IceHouse00/02/06/08`、
+     * `Building00/02/06/08`、`Coral` 等「可通行类里的实心变体」都属于这一档。
+     * 新增值必须放在枚举末尾，避免改变已有 ordinal（`SimBoard` 用它存扁平数组）。
+     */
+    BARBED_WIRE(walkable = false, destructible = false, blocksFlame = false),
 }
 
 /**
@@ -97,7 +107,9 @@ object TileInfoCatalog {
                 3 -> TileInfoSpec(
                     name = name,
                     rawType = 3,
-                    kind = TileKind.PASSABLE_HIDE,
+                    // Data[1] 的低 4 字节是「从四个方向能否踏入」的位（客户端 sub_478376 读取）：
+                    // 全 0 = 四面都进不去（铁丝网 / 实心建筑变体），否则可穿行（草丛/帐篷/冰屋等）。
+                    kind = if (f1 == 0) TileKind.BARBED_WIRE else TileKind.PASSABLE_HIDE,
                 )
                 else -> TileInfoSpec(
                     name = name,
