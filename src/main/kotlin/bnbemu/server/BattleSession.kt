@@ -22,6 +22,7 @@ import bnbemu.packet.battle.BOMBER_STATE_SHIELD
 import bnbemu.packet.battle.BOMBER_STATE_SHIELD_END
 import bnbemu.packet.battle.BOMBER_STATE_TRAPPED
 import bnbemu.packet.battle.BombKickThrow
+import bnbemu.packet.battle.BomberDeathDrop
 import bnbemu.packet.battle.BomberDeathList
 import bnbemu.packet.battle.BomberDie
 import bnbemu.packet.battle.BomberSpringJump
@@ -422,6 +423,8 @@ class BattleSession(
             gameOverDelayMs = config.gameOverDelayMs,
             enableChainDetonation = false,
             enableAutoOutcome = false,
+            enableDeathItemDrop = (contextSlot != BATTLE_CONTEXT_MONSTER) && config.enableDeathItemDrop,
+            deathDropPercent = config.deathDropPercent,
         ),
         channelGrade = channelGrade,
         isPracticeMode = isPracticeMode,
@@ -1075,26 +1078,55 @@ class BattleSession(
     }
 
     /**
-     * 处理已由 [sim.killActor] 完成置死的槽位：广播阵亡包（op 159 + op 146 state=5）并触发胜负判定。
+     * 处理已由 [sim.killActor] 完成置死的槽位：广播阵亡包（op 159 + op 146 state=4/5）并触发胜负判定。
      * 由外部死亡上报 [onBomberDie] 与 [BotBattleRunner] 仿真事件回调共用，避免回调重入命中存活守卫。
      */
-    internal fun onSimActorDied(slotId: Int) {
+    internal fun onSimActorDied(slotId: Int, killerSlotId: Int = -1) {
         assertInEventLoop()
         if (isDestroyed || monster?.isTransitioningOrLoading == true) return
         if (slotId !in slotStates.indices) return
         if (phase != Phase.RUNNING || resultDispatched) return
         val slot = slotStates[slotId]
+        val drops = sim.drainDeathDrops(slotId)
 
         // 阵亡广播 = 两条包配合:
         //   1) S→C op159 BomberDie(slot) —— 客户端 0x0054C378: 置状态 17、清队伍桶、
         //      播 0x37（实测这声听不见，所以**光发它等于没声音**）；
-        //   2) S→C op146 state=5「死亡名单」—— 0x54E0B8: 把该 bomber 从场上摘除 + 刷 UI，
-        //      结尾播 0x2A 死亡音。
-        //   顺序必须先 159 再名单：名单会把 bomber 摘掉，之后再发 159 会因 `[bomber+8]==0` 提前返回。
-        //   名单的通用头 slot 不能写死 0：客户端 0x54DDD1 会先按它取 bomber，空槽/已摘除
-        //   会让整个包被跳过（连 0x2A 都不播）。用本次名单里第一个槽——判空发生在摘除之前。
+        //   2) Human / ServerBot：
+        //        有爆落道具时发 S→C op146 state=4 [BomberDeathDrop]（0x54DF68: 非本机槽摘除 +
+        //        将吃过的道具从死者坐标抛向空地板格 + 0x2A 死亡音 + 刷 UI）；
+        //        无爆落道具时发 S→C op146 state=5 [BomberDeathList]（0x54E0B8: 摘除Bomber + 刷 UI + 0x2A）。
+        //      ClientAi（不会通过 UDP 上报实时像素坐标）：
+        //        永远发 op146 state=5 [BomberDeathList]，爆落道具改用 op295 [DynamicItemDrop] 下发
+        //        （按单件 itemType 各自下发，sourceX/Y 取落点格中心避免从旧坐标飞出）。
+        //   顺序必须先 159 再 146：146 会把 bomber 摘掉，之后再发 159 会因 `[bomber+8]==0` 提前返回。
         broadcast(BomberDie(slotId))
-        broadcast(BomberDeathList(listOf(slotId), headerSlot = slotId))
+        if (slot.actor is BattleActor.ClientAi) {
+            broadcast(BomberDeathList(listOf(slotId), headerSlot = slotId))
+            for (drop in drops) {
+                broadcast(
+                    DynamicItemDrop(
+                        itemId = drop.itemType,
+                        sourceX = drop.col * SimConfig.CELL_PX + SimConfig.CELL_PX / 2,
+                        sourceY = drop.row * SimConfig.CELL_PX + SimConfig.CELL_PX - 1,
+                        drops = listOf(ItemDropEntry(itemSeq = drop.itemSeq, row = drop.row, col = drop.col)),
+                    )
+                )
+            }
+        } else if (drops.isEmpty()) {
+            broadcast(BomberDeathList(listOf(slotId), headerSlot = slotId))
+        } else {
+            val (dropX, dropY) = resolveDeathPixel(slot, slotId)
+            broadcast(
+                BomberDeathDrop(
+                    slotId = slotId,
+                    x = dropX,
+                    y = dropY,
+                    killerSlot = killerSlotId,
+                    drops = drops.map { ItemDropEntry(itemSeq = it.itemSeq, row = it.row, col = it.col) },
+                )
+            )
+        }
         val actorLabel = when (slot.actor) {
             is BattleActor.Human -> "人类"
             is BattleActor.ServerBot -> "PvP-Bot"
@@ -1104,9 +1136,18 @@ class BattleSession(
         val aliveTeams = slotStates.filter { it.hasSeat && it.isAlive }
             .groupBy { it.teamId }
             .mapValues { (_, list) -> list.map { it.slotId } }
-        Logger.info("[BattleSession] BomberDie slot=$slotId ($actorLabel, team=${slot.teamId}) | 存活阵营=$aliveTeams")
+        val dropDesc = if (drops.isEmpty()) "" else " | 爆落=${drops.size}件"
+        Logger.info("[BattleSession] BomberDie slot=$slotId ($actorLabel, team=${slot.teamId}) | 存活阵营=$aliveTeams$dropDesc")
 
         finishMatchIfDecided()
+    }
+
+    private fun resolveDeathPixel(slot: BattleSlotState, slotId: Int): Pair<Int, Int> {
+        if (slot.posX > 0 || slot.posY > 0) return slot.posX to slot.posY
+        if (sim.board.inBounds(slot.gridX, slot.gridY)) {
+            return (slot.gridY * SimConfig.CELL_PX) to (slot.gridX * SimConfig.CELL_PX + SimConfig.CELL_PX - 1)
+        }
+        return SimConfig.defaultSpawnPixel(slotId)
     }
 
     fun onLastTeamStanding(slotId: Int) {
@@ -1959,9 +2000,13 @@ class BattleSession(
         repeat(poolSize) {
             val seq = nextDynamicItemSeq
             nextDynamicItemSeq = if (seq >= DYNAMIC_ITEM_SEQ_LAST) DYNAMIC_ITEM_SEQ_FIRST else seq + 1
-            if (!sim.board.hasGroundItemSeq(seq)) return seq
+            if (!sim.board.hasGroundItemSeq(seq)) {
+                sim.invalidateEatenItemSeq(seq)
+                return seq
+            }
             if (fallback < 0) fallback = seq
         }
+        if (fallback >= 0) sim.invalidateEatenItemSeq(fallback)
         return fallback
     }
 

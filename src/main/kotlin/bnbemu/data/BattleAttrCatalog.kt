@@ -83,6 +83,8 @@ data class BattleItemSpec(
     val param0: Int,
     val param1: Int = 0,
     val category: BattleItemCategory,
+    /** `ItemAttr.bin` 尾部 `extra[2] != 0`：死亡时不参与爆落（如金币、任务道具、问号、复活币等；对齐 CA.exe `sub_65EBF1` +256 校验）。 */
+    val noDropOnDeath: Boolean = false,
 ) {
     /** 映射为主动道具逻辑种类（仅 `pocketCount > 0` 时非 [ActiveItemKind.NONE]）。 */
     val activeKind: ActiveItemKind
@@ -124,13 +126,16 @@ object BattleAttrCatalog {
 
     val bomberStatsByIndex: List<BomberBaseStats> by lazy { loadBomberAttrs() }
 
-    private val parsedItemAttrTable: Pair<List<ShipSpec>, List<BattleItemSpec>> by lazy { loadItemAttrTable() }
+    private val parsedItemAttrTable: Triple<Int, List<ShipSpec>, List<BattleItemSpec>> by lazy { loadItemAttrTableWithHeader() }
 
-    val shipSpecs: List<ShipSpec> get() = parsedItemAttrTable.first
+    /** `ItemAttr.bin` 头部默认的死亡爆落概率（百分比 `0..100`，EN 原版为 `60`）。 */
+    val defaultDeathDropPercent: Int get() = parsedItemAttrTable.first
+
+    val shipSpecs: List<ShipSpec> get() = parsedItemAttrTable.second
 
     private val shipSpecsById: Map<Int, ShipSpec> by lazy { shipSpecs.associateBy { it.shipId } }
 
-    val itemSpecs: List<BattleItemSpec> get() = parsedItemAttrTable.second
+    val itemSpecs: List<BattleItemSpec> get() = parsedItemAttrTable.third
 
     fun bomberStats(bomberId: Int): BomberBaseStats =
         bomberStatsByIndex.getOrNull(bomberId) ?: BomberBaseStats.DEFAULT
@@ -161,6 +166,12 @@ object BattleAttrCatalog {
 
     fun isVehicleItem(itemType: Int): Boolean =
         itemCategory(itemType) == BattleItemCategory.VEHICLE
+
+    /** 该道具被吃掉后在角色阵亡时是否允许爆出（对齐 `CA.exe sub_65EBF1`：要求存在定义且 `extra[2] == 0`）。 */
+    fun isDroppableOnDeath(itemType: Int): Boolean {
+        val spec = itemSpec(itemType) ?: return false
+        return !spec.noDropOnDeath
+    }
 
     fun shipSpec(shipId: Int): ShipSpec? = shipSpecsById[shipId]
 
@@ -225,12 +236,15 @@ object BattleAttrCatalog {
     }
 
     internal fun parseItemAttrs(data: ByteArray): List<BattleItemSpec> =
-        parseItemAttrTable(data).second
+        parseItemAttrTableWithHeader(data).third
 
-    internal fun parseItemAttrTable(data: ByteArray): Pair<List<ShipSpec>, List<BattleItemSpec>> {
+    internal fun parseItemAttrTable(data: ByteArray): Pair<List<ShipSpec>, List<BattleItemSpec>> =
+        parseItemAttrTableWithHeader(data).let { (_, ships, items) -> ships to items }
+
+    internal fun parseItemAttrTableWithHeader(data: ByteArray): Triple<Int, List<ShipSpec>, List<BattleItemSpec>> {
         val r = MapBinReader(data)
         require(r.remaining >= 12) { "ItemAttr.bin 截断: len=${data.size}" }
-        r.int() // header field 0
+        val headerDropPct = r.int().let { if (it in 0..100) it else DEFAULT_DEATH_DROP_PERCENT }
         r.int() // header field 1
         val shipCount = r.int()
         require(shipCount in 0..256) { "ItemAttr.bin shipCount 非法: $shipCount" }
@@ -282,7 +296,9 @@ object BattleAttrCatalog {
             val action = r.int()
             val p0 = r.int()
             val p1 = r.int()
-            repeat(3) { r.int() }
+            r.int()
+            r.int()
+            val extra2 = r.int()
             out += BattleItemSpec(
                 itemType = idx,
                 name = name,
@@ -293,10 +309,11 @@ object BattleAttrCatalog {
                 param0 = p0,
                 param1 = p1,
                 category = classifyItem(action, p0, name),
+                noDropOnDeath = extra2 != 0,
             )
             idx++
         }
-        return ships to out
+        return Triple(headerDropPct, ships, out)
     }
 
     private fun classifyItem(action: Int, param0: Int, name: String): BattleItemCategory = when (action) {
@@ -323,6 +340,7 @@ object BattleAttrCatalog {
 
     const val DEFAULT_SHIELD_DURATION_MS = 2_000L
     const val DEFAULT_SHIELD_FLASH_MS = 1_000L
+    const val DEFAULT_DEATH_DROP_PERCENT = 60
 
     private fun loadBomberAttrs(): List<BomberBaseStats> {
         val data = DataResource.bytes(BOMBER_ATTR_PATH)
@@ -331,10 +349,10 @@ object BattleAttrCatalog {
         }
     }
 
-    private fun loadItemAttrTable(): Pair<List<ShipSpec>, List<BattleItemSpec>> {
+    private fun loadItemAttrTableWithHeader(): Triple<Int, List<ShipSpec>, List<BattleItemSpec>> {
         val data = DataResource.bytes(ITEM_ATTR_PATH)
-        return parseItemAttrTable(data).also { (ships, items) ->
-            Logger.info("[Attr] 载入 ItemAttr ${ships.size} 条载具定义 / ${items.size} 条局内道具定义")
+        return parseItemAttrTableWithHeader(data).also { (dropPct, ships, items) ->
+            Logger.info("[Attr] 载入 ItemAttr ${ships.size} 条载具定义 / ${items.size} 条局内道具定义 (deathDrop=$dropPct%)")
         }
     }
 }

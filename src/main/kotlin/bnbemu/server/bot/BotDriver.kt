@@ -147,7 +147,7 @@ class BotBattleRunner(
 
         override fun onActorDied(slotId: Int, killerSlotId: Int) {
             // sim.killActor 已完成存活校验与状态置死，直接走协议广播与胜负结算，避免回调重入命中存活守卫
-            battle.onSimActorDied(slotId)
+            battle.onSimActorDied(slotId, killerSlotId)
         }
     }
 

@@ -48,6 +48,10 @@ data class SimConfig(
     val enableChainDetonation: Boolean = true,
     /** 是否由仿真内核自动执行阵营胜负判定（怪物模式等由外层接管胜负时置 false）。 */
     val enableAutoOutcome: Boolean = true,
+    /** 是否启用“角色阵亡时将本局吃过的道具爆回棋盘”（对齐 CA.exe `sub_65EBF1` + `S2C op 146 state=4`）。 */
+    val enableDeathItemDrop: Boolean = true,
+    /** 阵亡时每件已吃道具爆落的百分比概率（`0..100`；EN `ItemAttr.bin` 默认 `60`）。 */
+    val deathDropPercent: Int = DEFAULT_DEATH_DROP_PERCENT,
 ) {
     companion object {
         const val CLIENT_TICK_MS = 30L
@@ -60,6 +64,7 @@ data class SimConfig(
         const val DEFAULT_SHIELD_FLASH_MS = BattleAttrCatalog.DEFAULT_SHIELD_FLASH_MS
         const val DEFAULT_BOX_PUSH_HOLD_MS = 180L
         const val DEFAULT_BOX_SLIDE_MS = 300L
+        const val DEFAULT_DEATH_DROP_PERCENT = BattleAttrCatalog.DEFAULT_DEATH_DROP_PERCENT
         const val CELL_PX = 40
         const val DEFAULT_BOARD_COLS = 15
         const val DEFAULT_BOARD_ROWS = 13
@@ -255,6 +260,14 @@ data class ActorBattleStats(
     }
 }
 
+/** 单个槽位阵亡时爆回棋盘的道具条目。 */
+data class SimDeathDropEntry(
+    val itemSeq: Int,
+    val itemType: Int,
+    val row: Int,
+    val col: Int,
+)
+
 /** 单槽运行时仿真状态（紧凑可变对象，每局固定分配 8 槽，运行期零分配）。 */
 class SimSlotState(val slotId: Int) {
     var hasSeat: Boolean = false
@@ -317,6 +330,55 @@ class SimSlotState(val slotId: Int) {
     var intentUseActiveItem: Boolean = false
     var intentActiveItemDir: BotMoveDirection = BotMoveDirection.NONE
 
+    /** 本局吃过的可爆落道具记录（定长原语数组，零堆分配，对齐 CItemMan owner == slotId 语义）。 */
+    val eatenItemSeqs: IntArray = IntArray(MAX_EATEN_ITEMS_PER_SLOT)
+    val eatenItemTypes: IntArray = IntArray(MAX_EATEN_ITEMS_PER_SLOT)
+    var eatenItemCount: Int = 0
+
+    /** 最近一次阵亡产生的爆落条目缓冲（由 [BattleSimulation.killActor] 写入、在线广播层读取）。 */
+    val deathDropSeqs: IntArray = IntArray(MAX_EATEN_ITEMS_PER_SLOT)
+    val deathDropTypes: IntArray = IntArray(MAX_EATEN_ITEMS_PER_SLOT)
+    val deathDropRows: IntArray = IntArray(MAX_EATEN_ITEMS_PER_SLOT)
+    val deathDropCols: IntArray = IntArray(MAX_EATEN_ITEMS_PER_SLOT)
+    var deathDropCount: Int = 0
+
+    fun recordEatenItem(itemSeq: Int, itemType: Int) {
+        if (itemSeq !in 0..MAX_CITEMMAN_SEQ || itemType < 0) return
+        for (i in 0 until eatenItemCount) {
+            if (eatenItemSeqs[i] == itemSeq) {
+                eatenItemTypes[i] = itemType
+                return
+            }
+        }
+        if (eatenItemCount < MAX_EATEN_ITEMS_PER_SLOT) {
+            eatenItemSeqs[eatenItemCount] = itemSeq
+            eatenItemTypes[eatenItemCount] = itemType
+            eatenItemCount++
+        }
+    }
+
+    fun removeEatenItemSeq(itemSeq: Int): Boolean {
+        for (i in 0 until eatenItemCount) {
+            if (eatenItemSeqs[i] == itemSeq) {
+                val last = --eatenItemCount
+                if (i < last) {
+                    eatenItemSeqs[i] = eatenItemSeqs[last]
+                    eatenItemTypes[i] = eatenItemTypes[last]
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    fun clearEatenItems() {
+        eatenItemCount = 0
+    }
+
+    fun clearDeathDrops() {
+        deathDropCount = 0
+    }
+
     fun clearSpringJump() {
         springJumpUntilMs = 0L
         springDstRow = -1
@@ -359,6 +421,13 @@ class SimSlotState(val slotId: Int) {
         intentPlaceBomb = false
         intentUseActiveItem = false
         intentActiveItemDir = BotMoveDirection.NONE
+        clearEatenItems()
+        clearDeathDrops()
+    }
+
+    companion object {
+        const val MAX_EATEN_ITEMS_PER_SLOT = 128
+        const val MAX_CITEMMAN_SEQ = 999
     }
 }
 
@@ -443,6 +512,7 @@ interface BattleEventSink {
         targetBombId: Int,
         delayMs: Int,
     ) {}
+    fun onItemDropped(slotId: Int, itemSeq: Int, itemType: Int, row: Int, col: Int) {}
     fun onActorDied(slotId: Int, killerSlotId: Int) {}
     fun onMatchOutcomePending(outcome: SimMatchOutcome, winnerSlotId: Int) {}
     fun onMatchFinished(outcome: SimMatchOutcome) {}

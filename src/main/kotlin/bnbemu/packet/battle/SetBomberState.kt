@@ -71,6 +71,7 @@ import bnbemu.netty.PKT
 const val BOMBER_STATE_DISMOUNT = 1    // 受击下马：需要目标当前坐标 (x, y)，触发 sub_460A4A 脱骑与 50 帧无敌
 const val BOMBER_STATE_TRAPPED = 2       // 困住（气泡视觉）：需要目标当前坐标 (x, y)
 const val BOMBER_STATE_SAVED = 3         // 被救脱困：需要坐标 + 1 字节 saver
+const val BOMBER_STATE_DEATH_DROP = 4    // 死亡掉装备（EN 原生 op 146 state=4：爆吃过的道具 + 摘除 + 音效 0x2A）
 const val BOMBER_STATE_DEATH_LIST = 5    // 死亡名单（官方服务端真正用的那条）
 const val BOMBER_STATE_REVIVE = 6        // 复活/重生
 const val BOMBER_STATE_SPRING = 8        // 弹簧鞋跳跃：x,y + dstRow + dstCol + ((jumpCount<<4)|dir) -> sub_45D572
@@ -148,5 +149,33 @@ fun BomberDeathList(
         Encode1(it and 0x0F)
         Encode2(x)
         Encode2(y)
+    }
+}
+
+/**
+ * state = 4 的"死亡爆装备"变体（CA.exe `0x54DF68`)：
+ * `E1((4 << 4) | slotId) + E2(x) + E2(y) + E1(killerSlot) + E1(count) + count × [E1(row), E1(col), E2(itemSeq)]`。
+ *
+ * 客户端收到后设位置 `(x, y)`，对非本机角色调用 `CGameStage_RemoveDeadBomber` 摘除死者，
+ * 将 `drops` 中每件原本已被吃掉的 `itemSeq` 从死者坐标抛向 `(row, col)` 落地并重新激活，
+ * 最后播放死亡音效 `0x2A` 并刷新 UI。
+ */
+fun BomberDeathDrop(
+    slotId: Int,
+    x: Int,
+    y: Int,
+    killerSlot: Int = -1,
+    drops: List<ItemDropEntry>,
+) = PKT {
+    val limited = drops.take(255)
+    Encode1(((BOMBER_STATE_DEATH_DROP and 0x0F) shl 4) or (slotId and 0x0F))
+    Encode2(x)
+    Encode2(y)
+    Encode1(killerSlot and 0xFF)
+    Encode1(limited.size and 0xFF)
+    limited.forEach { drop ->
+        Encode1(drop.row and 0xFF)
+        Encode1(drop.col and 0xFF)
+        Encode2(drop.itemSeq and 0xFFFF)
     }
 }

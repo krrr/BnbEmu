@@ -8,8 +8,10 @@ import bnbemu.server.BattleConfig
 import bnbemu.server.PrecomputedItemEntry
 import bnbemu.server.PrecomputedMapItems
 import bnbemu.server.bot.BotMoveDirection
+import bnbemu.server.sim.BattleEventSink
 import bnbemu.server.sim.BattleSimulation
 import bnbemu.server.sim.SimConfig
+import bnbemu.server.sim.SimDeathDropEntry
 import bnbemu.server.sim.SimMatchOutcome
 import bnbemu.server.sim.SimMetricsSink
 import bnbemu.server.sim.SimPhase
@@ -524,5 +526,111 @@ class BattleSimulationTest {
             stepClient30ms()
             assertEquals(xBeforeTurn, clientX, "转成纵向后不得出现任何横向回退或漂移")
         }
+    }
+
+    @Test
+    fun `eaten droppable items are recorded and dropped onto valid empty floor tiles on death`() {
+        assertTrue(BattleAttrCatalog.isDroppableOnDeath(0), "ItemBomb 必须可爆出")
+        assertTrue(BattleAttrCatalog.isDroppableOnDeath(1), "ItemFire 必须可爆出")
+        assertFalse(BattleAttrCatalog.isDroppableOnDeath(38), "LucciBronze (extra2=1) 死亡不得爆出")
+        assertFalse(BattleAttrCatalog.isDroppableOnDeath(134), "QuestionMark (extra2=1) 死亡不得爆出")
+
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(enableDeathItemDrop = true, deathDropPercent = 100),
+        )
+        val grid = openGrid { g ->
+            // 放两处墙体，确认落点绝不选到墙上
+            g[0 * 7 + 0] = InitialCellTile(TileKind.WALL)
+            g[1 * 7 + 1] = InitialCellTile(TileKind.BOX, durability = 1)
+        }
+        val (p0x, p0y) = px(0, 1)
+        val (p1x, p1y) = px(3, 3)
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = p0x, spawnPosY = p0y),
+                SimSlotSpec(slotId = 1, teamId = 1, bomberId = 0, spawnPosX = p1x, spawnPosY = p1y),
+            ),
+        )
+        // 在地上放置阻碍，确认爆落避开炸弹、障碍物与现存道具格
+        sim.registerBomb(bombId = 100, ownerSlotId = 0, row = 2, col = 3, power = 1)
+        sim.board.setObstacle(row = 4, col = 3, obstacleType = 3)
+        assertTrue(sim.board.addGroundItem(itemSeq = 50, row = 5, col = 5, itemType = 2, nowMs = 0L))
+
+        // 槽位 1 吃入 2 件常规道具 (seq=10/11) + 2 件 extra2!=0 不爆落道具 (seq=12/13)
+        assertTrue(sim.board.addGroundItem(itemSeq = 10, row = 3, col = 4, itemType = 0, nowMs = 0L))
+        assertTrue(sim.board.addGroundItem(itemSeq = 11, row = 3, col = 5, itemType = 1, nowMs = 0L))
+        assertTrue(sim.board.addGroundItem(itemSeq = 12, row = 3, col = 6, itemType = 38, nowMs = 0L))
+        assertTrue(sim.board.addGroundItem(itemSeq = 13, row = 4, col = 4, itemType = 134, nowMs = 0L))
+        sim.eatGroundItem(1, 3, 4, 10, 0)
+        sim.eatGroundItem(1, 3, 5, 11, 1)
+        sim.eatGroundItem(1, 3, 6, 12, 38)
+        sim.eatGroundItem(1, 4, 4, 13, 134)
+
+        assertEquals(2, sim.slots[1].eatenItemCount, "仅 extra2==0 的 2 件道具应计入可爆落记录")
+
+        val droppedEvents = mutableListOf<SimDeathDropEntry>()
+        val sink = object : BattleEventSink {
+            override fun onItemDropped(slotId: Int, itemSeq: Int, itemType: Int, row: Int, col: Int) {
+                assertEquals(1, slotId)
+                droppedEvents += SimDeathDropEntry(itemSeq, itemType, row, col)
+            }
+        }
+        assertTrue(sim.killActor(slotId = 1, killerSlotId = 0, sink = sink))
+
+        assertEquals(0, sim.slots[1].eatenItemCount, "阵亡后已吃记录必须清空")
+        assertEquals(2, droppedEvents.size, "100% 爆率下应爆出全部 2 件常规道具")
+        assertEquals(setOf(10, 11), droppedEvents.map { it.itemSeq }.toSet())
+        assertEquals(2, droppedEvents.map { it.row to it.col }.toSet().size, "两件道具不能落到同一格")
+
+        for (d in droppedEvents) {
+            assertFalse(d.row == 3 && d.col == 3, "不能落在死者自己格子 (3,3)")
+            assertTrue(sim.board.isWalkable(d.row, d.col), "落点必须是可通行地板")
+            assertFalse(sim.hasActiveBombAt(d.row, d.col), "落点不能有活跃水泡")
+            assertTrue(sim.board.obstacleTypeAt(d.row, d.col) < 0, "落点不能有障碍物")
+            assertFalse(d.row == 5 && d.col == 5, "不能覆盖原有地面道具")
+            assertEquals(d.itemSeq, sim.board.itemSeqAt(d.row, d.col), "爆落道具必须同步回写 SimBoard")
+            assertEquals(d.itemType, sim.board.itemTypeAt(d.row, d.col))
+        }
+
+        // drainDeathDrops 一次性取出并清空
+        val drained = sim.drainDeathDrops(1)
+        assertEquals(2, drained.size)
+        assertTrue(sim.drainDeathDrops(1).isEmpty())
+
+        // 存活的 slot 0 可以重新吃掉爆出来的 seq=10 并继续记入自身吃过的列表
+        val capBefore = sim.slots[0].stats.bombCapacity
+        val d0 = droppedEvents.first { it.itemSeq == 10 }
+        sim.eatGroundItem(0, d0.row, d0.col, d0.itemSeq, -1)
+        assertEquals(capBefore + 1, sim.slots[0].stats.bombCapacity)
+        assertEquals(1, sim.slots[0].eatenItemCount)
+        assertEquals(10, sim.slots[0].eatenItemSeqs[0])
+    }
+
+    @Test
+    fun `invalidateEatenItemSeq removes overwritten seq and avoids stale death drops`() {
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(enableDeathItemDrop = true, deathDropPercent = 100),
+        )
+        sim.reset(
+            initialTiles = openGrid(),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = px(1, 1).first, spawnPosY = px(1, 1).second),
+                SimSlotSpec(slotId = 1, teamId = 1, spawnPosX = px(5, 5).first, spawnPosY = px(5, 5).second),
+            ),
+        )
+        assertTrue(sim.board.addGroundItem(itemSeq = 600, row = 1, col = 2, itemType = 1, nowMs = 0L))
+        sim.eatGroundItem(0, 1, 2, 600, 1)
+        assertEquals(1, sim.slots[0].eatenItemCount)
+
+        sim.invalidateEatenItemSeq(600)
+        assertEquals(0, sim.slots[0].eatenItemCount, "动态序号被覆写失效后必须从已吃记录中剔除")
+
+        assertTrue(sim.killActor(0))
+        assertTrue(sim.drainDeathDrops(0).isEmpty(), "已失效的动态序号死亡时不得再次爆出")
     }
 }

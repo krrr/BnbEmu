@@ -39,6 +39,10 @@ data class BattleConfig(
      * 单元测试可设为 0 或极小值加速验证换盘流程。
      */
     var monsterStageTransitionDelayOverrideMs: Long = -1L,
+    /** 是否启用"角色阵亡时爆出本局吃过的道具"（S→C op 146 state=4）。 */
+    var enableDeathItemDrop: Boolean = true,
+    /** 阵亡时每件已吃道具爆落概率（`0..100`，默认取 `ItemAttr.bin` 头部 `60%`）。 */
+    var deathDropPercent: Int = bnbemu.data.BattleAttrCatalog.defaultDeathDropPercent,
     // ---- 结算奖励（op 150 GameResult） ----
     // EXP 是「等级进度千分比」：1000 = 100.0%，结果页会从 0.0% 涨到这个值
     // （客户端 0x53E617 = min(+124 + 涨条动画, +128)，见 packet/room/GameResult.kt）。

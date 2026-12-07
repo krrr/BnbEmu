@@ -61,6 +61,11 @@ class BattleSimulation(
     var pendingDartCount: Int = 0
         private set
 
+    // 阵亡爆落空地候选工作区（零分配复用）
+    private val dropCandidateRows = IntArray(width * height)
+    private val dropCandidateCols = IntArray(width * height)
+    private var dropRngState: Int = 0
+
     val hasPendingDartDetonations: Boolean get() = pendingDartCount > 0
 
     var nowMs: Long = 0L
@@ -232,6 +237,7 @@ class BattleSimulation(
             )
         } ?: PrecomputedMapItems.EMPTY
 
+        dropRngState = randomSeed
         reset(
             initialTiles = tiles,
             precomputedItems = precomputed,
@@ -269,6 +275,10 @@ class BattleSimulation(
         clearBombs()
         nextBombId = SimConfig.SERVER_BOMB_ID_FIRST
         board.clearDynamicState()
+        for (s in slots) {
+            s.clearEatenItems()
+            s.clearDeathDrops()
+        }
         invalidateDangerCache()
     }
 
@@ -1669,6 +1679,14 @@ class BattleSimulation(
         if (effectiveType >= 0 && !(isVehicle && wasRiding)) {
             s.stats.applyItem(effectiveType)
         }
+        if (effectiveType >= 0 &&
+            !(isVehicle && wasRiding) &&
+            itemSeq in 0..SimSlotState.MAX_CITEMMAN_SEQ &&
+            BattleAttrCatalog.isDroppableOnDeath(effectiveType)
+        ) {
+            invalidateEatenItemSeq(itemSeq)
+            s.recordEatenItem(itemSeq, effectiveType)
+        }
         sink?.onItemPicked(slotId, row, col, itemSeq, effectiveType)
         if (isVehicle && !wasRiding) {
             if (s.isSimulated && board.inBounds(row, col)) {
@@ -1751,11 +1769,136 @@ class BattleSimulation(
         s.clearShield()
         s.clearSpringJump()
         resetPushState(s)
+        dropEatenItemsOnDeath(s, sink)
         sink?.onActorDied(slotId, killerSlotId)
         if (config.enableAutoOutcome) {
             evaluateMatchOutcome(sink)
         }
         return true
+    }
+
+    /** 使全部槽位中同 `itemSeq` 的已吃记录失效（动态池 600..999 序号被新道具复用覆写时调用）。 */
+    fun invalidateEatenItemSeq(itemSeq: Int) {
+        if (itemSeq !in 0..SimSlotState.MAX_CITEMMAN_SEQ) return
+        for (s in slots) {
+            s.removeEatenItemSeq(itemSeq)
+        }
+    }
+
+    /** 取出并清空 [slotId] 最近一次阵亡产生的爆落道具列表；供在线广播层组装 `S→C op 146 state=4`。 */
+    fun drainDeathDrops(slotId: Int): List<SimDeathDropEntry> {
+        val s = slots.getOrNull(slotId) ?: return emptyList()
+        val n = s.deathDropCount
+        if (n <= 0) return emptyList()
+        val out = ArrayList<SimDeathDropEntry>(n)
+        for (i in 0 until n) {
+            out += SimDeathDropEntry(
+                itemSeq = s.deathDropSeqs[i],
+                itemType = s.deathDropTypes[i],
+                row = s.deathDropRows[i],
+                col = s.deathDropCols[i],
+            )
+        }
+        s.clearDeathDrops()
+        return out
+    }
+
+    private fun nextDropRand15(): Int {
+        dropRngState = dropRngState * 214013 + 2531011
+        return (dropRngState ushr 16) and 0x7FFF
+    }
+
+    private fun isValidDeathDropCell(row: Int, col: Int, deathRow: Int, deathCol: Int): Boolean {
+        if (!board.inBounds(row, col)) return false
+        if (row == deathRow && col == deathCol) return false
+        if (!board.isWalkable(row, col)) return false
+        if (board.itemSeqAt(row, col) >= 0) return false
+        if (board.obstacleTypeAt(row, col) >= 0) return false
+        if (hasActiveBombAt(row, col)) return false
+        return true
+    }
+
+    /**
+     * 对齐 CA.exe `sub_65EBF1` + `sub_537142`：
+     * 1. 洗牌死者本局吃过的可爆落道具并按 [SimConfig.deathDropPercent] 抽样；
+     * 2. 收集全盘合法空地板格（排除死者当前格、墙/箱、已有道具/障碍/水泡格）并洗牌；
+     * 3. 写回 [SimBoard] 地面道具池并缓存至 [SimSlotState.deathDropSeqs] 供在线广播，同时清空已吃记录。
+     */
+    private fun dropEatenItemsOnDeath(s: SimSlotState, sink: BattleEventSink?) {
+        s.clearDeathDrops()
+        val totalEaten = s.eatenItemCount
+        if (!config.enableDeathItemDrop || config.deathDropPercent <= 0 || totalEaten <= 0) {
+            s.clearEatenItems()
+            return
+        }
+
+        val seqs = s.eatenItemSeqs
+        val types = s.eatenItemTypes
+        for (i in totalEaten - 1 downTo 1) {
+            val j = nextDropRand15() % (i + 1)
+            if (i != j) {
+                val tmpSeq = seqs[i]; seqs[i] = seqs[j]; seqs[j] = tmpSeq
+                val tmpType = types[i]; types[i] = types[j]; types[j] = tmpType
+            }
+        }
+
+        val dropPct = config.deathDropPercent.coerceIn(0, 100)
+        var selectedCount = 0
+        for (i in 0 until totalEaten) {
+            if (dropPct >= 100 || (nextDropRand15() % 100) < dropPct) {
+                if (selectedCount != i) {
+                    seqs[selectedCount] = seqs[i]
+                    types[selectedCount] = types[i]
+                }
+                selectedCount++
+            }
+        }
+        if (selectedCount <= 0) {
+            s.clearEatenItems()
+            return
+        }
+
+        val deathRow = s.gridRow
+        val deathCol = s.gridCol
+        var candCount = 0
+        for (r in 0 until height) {
+            for (c in 0 until width) {
+                if (isValidDeathDropCell(r, c, deathRow, deathCol)) {
+                    dropCandidateRows[candCount] = r
+                    dropCandidateCols[candCount] = c
+                    candCount++
+                }
+            }
+        }
+        if (candCount <= 0) {
+            s.clearEatenItems()
+            return
+        }
+
+        val dropLimit = minOf(selectedCount, candCount, 255)
+        for (i in 0 until dropLimit) {
+            val j = i + (nextDropRand15() % (candCount - i))
+            if (i != j) {
+                val tmpR = dropCandidateRows[i]; dropCandidateRows[i] = dropCandidateRows[j]; dropCandidateRows[j] = tmpR
+                val tmpC = dropCandidateCols[i]; dropCandidateCols[i] = dropCandidateCols[j]; dropCandidateCols[j] = tmpC
+            }
+        }
+
+        for (i in 0 until dropLimit) {
+            val itemSeq = seqs[i]
+            val itemType = types[i]
+            val row = dropCandidateRows[i]
+            val col = dropCandidateCols[i]
+            if (board.addGroundItem(itemSeq, row, col, itemType, nowMs)) {
+                val outIdx = s.deathDropCount++
+                s.deathDropSeqs[outIdx] = itemSeq
+                s.deathDropTypes[outIdx] = itemType
+                s.deathDropRows[outIdx] = row
+                s.deathDropCols[outIdx] = col
+                sink?.onItemDropped(s.slotId, itemSeq, itemType, row, col)
+            }
+        }
+        s.clearEatenItems()
     }
 
     fun reviveActor(slotId: Int): Boolean {
@@ -1772,6 +1915,8 @@ class BattleSimulation(
         s.clearShield()
         s.clearSpringJump()
         resetPushState(s)
+        s.clearEatenItems()
+        s.clearDeathDrops()
         return true
     }
 
