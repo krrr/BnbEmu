@@ -492,8 +492,8 @@ class BattleSimulation(
                 b.state = 1
                 b.expireAtMs = nowMs + b.landingFuseMs
                 sink?.onBombStateChanged(b.id, b.ownerSlotId, 1)
-                // 冲击即爆飞行泡（landingFuseMs == 0）：同帧紧接引爆
-                if (b.landingFuseMs == 0L) {
+                // 冲击即爆飞行泡（landingFuseMs == 0）或落地在固定钉子格：同帧紧接引爆
+                if (b.landingFuseMs == 0L || board.isPinTileAt(b.gridRow, b.gridCol)) {
                     if (chainTail < chainIds.size) {
                         chainIds[chainTail] = b.id
                         chainOwners[chainTail] = b.ownerSlotId
@@ -1538,7 +1538,7 @@ class BattleSimulation(
         b.gridRow = row
         b.gridCol = col
         b.power = power
-        b.expireAtMs = expireAtMs
+        b.expireAtMs = if (!isMoving && !isSpecial && board.isPinTileAt(row, col)) nowMs else expireAtMs
         b.landingFuseMs = landingFuseMs
         b.isMoving = isMoving
         b.isRemote = isRemote
@@ -2020,6 +2020,8 @@ class BattleSimulation(
         override fun tileKindAt(row: Int, col: Int): TileKind = board.tileKindAt(row, col)
 
         override fun tileHpAt(row: Int, col: Int): Int = board.tileHpAt(row, col)
+
+        override fun isPinTileAt(row: Int, col: Int): Boolean = board.isPinTileAt(row, col)
 
         override fun boxSlideRemainingMsAt(row: Int, col: Int): Int =
             board.boxSlideRemainingMsAt(row, col, this@BattleSimulation.nowMs)

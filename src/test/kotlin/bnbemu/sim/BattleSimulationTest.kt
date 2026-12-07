@@ -610,6 +610,87 @@ class BattleSimulationTest {
     }
 
     @Test
+    fun `pin tile detonates stationary and moving bombs immediately without harming walking actors`() {
+        val sim = BattleSimulation(width = 7, height = 7)
+        val grid = openGrid { g ->
+            g[3 * 7 + 3] = InitialCellTile(TileKind.EMPTY, isPinTile = true)
+            g[3 * 7 + 4] = InitialCellTile(TileKind.BOX, durability = 1)
+            g[1 * 7 + 5] = InitialCellTile(TileKind.EMPTY, isPinTile = true)
+        }
+        val (p0x, p0y) = px(3, 3)
+        val (p1x, p1y) = px(0, 0)
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = p0x, spawnPosY = p0y),
+                SimSlotSpec(slotId = 1, teamId = 1, bomberId = 0, spawnPosX = p1x, spawnPosY = p1y),
+            ),
+        )
+
+        // 角色仅踩过/停在钉子格上（无水泡）不会受伤或受困
+        repeat(10) { sim.step(30L) }
+        assertTrue(sim.slots[0].isAlive && !sim.slots[0].isTrapped, "单独踩固定钉子不得伤人")
+
+        // 1) 在钉子格上放泡：下一帧即爆并炸毁邻格箱子 (3,4)
+        var explodedCount = 0
+        val sink = object : BattleEventSink {
+            override fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {
+                if (row == 3 && col == 3) explodedCount++
+            }
+        }
+        val bombId = sim.placeBotBomb(slotId = 0, row = 3, col = 3, power = 2, sink = sink)
+        assertTrue(bombId >= 0)
+        sim.step(16L, sink)
+        assertEquals(1, explodedCount, "钉子格放泡必须在下一帧立即引爆")
+        assertEquals(0, sim.activeBombCount)
+        assertEquals(TileKind.EMPTY, sim.board.tileKindAt(3, 4), "引爆水柱必须正常炸毁邻格箱子")
+
+        // 2) 踢/抛移动泡落地在钉子格 (1,5)：到达后同帧立即引爆，不等 2000ms landingFuse
+        var movingExploded = false
+        val moveSink = object : BattleEventSink {
+            override fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {
+                if (row == 1 && col == 5) movingExploded = true
+            }
+        }
+        sim.registerBomb(bombId = 200, ownerSlotId = 1, row = 1, col = 2, power = 1, fuseMs = 2_800L, landingFuseMs = 2_000L)
+        assertTrue(sim.moveBomb(bombId = 200, toRow = 1, toCol = 5, moveDurationMs = 100L))
+        sim.step(50L, moveSink)
+        assertFalse(movingExploded, "飞行途中未落地前不得引爆")
+        sim.step(50L, moveSink)
+        assertTrue(movingExploded, "落地到钉子格后必须同帧立即引爆，不得再等 landingFuse")
+    }
+
+    @Test
+    fun `bot avoids placing suicide bomb on pin tile via SpaceTimeGrid`() {
+        val sim = BattleSimulation(width = 7, height = 7)
+        val grid = openGrid { g ->
+            g[3 * 7 + 3] = InitialCellTile(TileKind.EMPTY, isPinTile = true)
+            g[3 * 7 + 4] = InitialCellTile(TileKind.BOX, durability = 1)
+        }
+        val (p0x, p0y) = px(3, 3)
+        val (p1x, p1y) = px(0, 0)
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = p0x, spawnPosY = p0y),
+                SimSlotSpec(slotId = 1, teamId = 1, bomberId = 0, spawnPosX = p1x, spawnPosY = p1y),
+            ),
+        )
+        val obs = sim.observationView(0)
+        assertTrue(obs.isPinTileAt(3, 3))
+
+        val stGrid = bnbemu.server.bot.BotSpaceTimeGrid()
+        val selfCell = 3 * 7 + 3
+        assertTrue(stGrid.build(obs, extraCell1 = selfCell, extraPower1 = 1, extraFuseMs1 = 2_800, extraOwner1 = 0))
+        assertEquals(0, stGrid.bombExplodeMs[0], "时空图必须将钉子格上的假想泡视为 t=0 秒爆")
+        assertTrue(stGrid.isUnsafeBucketRange(selfCell, 0, 1), "钉子格自身在 t=0..100ms 必须判定危险")
+
+        val brain = bnbemu.server.bot.TacticalBotBrain()
+        val intent = brain.decideBattle(obs)
+        assertFalse(intent.placeBomb, "Bot 站在钉子格上绝不能放泡自杀")
+    }
+
+    @Test
     fun `invalidateEatenItemSeq removes overwritten seq and avoids stale death drops`() {
         val sim = BattleSimulation(
             width = 7,

@@ -1,5 +1,6 @@
 package bnbemu.netty
 
+import bnbemu.data.MapCatalog
 import bnbemu.handler.battle.BombKickThrowReq
 import bnbemu.packet.battle.BombKickThrow
 import bnbemu.server.BattleSession
@@ -209,5 +210,31 @@ class BombMoveTest {
             activeBattle.onBombMove(1, 4, 31, 5, 5, 5, 3, 1000),
             "窗口过后同一动作必须能再次广播 (漏包自愈)"
         )
+    }
+
+    @Test
+    fun testSlideKickTruncatesAtPinTileOnCamp01() {
+        room.mapId = MapCatalog.refByName("Camp01")!!.mapId
+        val activeBattle = room.startGame()
+        assertTrue(activeBattle.sim.board.isPinTileAt(3, 4))
+        activeBattle.addBomb(slotId = 0, gridX = 3, gridY = 2, bombId = 20, broadcastInitialState = false)
+
+        // 踢泡向右滑行 (3,2) -> (3,7)，途经 Camp01 钉子格 (3,4)
+        assertTrue(activeBattle.onBombMove(0, 6, 20, 3, 2, 3, 7, 1000))
+
+        val bomb = activeBattle.getBomb(20)
+        assertNotNull(bomb)
+        bomb!!
+        assertEquals(3, bomb.gridRow)
+        assertEquals(4, bomb.gridCol, "滑行踢泡途经钉子格时服务端必须截断至 (3,4)")
+        assertTrue(bomb.isMoving)
+
+        // 缩放耗时 1000 * 2 / 5 = 400ms，到点落地在 (3,4) 时立即引爆
+        val t0 = activeBattle.sim.nowMs
+        activeBattle.sim.advanceBombsAt(t0 + 399L)
+        assertNotNull(activeBattle.getBomb(20))
+        activeBattle.sim.advanceBombsAt(t0 + 400L)
+        assertTrue(activeBattle.getBomb(20) == null, "滑到钉子格 (3,4) 后必须同帧引爆")
+        assertTrue(activeBattle.sim.board.isCellOnFlame(3, 4, t0 + 400L))
     }
 }

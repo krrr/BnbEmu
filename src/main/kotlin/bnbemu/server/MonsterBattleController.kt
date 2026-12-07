@@ -28,7 +28,7 @@ import bnbemu.packet.battle.SetBombState
 import bnbemu.packet.battle.SetBombStateBatch
 import bnbemu.packet.battle.SetBomberEvent
 import bnbemu.packet.battle.WINNER_TEAM_HUMAN
-import bnbemu.packet.battle.bombFlagLaunched
+import bnbemu.packet.battle.BOMB_FLAG_LAUNCHED
 import org.tinylog.kotlin.Logger
 import java.nio.ByteBuffer
 import kotlin.random.Random
@@ -586,7 +586,7 @@ class MonsterBattleController(
                 bombId = id,
                 contextSlot = battle.contextSlot,
                 isSquareExplosion = if (isSeal) 1 else 0,
-                bombFlags = (effectivePower and 0x0F) or bombFlagLaunched,
+                bombFlags = (effectivePower and 0x0F) or BOMB_FLAG_LAUNCHED,
                 landingGridX = dstRow,
                 landingGridY = dstCol,
                 launchDirection = direction,

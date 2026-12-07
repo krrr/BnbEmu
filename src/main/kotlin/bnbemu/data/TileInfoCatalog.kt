@@ -47,6 +47,8 @@ data class TileInfoSpec(
     /** 可破坏方块耐久（0/1 = 一炸即毁；>1 如 StrongBox 需多次引爆）。 */
     val durability: Int = 1,
     val isMovable: Boolean = false,
+    /** 是否为地面固定钉子/地刺（对齐 CA.exe `sub_55C6B0`：`Data[0]==0 && *(int16*)(Data+42) >= 10000`）。 */
+    val isPinTile: Boolean = false,
 )
 
 /**
@@ -81,11 +83,14 @@ object TileInfoCatalog {
             val f0 = hexIntLE(hex, 0)
             val f1 = hexIntLE(hex, 8)
             val f2 = hexIntLE(hex, 16)
+            val f10 = hexIntLE(hex, 80)
             val spec = when (f0) {
                 0 -> TileInfoSpec(
                     name = name,
                     rawType = 0,
                     kind = TileKind.EMPTY,
+                    // 对齐 CA.exe sub_55C6B0：Data[0]==0 且 *(int16*)(Data+42) >= 10000 为地面固定钉子
+                    isPinTile = (f10 ushr 16).toShort() >= 10_000,
                 )
                 1 -> TileInfoSpec(
                     name = name,

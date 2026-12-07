@@ -10,7 +10,7 @@ import bnbemu.netty.PKT
  * 交给 sub_534C3D → sub_4598AB 写入水泡对象的格子落点与方向。
  * 因此本包必须跟着补写 3B, 否则客户端会把 bombId 及之后的字段全部错位读取。
  */
-const val bombFlagLaunched = 0x20
+const val BOMB_FLAG_LAUNCHED = 0x20
 
 /** 怪物/非玩家泡的槽位编号（客户端 `CBombOwnerNotBomber`）。 */
 const val MONSTER_BOMB_SLOT = 9
@@ -72,7 +72,7 @@ fun SetBomberEvent(
     Encode1(originGridY)
     Encode1(isSquareExplosion)
     Encode1(bombFlags)
-    if (bombFlags and bombFlagLaunched != 0) {
+    if (bombFlags and BOMB_FLAG_LAUNCHED != 0) {
         Encode1(landingGridX)
         Encode1(landingGridY)
         Encode1(launchDirection)

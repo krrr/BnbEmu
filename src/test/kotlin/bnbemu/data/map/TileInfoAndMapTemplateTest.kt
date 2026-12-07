@@ -63,6 +63,34 @@ class TileInfoAndMapTemplateTest {
     }
 
     @Test
+    fun `pin ground tiles are parsed from groundTileId orthogonally to block layer`() {
+        assertTrue(TileInfoCatalog.ofName("Tile16_Ground/PinGround01")?.isPinTile == true)
+        assertTrue(TileInfoCatalog.ofName("Tile62_Ground/PinTile00")?.isPinTile == true)
+        assertTrue(TileInfoCatalog.ofName("Tile62_Ground/PinTile01")?.isPinTile == true)
+        assertFalse(TileInfoCatalog.ofName("Tile16_Passble/PinTile01")?.isPinTile == true)
+        assertFalse(TileInfoCatalog.ofName("Tile16_Static/PinPillar01")?.isPinTile == true)
+
+        val camp01 = MapCatalog.byName.getValue("Camp01")
+        for ((r, c) in listOf(3 to 4, 3 to 10, 9 to 4, 9 to 10)) {
+            val tile = camp01.initialTileAt(r, c)
+            assertEquals(TileKind.EMPTY, tile.kind, "Camp01 ($r,$c) 为可走空地")
+            assertTrue(tile.isPinTile, "Camp01 ($r,$c) 应识别为地面固定钉子")
+            assertFalse(camp01.isInitiallyBlocked(r, c), "钉子格不得阻挡角色通行")
+        }
+
+        // Camp15 (1,1) 是 2 血可推强力箱盖在 PinGround01 上，必须同时保留 MOVABLE_BOX 与 isPinTile
+        val camp15 = MapCatalog.byName.getValue("Camp15")
+        val camp15Cell = camp15.initialTileAt(1, 1)
+        assertEquals(TileKind.MOVABLE_BOX, camp15Cell.kind)
+        assertEquals(2, camp15Cell.durability)
+        assertTrue(camp15Cell.isPinTile)
+
+        val retroCamp01 = MapCatalog.byName.getValue("RetroCampN01")
+        assertTrue(retroCamp01.initialTileAt(0, 0).isPinTile)
+        assertTrue(retroCamp01.initialTileAt(8, 5).isPinTile)
+    }
+
+    @Test
     fun `multi-cell static buildings expand upward and rightward from bottom-left anchor`() {
         // Aqua01 (row=0, col=0) 放有 Tile30_Static/Rock07 (w=2, h=1)，右侧 (0,1) 在 .bin 中为 -1
         val aqua = MapCatalog.byName["Aqua01"]

@@ -876,12 +876,28 @@ class BattleSession(
         bombMoves[bombId] = next
         bombMoveSentAt[bombId] = now
 
-        // 更新服务端水泡状态: 滑行期间暂停倒计时, 到点后由 BattleSimulation.advanceBombs 续 2s 再引爆
+        // 更新服务端水泡状态: 滑行期间暂停倒计时, 到点后由 BattleSimulation.advanceBombs 续 2s 再引爆；
+        // 直线滑行踢泡 (kind in 4..7) 若途经固定钉子格，截断落点至首个钉子格并按比例缩放耗时（对齐 CA.exe sub_459C69）。
+        var simToRow = toX
+        var simToCol = toY
+        var simDurationMs = moveDuration.toLong()
+        if (kind in 4..7) {
+            val hitPacked = sim.board.findFirstPinTileOnRay(fromX, fromY, toX, toY)
+            if (hitPacked >= 0) {
+                val pinRow = hitPacked ushr 16
+                val pinCol = hitPacked and 0xFFFF
+                val totalSteps = kotlin.math.max(kotlin.math.abs(toX - fromX), kotlin.math.abs(toY - fromY)).coerceAtLeast(1)
+                val hitSteps = kotlin.math.max(kotlin.math.abs(pinRow - fromX), kotlin.math.abs(pinCol - fromY))
+                simToRow = pinRow
+                simToCol = pinCol
+                simDurationMs = moveDuration.toLong().coerceAtLeast(0L) * hitSteps / totalSteps
+            }
+        }
         sim.moveBomb(
             bombId = bombId,
-            toRow = toX,
-            toCol = toY,
-            moveDurationMs = moveDuration.toLong(),
+            toRow = simToRow,
+            toCol = simToCol,
+            moveDurationMs = simDurationMs,
             nowMs = now,
         )
 
@@ -1497,6 +1513,61 @@ class BattleSession(
             Logger.debug("[BattleAudit][op138] +${elapsedAuditMs()}ms 发射泡落地激活: bombId=$bombId state=1")
         }
         return true
+    }
+
+    /**
+     * 登记坦克发射型水泡（`C→S op 106` `bombFlags & 0x20`）：
+     * 客户端 `sub_5635FB` 上报的 `(landingRow, landingCol)` 不避让钉子，实际沿途遇到固定钉子格会立刻在钉子格截停引爆；
+     * 因此服务端沿 `origin -> landing` 检查首个钉子格，若命中则将水泡注册在该钉子格上并以飞行比例时长后落地即爆，
+     * 否则按常规发射泡登记并排程 [scheduleLaunchedBombActivation]。
+     */
+    fun addLaunchedBomb(
+        slotId: Int,
+        originRow: Int,
+        originCol: Int,
+        landingRow: Int,
+        landingCol: Int,
+        power: Int = 1,
+    ): Int {
+        assertInEventLoop()
+        if (isDestroyed) return -1
+        val hitPacked = sim.board.findFirstPinTileOnRay(originRow, originCol, landingRow, landingCol)
+        if (hitPacked < 0) {
+            val bombId = addBomb(
+                slotId = slotId,
+                gridX = landingRow,
+                gridY = landingCol,
+                isSpecial = true,
+                broadcastInitialState = false,
+                power = power,
+            )
+            if (bombId >= 0) {
+                // 等发射动画播完再落地激活; 引信不延长, 到点若泡已被提前引爆则跳过。
+                scheduleLaunchedBombActivation(bombId)
+            }
+            return bombId
+        }
+
+        val pinRow = hitPacked ushr 16
+        val pinCol = hitPacked and 0xFFFF
+        val totalSteps = kotlin.math.max(kotlin.math.abs(landingRow - originRow), kotlin.math.abs(landingCol - originCol)).coerceAtLeast(1)
+        val hitSteps = kotlin.math.max(kotlin.math.abs(pinRow - originRow), kotlin.math.abs(pinCol - originCol))
+        val travelMs = if (hitSteps == 0) {
+            0L
+        } else {
+            config.launchedBombActivationDelayMs.coerceAtLeast(0L) * hitSteps / totalSteps
+        }
+        return addBomb(
+            slotId = slotId,
+            gridX = pinRow,
+            gridY = pinCol,
+            isSpecial = true,
+            broadcastInitialState = false,
+            power = power,
+            isMoving = true,
+            fuseMs = travelMs,
+            landingFuseMs = 0L,
+        )
     }
 
     fun addBomb(

@@ -4,7 +4,7 @@ import bnbemu.domain.PlayerProfile
 import bnbemu.handler.battle.BombHitReq
 import bnbemu.handler.battle.SetBomberEventReq
 import bnbemu.packet.battle.SetBombState
-import bnbemu.packet.battle.bombFlagLaunched
+import bnbemu.packet.battle.BOMB_FLAG_LAUNCHED
 import bnbemu.server.BattleSession
 import bnbemu.server.Room
 import bnbemu.server.sim.SimBomb
@@ -209,7 +209,7 @@ class DartDetonationTest {
             bombToken = 40,
             originX = 6,
             originY = 1,
-            bombFlags = 1 or bombFlagLaunched,
+            bombFlags = 1 or BOMB_FLAG_LAUNCHED,
             landingX = 6,
             landingY = 10,
             launchDir = 2,
@@ -260,7 +260,7 @@ class DartDetonationTest {
             bombToken = 40,
             originX = 6,
             originY = 1,
-            bombFlags = 1 or bombFlagLaunched,
+            bombFlags = 1 or BOMB_FLAG_LAUNCHED,
             landingX = 6,
             landingY = 10,
             launchDir = 2,

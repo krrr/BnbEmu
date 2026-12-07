@@ -270,4 +270,34 @@ class SimBoardTest {
         assertEquals(0, board.tileHpAt(3, 4))
         assertEquals(TileKind.EMPTY, board.tileKindAt(3, 4))
     }
+
+    @Test
+    fun `pin tile survives box destruction or push and supports ray lookup`() {
+        val board = buildBoard { g ->
+            g[3 * 7 + 4] = InitialCellTile(TileKind.BOX, durability = 1, isPinTile = true)
+            g[3 * 7 + 5] = InitialCellTile(TileKind.EMPTY, isPinTile = true)
+            g[2 * 7 + 4] = InitialCellTile(TileKind.MOVABLE_BOX, durability = 1)
+        }
+        assertTrue(board.isPinTileAt(3, 4))
+        assertTrue(board.isPinTileAt(3, 5))
+        assertFalse(board.isPinTileAt(3, 3))
+
+        // 炸毁 (3,4) 上的箱子后，钉子属性必须依然保留
+        board.explodeAt(centerRow = 3, centerCol = 3, power = 1, nowMs = 1_000L)
+        assertEquals(TileKind.EMPTY, board.tileKindAt(3, 4))
+        assertTrue(board.isPinTileAt(3, 4))
+
+        // 推箱进出 (3,4) 也不得抹除钉子
+        board.onBoxMoved(fromRow = 2, fromCol = 4, toRow = 3, toCol = 4)
+        assertEquals(TileKind.MOVABLE_BOX, board.tileKindAt(3, 4))
+        assertTrue(board.isPinTileAt(3, 4))
+
+        // 射线查找第一颗钉子格
+        val hit = board.findFirstPinTileOnRay(fromRow = 3, fromCol = 1, toRow = 3, toCol = 6)
+        assertTrue(hit >= 0)
+        assertEquals(3, hit ushr 16)
+        assertEquals(4, hit and 0xFFFF)
+        assertEquals(-1, board.findFirstPinTileOnRay(fromRow = 1, fromCol = 1, toRow = 1, toCol = 6))
+        assertEquals(-1, board.findFirstPinTileOnRay(fromRow = 0, fromCol = 0, toRow = 3, toCol = 5))
+    }
 }

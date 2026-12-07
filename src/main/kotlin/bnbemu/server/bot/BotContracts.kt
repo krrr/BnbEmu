@@ -79,6 +79,9 @@ interface BattleObservationView {
     /** 可破坏方块当前剩余耐久（`0` 表示非可破坏格或越界；`>= 1` 表示尚需引爆次数）。 */
     fun tileHpAt(row: Int, col: Int): Int = if (isDestructible(row, col)) 1 else 0
 
+    /** 该格地面是否为固定钉子/地刺（放泡/落泡其上立即引爆，角色可正常行走）。 */
+    fun isPinTileAt(row: Int, col: Int): Boolean = false
+
     fun isCellBlocked(row: Int, col: Int): Boolean =
         !inBounds(row, col) || !tileKindAt(row, col).walkable
 

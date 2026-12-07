@@ -1,8 +1,10 @@
 package bnbemu.netty
 
+import bnbemu.data.MapCatalog
 import bnbemu.handler.battle.SetBomberEventReq
 import bnbemu.packet.battle.SetBomberEvent
 import bnbemu.packet.battle.SetBombState
+import bnbemu.packet.battle.BOMB_FLAG_LAUNCHED
 import bnbemu.domain.PlayerProfile
 import bnbemu.server.BattleSession
 import bnbemu.server.Room
@@ -254,6 +256,81 @@ class SetBomberEventTest {
 
             assertEquals(0, buf.readableBytes(), "残包必须被跳过, 不能抛异常断线")
             assertEquals(0, ch.outboundMessages().size, "残包不得回包")
+        } finally {
+            Room.leave()
+            ch.finish()
+        }
+    }
+
+    @Test
+    fun testLaunchedBombTruncatesToIntermediatePinTileWhileEchoingOriginalLanding() {
+        val cs = ClientSocket()
+        val ch = EmbeddedChannel(cs)
+        val room = Room.enter(Room(executor = ch.eventLoop()))
+        try {
+            val tester = PlayerService.registerProfile(PlayerProfile(userId = 1, username = "tester", charName = "tester"))
+            room.slots[0].assignHuman(tester.userId, cs)
+            room.mapId = MapCatalog.refByName("Camp01")!!.mapId
+            room.battleConfig.launchedBombActivationDelayMs = 600L
+            val battle = room.startGame()
+            assertTrue(battle.sim.board.isPinTileAt(3, 4), "Camp01 (3,4) 应为 PinGround01")
+            ch.outboundMessages().clear()
+
+            // C→S op 106 发射泡：origin=(3,1) -> landing=(3,7) dir=2，途中 (3,4) 有钉子
+            val bodyBuf = Unpooled.buffer()
+            with(SendPacketBase(bodyBuf)) {
+                Encode2(0)                 // contextSlot
+                Encode1(0)                 // slotId
+                Encode4(40)                // bombToken
+                Encode1(3)                 // originGridX (row)
+                Encode1(1)                 // originGridY (col)
+                Encode1(0)                 // isSquareExplosion
+                Encode1(1 or BOMB_FLAG_LAUNCHED)
+                Encode1(3)                 // landingGridX
+                Encode1(7)                 // landingGridY
+                Encode1(2)                 // launchDirection
+                Encode2(2000)              // flightRange
+            }
+            val rawBody = ByteArray(bodyBuf.readableBytes()).also { bodyBuf.readBytes(it) }
+            with(SetBomberEventReq) { Unpooled.wrappedBuffer(rawBody).handle(cs) }
+
+            val bombId = firstServerBombId
+            val sent = ch.outboundMessages().toList()
+            assertEquals(1, sent.size)
+            assertEquals(
+                encode(
+                    SetBomberEvent(
+                        slotId = 0,
+                        originGridX = 3,
+                        originGridY = 1,
+                        bombToken = 40,
+                        bombId = bombId,
+                        contextSlot = 0,
+                        bombFlags = 1 or BOMB_FLAG_LAUNCHED,
+                        landingGridX = 3,
+                        landingGridY = 7,
+                        launchDirection = 2,
+                    )
+                ).toHexString(),
+                encode(sent[0] as PKT).toHexString(),
+                "S→C op 139 必须原样回显客户端计算的终点 (3,7)"
+            )
+
+            // 服务端仿真层水泡必须截断在 (3,4) 钉子格并设为落地即爆
+            val bomb = awaitBomb(battle, bombId)
+            assertEquals(3, bomb.gridRow)
+            assertEquals(4, bomb.gridCol, "服务端落点必须截断至途中首个钉子格 (3,4)")
+            assertTrue(bomb.isMoving)
+            assertEquals(0L, bomb.landingFuseMs)
+            assertFalse(battle.launchedBombActivationPending(bombId), "命中钉子的发射泡由 advanceBombs 激活并引爆，不再另排程")
+
+            // 推进比例飞行时长 (600 * 3 / 6 = 300ms) 后落地即爆
+            val baseNow = battle.sim.nowMs
+            battle.sim.advanceBombsAt(baseNow + 299L)
+            assertNotNull(battle.getBomb(bombId), "到达钉子格前不得提前引爆")
+            battle.sim.advanceBombsAt(baseNow + 300L)
+            assertTrue(battle.getBomb(bombId) == null, "飞抵钉子格 (3,4) 必须立即引爆")
+            assertTrue(battle.sim.board.isCellOnFlame(3, 4, baseNow + 300L), "火焰必须以钉子格 (3,4) 为中心展开")
         } finally {
             Room.leave()
             ch.finish()

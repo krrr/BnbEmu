@@ -45,6 +45,10 @@ internal class BotSpaceTimeGrid {
     var hasObstacle = BooleanArray(0)
         private set
 
+    /** 每格地面是否为固定钉子/地刺（放泡/落泡其上立即引爆）。 */
+    var isPinTile = BooleanArray(0)
+        private set
+
     /** 每格当前活跃火焰剩余时间（ms）。 */
     var cellFlameRemMs = IntArray(0)
         private set
@@ -85,6 +89,7 @@ internal class BotSpaceTimeGrid {
             terrain = ByteArray(count)
             isMovableBox = BooleanArray(count)
             hasObstacle = BooleanArray(count)
+            isPinTile = BooleanArray(count)
             cellFlameRemMs = IntArray(count)
             boxDestroyMs = IntArray(count)
             bombAtCell = IntArray(count)
@@ -140,6 +145,7 @@ internal class BotSpaceTimeGrid {
                 if (movable) mBoxCount++
                 simBoxHp[idx] = if (kind.destructible) obs.tileHpAt(r, c).coerceAtLeast(1) else 0
                 hasObstacle[idx] = obs.hasObstacleAt(r, c)
+                isPinTile[idx] = obs.isPinTileAt(r, c)
                 val fRem = obs.flameRemainingMsAt(r, c).coerceIn(0, MAX_HORIZON_MS)
                 cellFlameRemMs[idx] = fRem
                 if (fRem > maxEvent) maxEvent = fRem
@@ -182,6 +188,7 @@ internal class BotSpaceTimeGrid {
             val rawRem = obs.bombRemainingMsAt(i)
             var effectiveRem = when {
                 cellFlameRemMs[cell] > 0 -> 0L
+                !obs.bombIsMovingAt(i) && isPinTile[cell] -> 0L
                 obs.bombIsMovingAt(i) -> rawRem + obs.bombLandingFuseMsAt(i)
                 obs.bombIsRemoteAt(i) -> min(rawRem, REMOTE_ASSUMED_MS)
                 else -> rawRem
@@ -207,7 +214,7 @@ internal class BotSpaceTimeGrid {
             bombCell[n] = extraCell1
             bombPower[n] = extraPower1.coerceIn(1, 15)
             bombOwner[n] = extraOwner1
-            bombExplodeMs[n] = if (cellFlameRemMs[extraCell1] > 0) 0 else extraFuseMs1.coerceIn(0, MAX_HORIZON_MS)
+            bombExplodeMs[n] = if (cellFlameRemMs[extraCell1] > 0 || isPinTile[extraCell1]) 0 else extraFuseMs1.coerceIn(0, MAX_HORIZON_MS)
             bombProcessed[n] = false
             bombAtCell[extraCell1] = n
             n++
@@ -218,7 +225,7 @@ internal class BotSpaceTimeGrid {
             bombCell[n] = extraCell2
             bombPower[n] = extraPower2.coerceIn(1, 15)
             bombOwner[n] = extraOwner2
-            bombExplodeMs[n] = if (cellFlameRemMs[extraCell2] > 0) 0 else extraFuseMs2.coerceIn(0, MAX_HORIZON_MS)
+            bombExplodeMs[n] = if (cellFlameRemMs[extraCell2] > 0 || isPinTile[extraCell2]) 0 else extraFuseMs2.coerceIn(0, MAX_HORIZON_MS)
             bombProcessed[n] = false
             bombAtCell[extraCell2] = n
             n++

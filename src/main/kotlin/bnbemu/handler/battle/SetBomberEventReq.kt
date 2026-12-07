@@ -6,7 +6,7 @@ import bnbemu.netty.Decode2
 import bnbemu.netty.Decode4
 import bnbemu.netty.PKTHandler
 import bnbemu.packet.battle.SetBomberEvent
-import bnbemu.packet.battle.bombFlagLaunched
+import bnbemu.packet.battle.BOMB_FLAG_LAUNCHED
 import bnbemu.server.Room
 import org.tinylog.kotlin.Logger
 
@@ -62,7 +62,7 @@ val SetBomberEventReq = PKTHandler { c ->
     val isSquareExplosion = Decode1
     val bombFlags = Decode1
 
-    val isLaunchedBomb = (bombFlags and bombFlagLaunched) != 0
+    val isLaunchedBomb = (bombFlags and BOMB_FLAG_LAUNCHED) != 0
     val isRemoteBomb = (bombFlags and 0x40) != 0
     // 残包防御: 标志声明了扩展但字节不足时退回发射点, 不能越界读导致 exceptionCaught 断线。
     // 注意回显包仍按 isLaunchedBomb 补 3B (由 bombFlags 决定), 保证客户端读序始终对齐。
@@ -82,15 +82,26 @@ val SetBomberEventReq = PKTHandler { c ->
     }
 
     val power = (bombFlags and 0x0F).coerceAtLeast(1)
-    val bombId = battle.addBomb(
-        slotId = slotId,
-        gridX = landingGridX,
-        gridY = landingGridY,
-        isSpecial = isLaunchedBomb,
-        broadcastInitialState = false,
-        power = power,
-        isRemote = isRemoteBomb,
-    )
+    val bombId = if (isLaunchedBomb) {
+        battle.addLaunchedBomb(
+            slotId = slotId,
+            originRow = originGridX,
+            originCol = originGridY,
+            landingRow = landingGridX,
+            landingCol = landingGridY,
+            power = power,
+        )
+    } else {
+        battle.addBomb(
+            slotId = slotId,
+            gridX = landingGridX,
+            gridY = landingGridY,
+            isSpecial = false,
+            broadcastInitialState = false,
+            power = power,
+            isRemote = isRemoteBomb,
+        )
+    }
 
     if (bombId < 0) {
         Logger.warn(
@@ -125,9 +136,4 @@ val SetBomberEventReq = PKTHandler { c ->
     )
 
     battle.broadcast(pkt)
-
-    if (isLaunchedBomb) {
-        // 等发射动画播完再落地激活; 引信不延长, 到点若泡已被提前引爆则跳过。
-        battle.scheduleLaunchedBombActivation(bombId)
-    }
 }

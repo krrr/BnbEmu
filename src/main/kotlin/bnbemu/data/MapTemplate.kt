@@ -58,13 +58,14 @@ data class InitialCellTile(
     val kind: TileKind = TileKind.EMPTY,
     val durability: Int = 0,
     val blockTileId: Int = -1,
+    val isPinTile: Boolean = false,
 ) {
     val walkable: Boolean get() = kind.walkable
     val destructible: Boolean get() = kind.destructible
     val blocksFlame: Boolean get() = kind.blocksFlame
 
     companion object {
-        val EMPTY = InitialCellTile(kind = TileKind.EMPTY, durability = 0, blockTileId = -1)
+        val EMPTY = InitialCellTile(kind = TileKind.EMPTY, durability = 0, blockTileId = -1, isPinTile = false)
     }
 }
 
@@ -240,11 +241,13 @@ data class MapTemplate(
                         r.bytes(linkCount * 16)
                     }
                     if (r.remaining >= tileBytes) {
+                        val rawGroundIds = IntArray(safeWidth * safeHeight) { -1 }
                         val rawBlockIds = IntArray(safeWidth * safeHeight) { -1 }
                         for (row in 0 until safeHeight) {
                             for (col in 0 until safeWidth) {
-                                r.int() // groundTileId
-                                rawBlockIds[row * safeWidth + col] = r.int()
+                                val cellIdx = row * safeWidth + col
+                                rawGroundIds[cellIdx] = r.int()
+                                rawBlockIds[cellIdx] = r.int()
                             }
                         }
                         // 结合 ObjectTable + TileInfoList 解析精细地形：
@@ -284,6 +287,13 @@ data class MapTemplate(
                                         blockTileId = blockTileId,
                                     )
                                 }
+                            }
+                        }
+                        // 叠加 ground 层固定钉子属性（与 block 层正交，如 Camp15 强力箱下埋设的 PinGround01）
+                        for (cellIdx in 0 until safeWidth * safeHeight) {
+                            val groundId = rawGroundIds[cellIdx]
+                            if (groundId >= 0 && tileInfoResolver(groundId)?.isPinTile == true) {
+                                tiles[cellIdx] = tiles[cellIdx].copy(isPinTile = true)
                             }
                         }
                         itemTable = parseTrailingItemTable(r)

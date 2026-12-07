@@ -24,6 +24,8 @@ class SimBoard(
     private val tileKindOrd = ByteArray(cellCount)
     private val tileHp = ByteArray(cellCount)
     private val blockTileId = ShortArray(cellCount) { -1 }
+    /** ground 层固定钉子/地刺格（与 block 层正交；箱子被炸开/推走后钉子依然保留）。 */
+    private val pinTileAtCell = BooleanArray(cellCount)
     /**
      * 可移动箱子在客户端 `CGameMap` 数组 (`map + 0x19A23C + 4*seq`) 中的 0-based 序号（非可推箱为 `-1`）。
      * 开局按行主序 (`row * width + col`) 为所有 [TileKind.MOVABLE_BOX] 顺序编号，与 CA.exe `LoadMap` 完全一致；
@@ -102,6 +104,7 @@ class SimBoard(
             tileKindOrd[idx] = src.kind.ordinal.toByte()
             tileHp[idx] = src.durability.coerceIn(0, 127).toByte()
             blockTileId[idx] = src.blockTileId.toShort()
+            pinTileAtCell[idx] = src.isPinTile
             movableBoxSeqAtCell[idx] = if (src.kind == TileKind.MOVABLE_BOX) nextMovableBoxSeq++ else -1
             boxSlideUntilAtCell[idx] = 0L
             hiddenItemSeq[idx] = (hidden?.itemSeq ?: -1).toShort()
@@ -153,6 +156,34 @@ class SimBoard(
     fun tileHpAt(row: Int, col: Int): Int {
         if (!inBounds(row, col)) return 0
         return tileHp[cellIndex(row, col)].toInt()
+    }
+
+    fun isPinTileAt(row: Int, col: Int): Boolean =
+        inBounds(row, col) && pinTileAtCell[cellIndex(row, col)]
+
+    fun isPinTileAtIndex(idx: Int): Boolean =
+        idx in 0 until cellCount && pinTileAtCell[idx]
+
+    /**
+     * 沿 `(fromRow, fromCol) -> (toRow, toCol)` 的正交射线（含首尾）查找第一颗固定钉子格。
+     * 命中返回打包坐标 `(row shl 16) or col`（无堆分配），未命中或非正交路径返回 `-1`。
+     */
+    fun findFirstPinTileOnRay(fromRow: Int, fromCol: Int, toRow: Int, toCol: Int): Int {
+        val dr = toRow - fromRow
+        val dc = toCol - fromCol
+        if (dr != 0 && dc != 0) return -1
+        val stepR = dr.compareTo(0)
+        val stepC = dc.compareTo(0)
+        val steps = kotlin.math.max(kotlin.math.abs(dr), kotlin.math.abs(dc))
+        for (s in 0..steps) {
+            val r = fromRow + stepR * s
+            val c = fromCol + stepC * s
+            if (!inBounds(r, c)) break
+            if (pinTileAtCell[cellIndex(r, c)]) {
+                return (r shl 16) or (c and 0xFFFF)
+            }
+        }
+        return -1
     }
 
     fun movableBoxSeqAt(row: Int, col: Int): Int {
@@ -443,6 +474,7 @@ class SimBoard(
             dangerBlastLens[n] = len
             dangerExpire[n] = when {
                 danger[cell] == 0 -> nowMs
+                !b.isMoving && pinTileAtCell[cell] -> nowMs
                 b.isRemote -> nowMs + REMOTE_BOMB_ASSUMED_DANGER_MS
                 else -> b.expireAtMs
             }
