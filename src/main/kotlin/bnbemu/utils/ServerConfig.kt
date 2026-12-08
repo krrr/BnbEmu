@@ -184,6 +184,11 @@ object ServerConfig {
         BattleConfig(
             sim = defaults.sim.copy(
                 bombFuseMs = map.long("bombFuseMs", defaults.sim.bombFuseMs, sourceName),
+                launchedBombActivationDelayMs = map.long(
+                    "launchedBombActivationDelayMs",
+                    defaults.sim.launchedBombActivationDelayMs,
+                    sourceName,
+                ),
                 matchTimeoutMs = map.long("matchTimeoutMs", defaults.sim.matchTimeoutMs, sourceName),
                 gameOverDelayMs = map.long("gameOverDelayMs", defaults.sim.gameOverDelayMs, sourceName),
                 enableDeathItemDrop = map.bool("enableDeathItemDrop", defaults.sim.enableDeathItemDrop, sourceName),
@@ -191,11 +196,6 @@ object ServerConfig {
             ),
             resultReturnDelayMs = map.long("resultReturnDelayMs", defaults.resultReturnDelayMs, sourceName),
             reenterRoomAfterBack = map.bool("reenterRoomAfterBack", defaults.reenterRoomAfterBack, sourceName),
-            launchedBombActivationDelayMs = map.long(
-                "launchedBombActivationDelayMs",
-                defaults.launchedBombActivationDelayMs,
-                sourceName,
-            ),
             movableBoxDedupeWindowMs = map.long(
                 "movableBoxDedupeWindowMs",
                 defaults.movableBoxDedupeWindowMs,

@@ -19,6 +19,8 @@ import bnbemu.server.sim.SimPhase
 import bnbemu.server.sim.SimSlotSpec
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -761,5 +763,91 @@ class BattleSimulationTest {
         assertEquals(listOf(21), detonated, "explodeAt(applyChain=true) 必须连锁引爆 Bot 泡 21")
         assertTrue(sim.findBombById(21) == null)
         assertTrue(sim.findBombById(22) != null, "真人泡 22 不得被服务端抢跑连锁")
+    }
+
+    @Test
+    fun `registerLaunchedBomb handles pin truncation without state 1 and non-pin landing activation preserving total fuse`() {
+        val sim = BattleSimulation(
+            width = 9,
+            height = 7,
+            config = SimConfig(
+                bombFuseMs = 2_800L,
+                launchedBombActivationDelayMs = 500L,
+            ),
+        )
+        val grid = openGrid { g ->
+            g[3 * 9 + 4] = InitialCellTile(TileKind.EMPTY, isPinTile = true)
+        }
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, isSimulated = true),
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = true),
+            ),
+        )
+
+        val stateEvents = mutableListOf<Pair<Int, Int>>()
+        val sink = object : BattleEventSink {
+            override fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {
+                stateEvents += bombId to newState
+            }
+        }
+
+        // 1) 未命中钉子的发射泡：飞行 500ms 触发 state=1 落地激活，总引信保持 2800ms
+        val normalBomb = sim.registerLaunchedBomb(
+            bombId = 100,
+            ownerSlotId = 0,
+            originRow = 1,
+            originCol = 1,
+            landingRow = 1,
+            landingCol = 6,
+            power = 2,
+        )
+        assertNotNull(normalBomb)
+        assertEquals(1, normalBomb!!.gridRow)
+        assertEquals(6, normalBomb.gridCol)
+        assertTrue(normalBomb.isMoving)
+        assertEquals(2_300L, normalBomb.landingFuseMs)
+        // 飞行未结束前，危险图仍按落地+剩余引信=2800ms 计
+        assertEquals(2_800, sim.observationView(0).dangerAt(1, 6))
+
+        sim.advanceBombsAt(499L, sink)
+        assertTrue(stateEvents.isEmpty(), "飞行未满 activationDelayMs 前不得触发 state=1")
+        sim.advanceBombsAt(500L, sink)
+        assertEquals(listOf(100 to 1), stateEvents, "飞行结束必须由仿真内核触发 state=1 落地激活")
+        val activated = sim.findBombById(100)!!
+        assertFalse(activated.isMoving)
+        assertEquals(1, activated.state)
+
+        sim.advanceBombsAt(2_799L, sink)
+        assertNotNull(sim.findBombById(100), "总引信 2800ms 到点前不得提前引爆")
+        sim.advanceBombsAt(2_800L, sink)
+        assertEquals(listOf(100 to 1, 100 to 0), stateEvents, "总引信 2800ms 到点必须正常引爆")
+        assertEquals(null, sim.findBombById(100))
+
+        // 2) 途中经过 (3,4) 钉子格的发射泡：截断到 (3,4) 且命中后只发 state=0（绝不发 state=1）
+        stateEvents.clear()
+        val baseNow = sim.nowMs
+        val expectedHitMs = BattleSimulation.estimateClientLaunchedBombPinHitMs(3, 1, 3, 7, 3, 4)
+        val pinBomb = sim.registerLaunchedBomb(
+            bombId = 101,
+            ownerSlotId = 0,
+            originRow = 3,
+            originCol = 1,
+            landingRow = 3,
+            landingCol = 7,
+            power = 1,
+        )
+        assertNotNull(pinBomb)
+        assertEquals(3, pinBomb!!.gridRow)
+        assertEquals(4, pinBomb.gridCol)
+        assertTrue(pinBomb.isMoving)
+        assertEquals(0L, pinBomb.landingFuseMs)
+
+        sim.advanceBombsAt(baseNow + expectedHitMs - 1L, sink)
+        assertTrue(stateEvents.isEmpty())
+        sim.advanceBombsAt(baseNow + expectedHitMs, sink)
+        assertEquals(listOf(101 to 0), stateEvents, "命中钉子格的发射泡必须跳过 state=1 直接引爆")
+        assertNull(sim.findBombById(101))
     }
 }

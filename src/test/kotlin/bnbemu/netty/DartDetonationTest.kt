@@ -167,7 +167,7 @@ class DartDetonationTest {
     }
 
     private fun withHumanClient(
-        activationDelayMs: Long = room.battleConfig.launchedBombActivationDelayMs,
+        activationDelayMs: Long = room.battleConfig.sim.launchedBombActivationDelayMs,
         block: (ClientSocket, EmbeddedChannel, BattleSession) -> Unit,
     ) {
         val cs = ClientSocket()
@@ -176,7 +176,7 @@ class DartDetonationTest {
             room = Room.enter(Room(executor = clientCh.eventLoop()))
             val tester = PlayerService.registerProfile(PlayerProfile(userId = 1, username = "tester", charName = "tester"))
             room.slots[0].assignHuman(tester.userId, cs)
-            room.battleConfig.launchedBombActivationDelayMs = activationDelayMs
+            room.battleConfig.sim = room.battleConfig.sim.copy(launchedBombActivationDelayMs = activationDelayMs)
             val activeBattle = room.startGame()
             clientCh.outboundMessages().clear()
             block(cs, clientCh, activeBattle)

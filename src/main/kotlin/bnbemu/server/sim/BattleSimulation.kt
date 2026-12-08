@@ -1497,6 +1497,92 @@ class BattleSimulation(
         return bombId
     }
 
+    /**
+     * 登记发射型水泡（如坦克炮泡 / `C→S op 106 bombFlags & 0x20`）：
+     * - 沿 `origin -> landing` 检查首个固定钉子格（[SimBoard.findFirstPinTileOnRay]）：
+     *   - 命中钉子格：落点截断至 `(pinRow, pinCol)`，登记为 `isMoving = true`、`landingFuseMs = 0L`，
+     *     飞行耗时为 [estimateClientLaunchedBombPinHitMs] + `pinFallbackMarginMs`，到点由 [advanceBombs]
+     *     直接引爆（跳过 `state=1` 避免客户端瞬移回远端墙前落点）；
+     *   - 未命中钉子格：落点为 `(landingRow, landingCol)`；
+     *     - `deferLandingActivationToCaller == false`（默认，供纯仿真与服务端 Bot 使用）：
+     *       登记为 `isMoving = true`，飞行 `activationDelayMs` 后由 [advanceBombs] 触发
+     *       `onBombStateChanged(id, owner, 1)` 落地激活，并续命 `(totalFuseMs - activationDelayMs).coerceAtLeast(0L)`
+     *       保证总引信仍为 `totalFuseMs`；
+     *     - `deferLandingActivationToCaller == true`（在线真人客户端路径，沿用独立 `op 138 state=1` 排程）：
+     *       按 `isMoving = false`、`isSpecial = true` 登记，总引信 `totalFuseMs`，由调用方自行排程落地激活。
+     */
+    fun registerLaunchedBomb(
+        bombId: Int,
+        ownerSlotId: Int,
+        originRow: Int,
+        originCol: Int,
+        landingRow: Int,
+        landingCol: Int,
+        power: Int = 1,
+        totalFuseMs: Long = config.bombFuseMs,
+        activationDelayMs: Long = config.launchedBombActivationDelayMs,
+        pinFallbackMarginMs: Long = 0L,
+        deferLandingActivationToCaller: Boolean = false,
+    ): SimBomb? {
+        val effPower = power.coerceAtLeast(1)
+        val effTotalFuseMs = totalFuseMs.coerceAtLeast(0L)
+        val hitPacked = board.findFirstPinTileOnRay(originRow, originCol, landingRow, landingCol)
+        if (hitPacked < 0) {
+            // 真实客户端的情况，等它自己上报
+            if (deferLandingActivationToCaller) {
+                return registerBomb(
+                    bombId = bombId,
+                    ownerSlotId = ownerSlotId,
+                    row = landingRow,
+                    col = landingCol,
+                    power = effPower,
+                    fuseMs = effTotalFuseMs,
+                    isMoving = false,
+                    isRemote = false,
+                    isSpecial = true,
+                )
+            }
+            val flightMs = activationDelayMs.coerceAtLeast(0L)
+            val remainingLandingFuseMs = (effTotalFuseMs - flightMs).coerceAtLeast(0L)
+            return registerBomb(
+                bombId = bombId,
+                ownerSlotId = ownerSlotId,
+                row = landingRow,
+                col = landingCol,
+                power = effPower,
+                fuseMs = flightMs,
+                landingFuseMs = remainingLandingFuseMs,
+                isMoving = true,
+                isRemote = false,
+                isSpecial = true,
+            )
+        }
+
+        val pinRow = hitPacked ushr 16
+        val pinCol = hitPacked and 0xFFFF
+        val clientHitMs = estimateClientLaunchedBombPinHitMs(
+            originRow = originRow,
+            originCol = originCol,
+            landingRow = landingRow,
+            landingCol = landingCol,
+            pinRow = pinRow,
+            pinCol = pinCol,
+        )
+        val travelMs = clientHitMs + pinFallbackMarginMs.coerceAtLeast(0L)
+        return registerBomb(
+            bombId = bombId,
+            ownerSlotId = ownerSlotId,
+            row = pinRow,
+            col = pinCol,
+            power = effPower,
+            fuseMs = travelMs,
+            landingFuseMs = 0L,
+            isMoving = true,
+            isRemote = false,
+            isSpecial = true,
+        )
+    }
+
     /** 通用放泡登记（供在线真人/脚本/怪物水泡共用）。 */
     fun registerBomb(
         bombId: Int,
@@ -2225,6 +2311,69 @@ class BattleSimulation(
                     isPracticeMode = isPracticeMode,
                     startNowMs = startNowMs,
                 )
+            }
+        }
+
+        /**
+         * 按真端 `CA.exe sub_45A633 + sub_459C69 + sub_4741C5` 估算发射泡从 `origin` 飞往 `landing`
+         * 途中首次触发 `(pinRow, pinCol)` 钉子判定的时间（ms）。
+         */
+        fun estimateClientLaunchedBombPinHitMs(
+            originRow: Int,
+            originCol: Int,
+            landingRow: Int,
+            landingCol: Int,
+            pinRow: Int,
+            pinCol: Int,
+        ): Long {
+            val cell = SimConfig.CELL_PX
+            var curX = originCol * cell
+            var curY = originRow * cell + (cell - 1)
+            val dstX = landingCol * cell
+            val dstY = landingRow * cell + (cell - 1)
+            var ticks = 0
+            while (ticks < 60) {
+                ticks++
+                if (curY / cell == pinRow && curX / cell == pinCol) {
+                    return ticks * SimConfig.CLIENT_TICK_MS
+                }
+                if (curX == dstX && curY == dstY) {
+                    break
+                }
+                val stepX = clientLaunchStepPx(curX, dstX)
+                val stepY = clientLaunchStepPx(curY, dstY)
+                if (dstX < curX) {
+                    curX -= stepX
+                    if (stepX > cell && curX / cell + 1 == pinCol && curY / cell == pinRow) {
+                        curX = pinCol * cell
+                    }
+                } else if (dstX > curX) {
+                    curX += stepX
+                    if (stepX > cell && curX / cell - 1 == pinCol && curY / cell == pinRow) {
+                        curX = pinCol * cell
+                    }
+                } else if (dstY > curY) {
+                    curY += stepY
+                    if (stepY > cell && curY / cell - 1 == pinRow && curX / cell == pinCol) {
+                        curY = pinRow * cell
+                    }
+                } else if (dstY < curY) {
+                    curY -= stepY
+                    if (stepY > cell && curY / cell + 1 == pinRow && curX / cell == pinCol) {
+                        curY = pinRow * cell
+                    }
+                }
+            }
+            return ticks * SimConfig.CLIENT_TICK_MS
+        }
+
+        private fun clientLaunchStepPx(cur: Int, dst: Int): Int {
+            val dist = kotlin.math.abs(dst - cur)
+            return when {
+                dist > 520 -> 40
+                dist > 152 -> (dist - 1) / 8 + 1
+                dist > 20 -> 20
+                else -> dist
             }
         }
     }

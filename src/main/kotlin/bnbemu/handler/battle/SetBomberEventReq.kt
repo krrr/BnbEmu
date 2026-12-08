@@ -43,7 +43,7 @@ import org.tinylog.kotlin.Logger
 //      · sub_534B18 的 state=1 分支正好调 sub_45976E(v7,-1) 设 +192=1、清 +292、sub_560693 占格,
 //        且不覆盖 bombId (a2 == -1 时不写 +0x90), 所以后续 state=0 仍可按同一 id 找到这颗泡。
 //      · 顺序上 op139 必须先到 (创建/匹配水泡), state=1 后到。但不能紧跟着发 —— 会截断发射动画,
-//        所以由 BattleSession.scheduleLaunchedBombActivation 延时 BattleConfig.launchedBombActivationDelayMs
+//        所以由 BattleSession.scheduleLaunchedBombActivation 延时 SimConfig.launchedBombActivationDelayMs
 //        (默认 500ms) 下发; **不改 expireAt**, 2.8s 引信仍从收到 op106 起算。到点若水泡已被提前引爆
 //        (飞镖/钉子 BattleSession.onObjectHit 或 onTick 到期移除) 则 BattleSession.activateLaunchedBomb
 //        直接跳过, 不给死泡发激活包。

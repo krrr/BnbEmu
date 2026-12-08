@@ -189,7 +189,7 @@ internal class BotSpaceTimeGrid {
             var effectiveRem = when {
                 cellFlameRemMs[cell] > 0 -> 0L
                 !obs.bombIsMovingAt(i) && isPinTile[cell] -> 0L
-                obs.bombIsMovingAt(i) -> rawRem + obs.bombLandingFuseMsAt(i)
+                obs.bombIsMovingAt(i) -> rawRem + if (isPinTile[cell]) 0L else obs.bombLandingFuseMsAt(i)
                 obs.bombIsRemoteAt(i) -> min(rawRem, REMOTE_ASSUMED_MS)
                 else -> rawRem
             }.coerceIn(0L, MAX_HORIZON_MS.toLong()).toInt()

@@ -475,6 +475,7 @@ class SimBoard(
             dangerExpire[n] = when {
                 danger[cell] == 0 -> nowMs
                 !b.isMoving && pinTileAtCell[cell] -> nowMs
+                b.isMoving -> b.expireAtMs + if (pinTileAtCell[cell]) 0L else b.landingFuseMs
                 b.isRemote -> nowMs + REMOTE_BOMB_ASSUMED_DANGER_MS
                 else -> b.expireAtMs
             }

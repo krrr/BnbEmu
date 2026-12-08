@@ -19,14 +19,6 @@ data class BattleConfig(
     var resultReturnDelayMs: Long = 7000L,
     /** op155 之后是否补推整条房间链（重建房主位/座位/房间对象） */
     var reenterRoomAfterBack: Boolean = true,
-    /**
-     * 发射型水泡 (坦克炮泡) 的「落地激活」延时 (ms)。
-     *
-     * op139 的 sub_4598AB 会把泡置成 +192=0 未激活 / +292=1 飞行中, 必须等发射动画播完
-     * 再补 S→C op 138 state=1 (sub_534B18 -> sub_45976E) 才能被之后的 state=0 引爆。
-     * 立即发会截断动画; 这里刻意不改 expireAt, 引信仍从收到 C→S op106 起算 2.8s。
-     */
-    var launchedBombActivationDelayMs: Long = 500L,
     /** 推箱子同动作去重窗口 (ms); 取值理由见 [BattleSession.onMovableBoxPush] 上方注释 */
     var movableBoxDedupeWindowMs: Long = 400L,
     /** 踢/推水泡同动作去重窗口 (ms); 取值理由见 [BattleSession.BombMoveState] 上方注释 */

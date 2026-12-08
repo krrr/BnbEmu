@@ -54,6 +54,11 @@ data class SimConfig(
     val boxSlideMs: Long = DEFAULT_BOX_SLIDE_MS,
     /** 飞/踢水泡落地后的续命引信（ms）。 */
     val defaultLandingFuseMs: Long = 2_000L,
+    /**
+     * 发射型水泡（坦克炮泡）的「落地激活」延时（ms）：
+     * 飞行动画播完后切为已激活（`state=1`），并继续沿用总引信剩余时长。
+     */
+    val launchedBombActivationDelayMs: Long = DEFAULT_LAUNCHED_BOMB_ACTIVATION_DELAY_MS,
     /** 对局超时上限（ms，<= 0 表示不超时）。 */
     val matchTimeoutMs: Long = DEFAULT_MATCH_TIMEOUT_MS,
     /** 终局结算缓冲期（ms；0 表示命中终局条件当帧立即完成结算，无头推荐 0）。 */
@@ -79,6 +84,7 @@ data class SimConfig(
         const val DEFAULT_SHIELD_FLASH_MS = BattleAttrCatalog.DEFAULT_SHIELD_FLASH_MS
         const val DEFAULT_BOX_PUSH_HOLD_MS = 180L
         const val DEFAULT_BOX_SLIDE_MS = 300L
+        const val DEFAULT_LAUNCHED_BOMB_ACTIVATION_DELAY_MS = 500L
         const val DEFAULT_DEATH_DROP_PERCENT = BattleAttrCatalog.DEFAULT_DEATH_DROP_PERCENT
         const val CELL_PX = 40
         const val DEFAULT_BOARD_COLS = 15

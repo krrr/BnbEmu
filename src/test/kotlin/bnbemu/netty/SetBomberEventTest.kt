@@ -8,6 +8,7 @@ import bnbemu.packet.battle.BOMB_FLAG_LAUNCHED
 import bnbemu.domain.PlayerProfile
 import bnbemu.server.BattleSession
 import bnbemu.server.Room
+import bnbemu.server.sim.BattleSimulation
 import bnbemu.server.sim.SimBomb
 import bnbemu.server.sim.SimConfig
 import bnbemu.service.PlayerService
@@ -74,7 +75,7 @@ class SetBomberEventTest {
         try {
             val tester = PlayerService.registerProfile(PlayerProfile(userId = 1, username = "tester", charName = "tester"))
             room.slots[0].assignHuman(tester.userId, cs)
-            room.battleConfig.launchedBombActivationDelayMs = 60_000L
+            room.battleConfig.sim = room.battleConfig.sim.copy(launchedBombActivationDelayMs = 60_000L)
             val battle = room.startGame()
             ch.outboundMessages().clear()
 
@@ -272,7 +273,7 @@ class SetBomberEventTest {
             val tester = PlayerService.registerProfile(PlayerProfile(userId = 1, username = "tester", charName = "tester"))
             room.slots[0].assignHuman(tester.userId, cs)
             room.mapId = MapCatalog.refByName("Camp01")!!.mapId
-            room.battleConfig.launchedBombActivationDelayMs = 600L
+            room.battleConfig.sim = room.battleConfig.sim.copy(launchedBombActivationDelayMs = 600L)
             val battle = room.startGame()
             assertTrue(battle.sim.board.isPinTileAt(3, 4), "Camp01 (3,4) 应为 PinGround01")
             ch.outboundMessages().clear()
@@ -326,7 +327,7 @@ class SetBomberEventTest {
             assertFalse(battle.launchedBombActivationPending(bombId), "命中钉子的发射泡由 advanceBombs 兜底引爆，不再另排程")
 
             // 推进真实客户端飞行耗时 (180ms) + 兜底宽限 (200ms) = 380ms 后落地即爆
-            val expectedTravelMs = BattleSession.estimateClientLaunchedBombPinHitMs(3, 1, 3, 7, 3, 4) +
+            val expectedTravelMs = BattleSimulation.estimateClientLaunchedBombPinHitMs(3, 1, 3, 7, 3, 4) +
                 BattleSession.LAUNCHED_BOMB_PIN_FALLBACK_MARGIN_MS
             assertEquals(380L, expectedTravelMs)
             val baseNow = battle.sim.nowMs

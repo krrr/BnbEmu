@@ -132,7 +132,7 @@ class BattleSessionLifecycleTest {
 
     @Test
     fun `destroyed battle cancels pending scheduled tasks without leaking packets`() {
-        room.battleConfig.launchedBombActivationDelayMs = 80L
+        room.battleConfig.sim = room.battleConfig.sim.copy(launchedBombActivationDelayMs = 80L)
         val battle = room.startGame()
         battle.addBomb(slotId = 0, gridX = 3, gridY = 3, isSpecial = true, bombId = 40, broadcastInitialState = false)
         battle.addBomb(slotId = 0, gridX = 5, gridY = 5, isSpecial = false, bombId = 41, broadcastInitialState = false)
@@ -209,6 +209,7 @@ class BattleSessionLifecycleTest {
         val copied = base.copy()
         copied.sim = copied.sim.copy(
             bombFuseMs = 2_400L,
+            launchedBombActivationDelayMs = 350L,
             matchTimeoutMs = 45_000L,
             gameOverDelayMs = 0L,
             enableDeathItemDrop = false,
@@ -218,12 +219,14 @@ class BattleSessionLifecycleTest {
 
         // 写入仅替换当前副本的 sim，不影响原配置
         assertEquals(2_800L, base.sim.bombFuseMs)
+        assertEquals(500L, base.sim.launchedBombActivationDelayMs)
         assertEquals(180_000L, base.sim.matchTimeoutMs)
         assertEquals(1_000L, base.sim.gameOverDelayMs)
         assertTrue(base.sim.enableDeathItemDrop)
         assertEquals(570L, base.sim.flameWindowMs)
 
         assertEquals(2_400L, copied.sim.bombFuseMs)
+        assertEquals(350L, copied.sim.launchedBombActivationDelayMs)
         assertEquals(45_000L, copied.sim.matchTimeoutMs)
         assertEquals(0L, copied.sim.gameOverDelayMs)
         assertFalse(copied.sim.enableDeathItemDrop)
@@ -233,12 +236,14 @@ class BattleSessionLifecycleTest {
         // 房间与 BattleSession 直接沿用 sim 组合字段
         room.battleConfig.sim = room.battleConfig.sim.copy(
             bombFuseMs = 2_200L,
+            launchedBombActivationDelayMs = 420L,
             flameWindowMs = 666L,
             gameOverDelayMs = 0L,
             deathDropPercent = 90,
         )
         val battle = room.startGame()
         assertEquals(2_200L, battle.sim.config.bombFuseMs)
+        assertEquals(420L, battle.sim.config.launchedBombActivationDelayMs)
         assertEquals(666L, battle.sim.config.flameWindowMs)
         assertEquals(0L, battle.sim.config.gameOverDelayMs)
         assertEquals(90, battle.sim.config.deathDropPercent)
@@ -251,6 +256,7 @@ class BattleSessionLifecycleTest {
                 """
                 battle:
                   bombFuseMs: 3100
+                  launchedBombActivationDelayMs: 620
                   matchTimeoutMs: 90000
                   gameOverDelayMs: 250
                   enableDeathItemDrop: false
@@ -258,6 +264,7 @@ class BattleSessionLifecycleTest {
                 """.trimIndent()
             )
             assertEquals(3_100L, loaded.battle.sim.bombFuseMs)
+            assertEquals(620L, loaded.battle.sim.launchedBombActivationDelayMs)
             assertEquals(90_000L, loaded.battle.sim.matchTimeoutMs)
             assertEquals(250L, loaded.battle.sim.gameOverDelayMs)
             assertFalse(loaded.battle.sim.enableDeathItemDrop)

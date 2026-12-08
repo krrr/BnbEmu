@@ -1484,7 +1484,7 @@ class BattleSession(
     fun scheduleLaunchedBombActivation(bombId: Int) {
         assertInEventLoop()
         if (isDestroyed) return
-        val delay = config.launchedBombActivationDelayMs.coerceAtLeast(0)
+        val delay = config.sim.launchedBombActivationDelayMs.coerceAtLeast(0)
         launchedBombActivations[bombId]?.cancel(false)
         launchedBombActivations[bombId] = executor.schedule(
             { activateLaunchedBomb(bombId) },
@@ -1518,10 +1518,8 @@ class BattleSession(
 
     /**
      * 登记坦克发射型水泡（`C→S op 106` `bombFlags & 0x20`）：
-     * 客户端 `sub_5635FB` 上报的 `(landingRow, landingCol)` 不避让钉子，实际沿途遇到固定钉子格会立刻在钉子格截停引爆；
-     * 因此服务端沿 `origin -> landing` 检查首个钉子格，若命中则将水泡注册在该钉子格上并按真端 `sub_459C69`
-     * 飞行耗时（外加真人 `op 108` 网络往返兜底缓冲）设为主动引爆兜底定时，避免服务端抢跑下发包覆盖客户端钉子命中；
-     * 否则按常规发射泡登记并排程 [scheduleLaunchedBombActivation]。
+     * 射线截断、飞行耗时估算与落地激活状态机已下沉至 [BattleSimulation.registerLaunchedBomb]；
+     * 在线真人路径在此额外补充 `op 108` 兜底宽限，并对未命中钉子的水泡排程延时 `op 138 state=1`（[scheduleLaunchedBombActivation]）。
      */
     fun addLaunchedBomb(
         slotId: Int,
@@ -1533,46 +1531,35 @@ class BattleSession(
     ): Int {
         assertInEventLoop()
         if (isDestroyed) return -1
-        val hitPacked = sim.board.findFirstPinTileOnRay(originRow, originCol, landingRow, landingCol)
-        if (hitPacked < 0) {
-            val bombId = addBomb(
-                slotId = slotId,
-                gridX = landingRow,
-                gridY = landingCol,
-                isSpecial = true,
-                broadcastInitialState = false,
-                power = power,
-            )
-            if (bombId >= 0) {
-                // 等发射动画播完再落地激活; 引信不延长, 到点若泡已被提前引爆则跳过。
-                scheduleLaunchedBombActivation(bombId)
-            }
-            return bombId
+        val id = sim.allocateBombId()
+        if (id < 0) {
+            Logger.warn("[BattleSession] addLaunchedBomb 失败: 无法分配有效 bombId")
+            return -1
         }
-
-        val pinRow = hitPacked ushr 16
-        val pinCol = hitPacked and 0xFFFF
-        val clientHitMs = estimateClientLaunchedBombPinHitMs(
+        sim.syncClock(nowMs())
+        val isServerBot = slotStates.getOrNull(slotId)?.actor is BattleActor.ServerBot
+        val registered = sim.registerLaunchedBomb(
+            bombId = id,
+            ownerSlotId = slotId,
             originRow = originRow,
             originCol = originCol,
             landingRow = landingRow,
             landingCol = landingCol,
-            pinRow = pinRow,
-            pinCol = pinCol,
-        )
-        val isServerBot = slotStates.getOrNull(slotId)?.actor is BattleActor.ServerBot
-        val travelMs = if (isServerBot) clientHitMs else clientHitMs + LAUNCHED_BOMB_PIN_FALLBACK_MARGIN_MS
-        return addBomb(
-            slotId = slotId,
-            gridX = pinRow,
-            gridY = pinCol,
-            isSpecial = true,
-            broadcastInitialState = false,
             power = power,
-            isMoving = true,
-            fuseMs = travelMs,
-            landingFuseMs = 0L,
+            totalFuseMs = config.sim.bombFuseMs,
+            activationDelayMs = config.sim.launchedBombActivationDelayMs,
+            pinFallbackMarginMs = if (isServerBot) 0L else LAUNCHED_BOMB_PIN_FALLBACK_MARGIN_MS,
+            deferLandingActivationToCaller = !isServerBot,
         )
+        if (registered == null) {
+            Logger.warn("[BattleSession] addLaunchedBomb 失败: 仿真内核水泡池已满 (count=${sim.activeBombCount}) id=$id")
+            return -1
+        }
+        if (!registered.isMoving) {
+            // 真人路径且未命中钉子：等发射动画播完再排程 op 138 state=1 落地激活
+            scheduleLaunchedBombActivation(id)
+        }
+        return id
     }
 
     fun addBomb(
@@ -2326,68 +2313,5 @@ class BattleSession(
          * 必须覆盖 `RTT + 客户端 30ms tick 对齐抖动`，避免服务端在客户端尚未飞抵钉子格前抢跑发包。
          */
         const val LAUNCHED_BOMB_PIN_FALLBACK_MARGIN_MS = 200L
-
-        /**
-         * 按真端 `CA.exe sub_45A633 + sub_459C69 + sub_4741C5` 估算发射泡从 `origin` 飞往 `landing`
-         * 途中首次触发 `(pinRow, pinCol)` 钉子判定的时间（ms）。
-         */
-        internal fun estimateClientLaunchedBombPinHitMs(
-            originRow: Int,
-            originCol: Int,
-            landingRow: Int,
-            landingCol: Int,
-            pinRow: Int,
-            pinCol: Int,
-        ): Long {
-            val cell = SimConfig.CELL_PX
-            var curX = originCol * cell
-            var curY = originRow * cell + (cell - 1)
-            val dstX = landingCol * cell
-            val dstY = landingRow * cell + (cell - 1)
-            var ticks = 0
-            while (ticks < 60) {
-                ticks++
-                if (curY / cell == pinRow && curX / cell == pinCol) {
-                    return ticks * SimConfig.CLIENT_TICK_MS
-                }
-                if (curX == dstX && curY == dstY) {
-                    break
-                }
-                val stepX = clientLaunchStepPx(curX, dstX)
-                val stepY = clientLaunchStepPx(curY, dstY)
-                if (dstX < curX) {
-                    curX -= stepX
-                    if (stepX > cell && curX / cell + 1 == pinCol && curY / cell == pinRow) {
-                        curX = pinCol * cell
-                    }
-                } else if (dstX > curX) {
-                    curX += stepX
-                    if (stepX > cell && curX / cell - 1 == pinCol && curY / cell == pinRow) {
-                        curX = pinCol * cell
-                    }
-                } else if (dstY > curY) {
-                    curY += stepY
-                    if (stepY > cell && curY / cell - 1 == pinRow && curX / cell == pinCol) {
-                        curY = pinRow * cell
-                    }
-                } else if (dstY < curY) {
-                    curY -= stepY
-                    if (stepY > cell && curY / cell + 1 == pinRow && curX / cell == pinCol) {
-                        curY = pinRow * cell
-                    }
-                }
-            }
-            return ticks * SimConfig.CLIENT_TICK_MS
-        }
-
-        private fun clientLaunchStepPx(cur: Int, dst: Int): Int {
-            val dist = kotlin.math.abs(dst - cur)
-            return when {
-                dist > 520 -> 40
-                dist > 152 -> (dist - 1) / 8 + 1
-                dist > 20 -> 20
-                else -> dist
-            }
-        }
     }
 }
