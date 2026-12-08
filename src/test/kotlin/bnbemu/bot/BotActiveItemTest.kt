@@ -539,7 +539,7 @@ class BotActiveItemTest {
             }
             with(CreateSessionReq) { req.handle(cs) }
             val room = Room.current!!
-            room.battleConfig.gameOverDelayMs = 0L
+            room.battleConfig.sim = room.battleConfig.sim.copy(gameOverDelayMs = 0L)
             room.battleConfig.resultReturnDelayMs = -1L
 
             var scriptedIntent = BotBattleIntent()

@@ -119,7 +119,7 @@ class NormalPvpBotTest {
         }
         with(CreateSessionReq) { req.handle(cs) }
         val room = Room.current!!
-        room.battleConfig.gameOverDelayMs = 0
+        room.battleConfig.sim = room.battleConfig.sim.copy(gameOverDelayMs = 0L)
         room.battleConfig.resultReturnDelayMs = -1
         return room
     }

@@ -418,15 +418,8 @@ class BattleSession(
             )
         },
         randomSeed = randomSeed,
-        config = SimConfig(
-            bombFuseMs = config.bombFuseMs,
-            matchTimeoutMs = config.matchTimeoutMs,
-            gameOverDelayMs = config.gameOverDelayMs,
-            // 混战模式：真人/客户端AI泡由其客户端 CGOBomb::Update 上报 op 108；服务端仅自动连锁 Bot 及非玩家槽水泡
-            chainDetonationMode = SimChainDetonationMode.SERVER_OWNED_ONLY,
-            enableAutoOutcome = false,
-            enableDeathItemDrop = (contextSlot != BATTLE_CONTEXT_MONSTER) && config.enableDeathItemDrop,
-            deathDropPercent = config.deathDropPercent,
+        config = config.sim.copy(
+            enableDeathItemDrop = (contextSlot != BATTLE_CONTEXT_MONSTER) && config.sim.enableDeathItemDrop,
         ),
         channelGrade = channelGrade,
         isPracticeMode = isPracticeMode,
@@ -598,8 +591,8 @@ class BattleSession(
                     "activeBombs=${sim.activeBombCount}"
             )
         }
-        val timedOut = !gameOverSent && config.matchTimeoutMs > 0L && matchStartTimeMs > 0L &&
-            (now - matchStartTimeMs >= config.matchTimeoutMs)
+        val timedOut = !gameOverSent && config.sim.matchTimeoutMs > 0L && matchStartTimeMs > 0L &&
+            (now - matchStartTimeMs >= config.sim.matchTimeoutMs)
         if (timedOut) {
             onMatchTimeout()
             return
@@ -1218,7 +1211,7 @@ class BattleSession(
             outcome = timeoutOutcome,
             winnerSlot = -1,
             trigger = MatchEndTrigger.TIMEOUT,
-            detail = "对局超时(${config.matchTimeoutMs}ms)"
+            detail = "对局超时(${config.sim.matchTimeoutMs}ms)"
         )
     }
 
@@ -1322,7 +1315,7 @@ class BattleSession(
                     TimeUnit.MILLISECONDS
                 )
             }
-        }, config.gameOverDelayMs, TimeUnit.MILLISECONDS)
+        }, config.sim.gameOverDelayMs, TimeUnit.MILLISECONDS)
     }
 
     /** 抢占本局回房发送权（避免自动定时回房与手动触发重发）。 */
@@ -1593,7 +1586,7 @@ class BattleSession(
         power: Int = 1,
         isRemote: Boolean = false,
         isMoving: Boolean = false,
-        fuseMs: Long = config.bombFuseMs,
+        fuseMs: Long = config.sim.bombFuseMs,
         landingFuseMs: Long = 2000L,
     ): Int {
         assertInEventLoop()
@@ -2035,11 +2028,11 @@ class BattleSession(
                 row = row,
                 col = col,
                 power = power.coerceAtLeast(1),
-                fuseMs = config.bombFuseMs,
+                fuseMs = config.sim.bombFuseMs,
                 isMoving = false,
                 isRemote = false,
                 isSpecial = false,
-                expireAtOverrideMs = now + config.bombFuseMs,
+                expireAtOverrideMs = now + config.sim.bombFuseMs,
             )
             if (registered == null) {
                 Logger.warn("[BattleSession] onMapScriptBombs 跳过: 仿真内核水泡池已满 id=$id")
@@ -2201,7 +2194,7 @@ class BattleSession(
         row: Int,
         col: Int,
         isMoving: Boolean = false,
-        fuseMs: Long = config.bombFuseMs,
+        fuseMs: Long = config.sim.bombFuseMs,
         landingFuseMs: Long = 2000L,
     ): Int? {
         assertInEventLoop()
@@ -2254,7 +2247,8 @@ class BattleSession(
         assertInEventLoop()
         if (phase == Phase.DESTROYED) return
         tickFuture?.cancel(false)
-        config.matchTimeoutMs = newMatchTimeoutMs
+        config.sim = config.sim.copy(matchTimeoutMs = newMatchTimeoutMs)
+        sim.config = sim.config.copy(matchTimeoutMs = newMatchTimeoutMs)
         slotStates.forEach {
             it.matchState = if (it.hasSeat) SlotMatchState.ALIVE else SlotMatchState.OUT_OF_MATCH
             it.isTrapped = false

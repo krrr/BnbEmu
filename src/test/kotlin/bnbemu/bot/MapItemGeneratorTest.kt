@@ -282,7 +282,7 @@ class MapItemGeneratorTest {
         val headlessRoom = Room(executor = ch.eventLoop()).apply {
             sessionMode = 1
             sessionType = SESSION_TYPE_NORMAL
-            battleConfig.gameOverDelayMs = 0
+            battleConfig.sim = battleConfig.sim.copy(gameOverDelayMs = 0L)
             battleConfig.resultReturnDelayMs = -1
         }
         val b0 = headlessRoom.addServerBot(color = 0, bomber = 0, brainId = "test_headless_eat")!!
@@ -370,7 +370,7 @@ class MapItemGeneratorTest {
         val room = Room.current!!
         room.mapId = villageRef.mapId
         room.themeId = villageRef.themeId
-        room.battleConfig.gameOverDelayMs = 0
+        room.battleConfig.sim = room.battleConfig.sim.copy(gameOverDelayMs = 0L)
         room.battleConfig.resultReturnDelayMs = -1
         room.addServerBot(color = 3)
         drainPackets()

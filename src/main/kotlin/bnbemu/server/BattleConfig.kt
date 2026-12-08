@@ -1,20 +1,20 @@
 package bnbemu.server
 
+import bnbemu.server.sim.SimChainDetonationMode
+import bnbemu.server.sim.SimConfig
+
 /**
  * 单局战斗的可调参数与结算奖励配置。
- * 由 [Room.battleConfig] 持有默认值，每次开局创建 [BattleSession] 时传入快照，
- * 避免对局中途参数被修改导致行为不一致。
+ *
+ * - 战斗物理与规则参数统一组合在 [sim]（[SimConfig]），在线与无头共用唯一数据源；
+ * - 本类自身仅持有在线协议去重窗口、延时、怪物换盘与结算奖励字段；
+ * - 由 [Room.battleConfig] 持有默认值，每次开局创建 [BattleSession] 时传入快照，避免对局中途参数被修改导致行为不一致。
  */
 data class BattleConfig(
     /**
-     * 水泡引信 (ms)：注册后到点由 `onTick` 广播 op 138 state=0 引爆。
-     * 覆盖玩家泡 (op 106) 与地图脚本炮台泡 (op 133) 两条路径。
+     * 组合的纯仿真规则配置（在线默认开启 1s 终局动画缓冲、仅连锁服务端托管泡并关闭内核自动胜负判定）。
      */
-    var bombFuseMs: Long = 2_800L,
-    /** 对局超时上限 (ms): 对齐真端 GAME_DURATION_LIMIT_MS = 0x2BF20 (3 分钟); <=0 表示不超时 */
-    var matchTimeoutMs: Long = 180_000L,
-    /** 结算结果包的下发延迟 (ms) */
-    var gameOverDelayMs: Long = 1000L,
+    var sim: SimConfig = defaultOnlineSimConfig(),
     /** 结算包之后多久下发 S→C op 155 [bnbemu.packet.battle.BackToRoom]; <0 表示不自动排程回房 */
     var resultReturnDelayMs: Long = 7000L,
     /** op155 之后是否补推整条房间链（重建房主位/座位/房间对象） */
@@ -23,7 +23,7 @@ data class BattleConfig(
      * 发射型水泡 (坦克炮泡) 的「落地激活」延时 (ms)。
      *
      * op139 的 sub_4598AB 会把泡置成 +192=0 未激活 / +292=1 飞行中, 必须等发射动画播完
-     * 再补 S→C op138 state=1 (sub_534B18 -> sub_45976E) 才能被之后的 state=0 引爆。
+     * 再补 S→C op 138 state=1 (sub_534B18 -> sub_45976E) 才能被之后的 state=0 引爆。
      * 立即发会截断动画; 这里刻意不改 expireAt, 引信仍从收到 C→S op106 起算 2.8s。
      */
     var launchedBombActivationDelayMs: Long = 500L,
@@ -39,10 +39,6 @@ data class BattleConfig(
      * 单元测试可设为 0 或极小值加速验证换盘流程。
      */
     var monsterStageTransitionDelayOverrideMs: Long = -1L,
-    /** 是否启用"角色阵亡时爆出本局吃过的道具"（S→C op 146 state=4）。 */
-    var enableDeathItemDrop: Boolean = true,
-    /** 阵亡时每件已吃道具爆落概率（`0..100`，默认取 `ItemAttr.bin` 头部 `60%`）。 */
-    var deathDropPercent: Int = bnbemu.data.BattleAttrCatalog.defaultDeathDropPercent,
     // ---- 结算奖励（op 150 GameResult） ----
     // EXP 是「等级进度千分比」：1000 = 100.0%，结果页会从 0.0% 涨到这个值
     // （客户端 0x53E617 = min(+124 + 涨条动画, +128)，见 packet/room/GameResult.kt）。
@@ -56,8 +52,16 @@ data class BattleConfig(
     var drawLucci: Int = 60,
 ) {
     companion object {
-        const val DEFAULT_MATCH_TIMEOUT_MS = 180_000L
+        const val DEFAULT_ONLINE_GAME_OVER_DELAY_MS = 1_000L
         /** onTick 调度周期 (ms)，对齐客户端 `CGameStage_Update` (`CA.exe 0x0055ADDD`: `0x1E = 30ms`，`33.333...` tick/s) */
         const val TICK_INTERVAL_MS: Long = 30L
+
+        /** 在线对局默认的 [SimConfig] 预设。 */
+        fun defaultOnlineSimConfig(): SimConfig = SimConfig(
+            gameOverDelayMs = DEFAULT_ONLINE_GAME_OVER_DELAY_MS,
+            // 混战模式：真人/客户端AI泡由其客户端 CGOBomb::Update 上报 op 108；服务端仅自动连锁 Bot 及非玩家槽水泡
+            chainDetonationMode = SimChainDetonationMode.SERVER_OWNED_ONLY,
+            enableAutoOutcome = false,
+        )
     }
 }

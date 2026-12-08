@@ -107,7 +107,7 @@ class RoomActorContractTest {
             val room = Room.enter(Room(executor = ch.eventLoop()))
             val user = PlayerService.registerProfile(PlayerProfile(9801, "actor_clock", "actor_clock"))
             room.slots[0].assignHuman(user.userId, cs)
-            room.battleConfig.bombFuseMs = 2800L
+            room.battleConfig.sim = room.battleConfig.sim.copy(bombFuseMs = 2800L)
 
             val battle = room.startGame()
             ch.outboundMessages().clear()

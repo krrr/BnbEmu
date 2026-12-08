@@ -42,7 +42,7 @@ class BackToRoomTest {
         cs = ClientSocket()
         ch = EmbeddedChannel(cs)
         room = Room.enter(Room(executor = ch.eventLoop()))
-        room.battleConfig.gameOverDelayMs = 0
+        room.battleConfig.sim = room.battleConfig.sim.copy(gameOverDelayMs = 0L)
         room.battleConfig.resultReturnDelayMs = 0
         room.battleConfig.reenterRoomAfterBack = false // 默认只验 155，房间链单独测
 

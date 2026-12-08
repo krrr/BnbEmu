@@ -77,7 +77,7 @@ class MonsterBattleTest {
         cs.playerId = tester.userId
         room = Room.enter(Room(executor = ch.eventLoop()))
         room.sessionType = SESSION_TYPE_MONSTER
-        room.battleConfig.gameOverDelayMs = 0L
+        room.battleConfig.sim = room.battleConfig.sim.copy(gameOverDelayMs = 0L)
         room.battleConfig.resultReturnDelayMs = -1L
         room.battleConfig.monsterStageTransitionDelayOverrideMs = 20L
         room.setupMonsterSlots(tester, cs)
@@ -343,7 +343,7 @@ class MonsterBattleTest {
         val pen01Stage = MapCatalog.monsterStageOf(pen01Ref.mapId)!!
         assertEquals(pen01Ref.mapId, createdRoom.mapId, "Must normalize to part 1")
         assertEquals(BATTLE_CONTEXT_MONSTER, createdRoom.battle!!.contextSlot)
-        assertEquals(pen01Stage.playTimeMs, createdRoom.battle!!.config.matchTimeoutMs)
+        assertEquals(pen01Stage.playTimeMs, createdRoom.battle!!.config.sim.matchTimeoutMs)
         assertTrue(createdRoom.battle!!.monster!!.controlGranted)
 
         // Verify [111, 112, 100, 136, 175] followed immediately by initialCount x 178 (NO waiting for C149!)

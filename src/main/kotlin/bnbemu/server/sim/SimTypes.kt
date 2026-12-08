@@ -55,7 +55,7 @@ data class SimConfig(
     /** 飞/踢水泡落地后的续命引信（ms）。 */
     val defaultLandingFuseMs: Long = 2_000L,
     /** 对局超时上限（ms，<= 0 表示不超时）。 */
-    val matchTimeoutMs: Long = 180_000L,
+    val matchTimeoutMs: Long = DEFAULT_MATCH_TIMEOUT_MS,
     /** 终局结算缓冲期（ms；0 表示命中终局条件当帧立即完成结算，无头推荐 0）。 */
     val gameOverDelayMs: Long = 0L,
     /** 服务端连锁引爆策略（无头仿真默认 [SimChainDetonationMode.ALL] 以匹配客户端水柱连锁）。 */
@@ -70,6 +70,7 @@ data class SimConfig(
     companion object {
         const val CLIENT_TICK_MS = 30L
         const val DEFAULT_TICK_MS = CLIENT_TICK_MS
+        const val DEFAULT_MATCH_TIMEOUT_MS = 180_000L
         const val DEFAULT_TRAPPED_TIMEOUT_MS = 7_000L
         const val DEFAULT_MOUNT_LOCK_MS = 450L
         const val DEFAULT_DISMOUNT_LOCK_MS = 1_500L

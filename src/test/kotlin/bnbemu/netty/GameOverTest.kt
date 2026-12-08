@@ -47,7 +47,7 @@ class GameOverTest {
         cs = ClientSocket()
         ch = EmbeddedChannel(cs)
         room = Room.enter(Room(executor = ch.eventLoop()))
-        room.battleConfig.gameOverDelayMs = 0
+        room.battleConfig.sim = room.battleConfig.sim.copy(gameOverDelayMs = 0L)
         room.battleConfig.resultReturnDelayMs = -1 // 避免前序用例调度的 BackToRoom 污染后续用例 (回房单测见 BackToRoomTest)
 
         // 练习房布局: slot 0 = 玩家, slot 1..7 = AI (见 CreateSessionReq)
@@ -499,7 +499,7 @@ class GameOverTest {
     fun testSimultaneousWipeoutHumanThenAiYieldsDraw() {
         // 1v1 练习房：缓冲期内人类先死、紧接着最后一名 AI 也死 → 升级为平局
         for (i in 2..7) room.slots[i].clear()
-        room.battleConfig.gameOverDelayMs = 80L
+        room.battleConfig.sim = room.battleConfig.sim.copy(gameOverDelayMs = 80L)
         val battle = room.startGame()
         ch.outboundMessages().clear()
 
@@ -522,7 +522,7 @@ class GameOverTest {
     fun testSimultaneousWipeoutAiThenHumanYieldsDraw() {
         // 1v1 练习房：缓冲期内最后一名 AI 先死、紧接着人类也死 → 升级为平局
         for (i in 2..7) room.slots[i].clear()
-        room.battleConfig.gameOverDelayMs = 80L
+        room.battleConfig.sim = room.battleConfig.sim.copy(gameOverDelayMs = 80L)
         val battle = room.startGame()
         ch.outboundMessages().clear()
 
@@ -539,8 +539,8 @@ class GameOverTest {
 
     @Test
     fun testMatchTimeoutEndsWithDraw() {
-        assertEquals(180_000L, room.battleConfig.matchTimeoutMs, "默认对局时限必须是 3 分钟 (180,000ms)")
-        room.battleConfig.matchTimeoutMs = 60L
+        assertEquals(180_000L, room.battleConfig.sim.matchTimeoutMs, "默认对局时限必须是 3 分钟 (180,000ms)")
+        room.battleConfig.sim = room.battleConfig.sim.copy(matchTimeoutMs = 60L)
         val battle = room.startGame()
         ch.outboundMessages().clear()
 
@@ -598,7 +598,7 @@ class GameOverTest {
         assertEquals(room.battleConfig.winExpAfter + room.battleConfig.loseExpAfter, profile.exp)
 
         // 3. 平局
-        room.battleConfig.matchTimeoutMs = 40L
+        room.battleConfig.sim = room.battleConfig.sim.copy(matchTimeoutMs = 40L)
         room.startGame()
         ch.outboundMessages().clear()
         collectSent()
@@ -633,7 +633,7 @@ class GameOverTest {
 
     @Test
     fun testBomberDieWithEatenItemsBroadcastsOp146State4AndPlacesItemsOnBoard() {
-        room.battleConfig.deathDropPercent = 100
+        room.battleConfig.sim = room.battleConfig.sim.copy(deathDropPercent = 100)
         val battle = room.startGame()
         // 清理测试格上的默认炸箱/阻挡，保证至少有可用空地与初始道具放置格
         battle.sim.board.onBoxDestroyed(1, 2)
@@ -677,7 +677,7 @@ class GameOverTest {
 
     @Test
     fun testClientAiDeathWithEatenItemsUsesOp146State5AndOp295DynamicItemDrop() {
-        room.battleConfig.deathDropPercent = 100
+        room.battleConfig.sim = room.battleConfig.sim.copy(deathDropPercent = 100)
         val battle = room.startGame()
         battle.sim.board.onBoxDestroyed(1, 2)
         battle.sim.board.onBoxDestroyed(1, 3)
@@ -729,7 +729,7 @@ class GameOverTest {
 
     @Test
     fun testAllocateDynamicItemSeqInvalidatesStaleEatenRecord() {
-        room.battleConfig.deathDropPercent = 100
+        room.battleConfig.sim = room.battleConfig.sim.copy(deathDropPercent = 100)
         val battle = room.startGame()
         battle.sim.board.onBoxDestroyed(1, 2)
         val seq = battle.allocateDynamicItemSeq()

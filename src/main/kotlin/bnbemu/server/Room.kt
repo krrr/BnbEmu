@@ -4,6 +4,7 @@ import bnbemu.server.bot.BotBattleRunner
 import bnbemu.server.bot.BotBrainRegistry
 import bnbemu.server.bot.BotCatalog
 import bnbemu.server.bot.BotRoomObservation
+import bnbemu.server.sim.SimConfig
 import bnbemu.data.MapCatalog
 import bnbemu.data.MapRef
 import bnbemu.domain.CharacterRules
@@ -558,8 +559,8 @@ class Room(
         }
         val monsterStage = if (isMonsterMode) MapCatalog.monsterStageOf(loadedMapId) else null
         val sessionConfig = battleConfig.copy()
-        if (monsterStage != null && sessionConfig.matchTimeoutMs == BattleConfig.DEFAULT_MATCH_TIMEOUT_MS) {
-            sessionConfig.matchTimeoutMs = monsterStage.playTimeMs
+        if (monsterStage != null && sessionConfig.sim.matchTimeoutMs == SimConfig.DEFAULT_MATCH_TIMEOUT_MS) {
+            sessionConfig.sim = sessionConfig.sim.copy(matchTimeoutMs = monsterStage.playTimeMs)
         }
         val hasServerBots = initialSlots.any { it.actor is BattleActor.ServerBot }
         if (hasServerBots) {

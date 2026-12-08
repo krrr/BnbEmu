@@ -624,7 +624,7 @@ class MonsterBattleController(
                 packets += SetBombStateBatch(listOf(id))
             }
         } else {
-            val id = battle.registerMonsterBomb(row = row, col = col, isMoving = false, fuseMs = battle.config.bombFuseMs)
+            val id = battle.registerMonsterBomb(row = row, col = col, isMoving = false, fuseMs = battle.config.sim.bombFuseMs)
             if (id != null) {
                 packets += SetBomberEvent(
                     slotId = MONSTER_BOMB_SLOT,

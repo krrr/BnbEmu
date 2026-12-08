@@ -8,10 +8,14 @@ import bnbemu.handler.battle.BombHitReq
 import bnbemu.handler.battle.PushMovableBoxReq
 import bnbemu.handler.battle.SetBomberEventReq
 import bnbemu.domain.PlayerProfile
+import bnbemu.server.BattleConfig
 import bnbemu.server.BattleSession
 import bnbemu.server.Room
 import bnbemu.server.SlotMatchState
+import bnbemu.server.sim.SimChainDetonationMode
+import bnbemu.server.sim.SimConfig
 import bnbemu.service.PlayerService
+import bnbemu.utils.ServerConfig
 import io.netty.buffer.Unpooled
 import io.netty.channel.embedded.EmbeddedChannel
 import org.junit.jupiter.api.AfterEach
@@ -148,7 +152,7 @@ class BattleSessionLifecycleTest {
 
     @Test
     fun `slotStates directly delegate to sim slots as single source of truth`() {
-        room.battleConfig.gameOverDelayMs = 0L
+        room.battleConfig.sim = room.battleConfig.sim.copy(gameOverDelayMs = 0L)
         val battle = room.startGame()
         val view0 = battle.slotState(0)!!
         val sim0 = battle.sim.slots[0]
@@ -192,5 +196,76 @@ class BattleSessionLifecycleTest {
         assertTrue(battle.gameOverSent, "sim.killActor 回调 onSimActorDied 必须正常广播并触发胜负结算")
         val sentOps = ch.outboundMessages().map { OpcodeManager.getSendOp(it::class.java) }
         assertTrue(159 in sentOps && 146 in sentOps, "必须发出 BomberDie(159) 与 BomberDeathList(146)")
+    }
+
+    @Test
+    fun `BattleConfig composes SimConfig as single source of truth with snapshot isolation`() {
+        val base = BattleConfig()
+        assertEquals(1_000L, base.sim.gameOverDelayMs)
+        assertEquals(SimChainDetonationMode.SERVER_OWNED_ONLY, base.sim.chainDetonationMode)
+        assertFalse(base.sim.enableAutoOutcome)
+        assertEquals(SimConfig.DEFAULT_MATCH_TIMEOUT_MS, base.sim.matchTimeoutMs)
+
+        val copied = base.copy()
+        copied.sim = copied.sim.copy(
+            bombFuseMs = 2_400L,
+            matchTimeoutMs = 45_000L,
+            gameOverDelayMs = 0L,
+            enableDeathItemDrop = false,
+            deathDropPercent = 100,
+            flameWindowMs = 700L,
+        )
+
+        // 写入仅替换当前副本的 sim，不影响原配置
+        assertEquals(2_800L, base.sim.bombFuseMs)
+        assertEquals(180_000L, base.sim.matchTimeoutMs)
+        assertEquals(1_000L, base.sim.gameOverDelayMs)
+        assertTrue(base.sim.enableDeathItemDrop)
+        assertEquals(570L, base.sim.flameWindowMs)
+
+        assertEquals(2_400L, copied.sim.bombFuseMs)
+        assertEquals(45_000L, copied.sim.matchTimeoutMs)
+        assertEquals(0L, copied.sim.gameOverDelayMs)
+        assertFalse(copied.sim.enableDeathItemDrop)
+        assertEquals(100, copied.sim.deathDropPercent)
+        assertEquals(700L, copied.sim.flameWindowMs)
+
+        // 房间与 BattleSession 直接沿用 sim 组合字段
+        room.battleConfig.sim = room.battleConfig.sim.copy(
+            bombFuseMs = 2_200L,
+            flameWindowMs = 666L,
+            gameOverDelayMs = 0L,
+            deathDropPercent = 90,
+        )
+        val battle = room.startGame()
+        assertEquals(2_200L, battle.sim.config.bombFuseMs)
+        assertEquals(666L, battle.sim.config.flameWindowMs)
+        assertEquals(0L, battle.sim.config.gameOverDelayMs)
+        assertEquals(90, battle.sim.config.deathDropPercent)
+        assertEquals(SimChainDetonationMode.SERVER_OWNED_ONLY, battle.sim.config.chainDetonationMode)
+        assertFalse(battle.sim.config.enableAutoOutcome)
+
+        // ServerConfig YAML 解析写入 battle.sim 并保留在线默认策略
+        try {
+            val loaded = ServerConfig.loadFromYaml(
+                """
+                battle:
+                  bombFuseMs: 3100
+                  matchTimeoutMs: 90000
+                  gameOverDelayMs: 250
+                  enableDeathItemDrop: false
+                  deathDropPercent: 45
+                """.trimIndent()
+            )
+            assertEquals(3_100L, loaded.battle.sim.bombFuseMs)
+            assertEquals(90_000L, loaded.battle.sim.matchTimeoutMs)
+            assertEquals(250L, loaded.battle.sim.gameOverDelayMs)
+            assertFalse(loaded.battle.sim.enableDeathItemDrop)
+            assertEquals(45, loaded.battle.sim.deathDropPercent)
+            assertEquals(SimChainDetonationMode.SERVER_OWNED_ONLY, loaded.battle.sim.chainDetonationMode)
+            assertFalse(loaded.battle.sim.enableAutoOutcome)
+        } finally {
+            ServerConfig.resetToDefaults()
+        }
     }
 }

@@ -182,8 +182,13 @@ object ServerConfig {
 
     private fun parseBattleConfig(map: YamlMap?, defaults: BattleConfig, sourceName: String): BattleConfig =
         BattleConfig(
-            matchTimeoutMs = map.long("matchTimeoutMs", defaults.matchTimeoutMs, sourceName),
-            gameOverDelayMs = map.long("gameOverDelayMs", defaults.gameOverDelayMs, sourceName),
+            sim = defaults.sim.copy(
+                bombFuseMs = map.long("bombFuseMs", defaults.sim.bombFuseMs, sourceName),
+                matchTimeoutMs = map.long("matchTimeoutMs", defaults.sim.matchTimeoutMs, sourceName),
+                gameOverDelayMs = map.long("gameOverDelayMs", defaults.sim.gameOverDelayMs, sourceName),
+                enableDeathItemDrop = map.bool("enableDeathItemDrop", defaults.sim.enableDeathItemDrop, sourceName),
+                deathDropPercent = map.int("deathDropPercent", defaults.sim.deathDropPercent, sourceName),
+            ),
             resultReturnDelayMs = map.long("resultReturnDelayMs", defaults.resultReturnDelayMs, sourceName),
             reenterRoomAfterBack = map.bool("reenterRoomAfterBack", defaults.reenterRoomAfterBack, sourceName),
             launchedBombActivationDelayMs = map.long(
