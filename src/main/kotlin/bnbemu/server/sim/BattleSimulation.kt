@@ -424,10 +424,88 @@ class BattleSimulation(
         advanceBombs(sink)
     }
 
+    private fun shouldChainBomb(bomb: SimBomb, mode: SimChainDetonationMode): Boolean = when (mode) {
+        SimChainDetonationMode.ALL -> true
+        SimChainDetonationMode.NONE -> false
+        SimChainDetonationMode.SERVER_OWNED_ONLY -> {
+            val owner = bomb.ownerSlotId
+            if (owner !in 0 until MAX_SESSION_SLOTS) {
+                true
+            } else {
+                val slot = slots[owner]
+                slot.hasSeat && slot.isSimulated
+            }
+        }
+    }
+
+    private fun enqueueBombForDetonation(poolIdx: Int, chainTail: Int): Int {
+        var nextTail = chainTail
+        if (nextTail < chainIds.size) {
+            val b = bombPool[poolIdx]
+            chainIds[nextTail] = b.id
+            chainOwners[nextTail] = b.ownerSlotId
+            chainRows[nextTail] = b.gridRow
+            chainCols[nextTail] = b.gridCol
+            chainPowers[nextTail] = b.power
+            nextTail++
+        }
+        removeBombAtPoolIndex(poolIdx)
+        return nextTail
+    }
+
+    private fun enqueueChainedBombsFromFlame(
+        flameCount: Int,
+        initialTail: Int,
+        mode: SimChainDetonationMode,
+    ): Int {
+        var tail = initialTail
+        for (f in 0 until flameCount) {
+            val cell = board.flameScratch[f]
+            val hitIdx = bombIndexAtCell[cell]
+            if (hitIdx >= 0 && tail < chainIds.size && shouldChainBomb(bombPool[hitIdx], mode)) {
+                tail = enqueueBombForDetonation(hitIdx, tail)
+            }
+        }
+        return tail
+    }
+
+    private fun drainChainDetonationQueue(
+        initialTail: Int,
+        explodeNowMs: Long,
+        sink: BattleEventSink?,
+    ) {
+        val chainMode = config.chainDetonationMode
+        var chainHead = 0
+        var chainTail = initialTail
+        // BFS 连锁引爆（无递归、零堆分配）
+        while (chainHead < chainTail) {
+            val bombId = chainIds[chainHead]
+            val ownerSlot = chainOwners[chainHead]
+            val row = chainRows[chainHead]
+            val col = chainCols[chainHead]
+            val power = chainPowers[chainHead]
+            chainHead++
+
+            sink?.onBombStateChanged(bombId, ownerSlot, 0)
+            sink?.onBombExploded(bombId, ownerSlot, row, col, power)
+            val flameCount = board.explodeAt(
+                centerRow = row,
+                centerCol = col,
+                power = power,
+                nowMs = explodeNowMs,
+                ownerSlotId = ownerSlot,
+                sink = sink,
+            )
+
+            if (chainMode != SimChainDetonationMode.NONE && activeBombCount > 0) {
+                chainTail = enqueueChainedBombsFromFlame(flameCount, chainTail, chainMode)
+            }
+        }
+    }
+
     private fun advanceBombs(sink: BattleEventSink?) {
         if (activeBombCount <= 0 && pendingDartCount <= 0) return
 
-        var chainHead = 0
         var chainTail = 0
 
         // 0) 到期的飞镖延时引爆（优先入队，若目标泡已被早爆/移除则安全跳过）
@@ -463,16 +541,7 @@ class BattleSimulation(
                 }
             }
             if (poolIdx >= 0) {
-                val hit = bombPool[poolIdx]
-                if (chainTail < chainIds.size) {
-                    chainIds[chainTail] = hit.id
-                    chainOwners[chainTail] = hit.ownerSlotId
-                    chainRows[chainTail] = hit.gridRow
-                    chainCols[chainTail] = hit.gridCol
-                    chainPowers[chainTail] = hit.power
-                    chainTail++
-                }
-                removeBombAtPoolIndex(poolIdx)
+                chainTail = enqueueBombForDetonation(poolIdx, chainTail)
             }
         }
 
@@ -491,73 +560,25 @@ class BattleSimulation(
                 b.isMoving = false
                 b.state = 1
                 b.expireAtMs = nowMs + b.landingFuseMs
-                sink?.onBombStateChanged(b.id, b.ownerSlotId, 1)
+                val hitPin = board.isPinTileAt(b.gridRow, b.gridCol)
+                // 命中固定钉子格截停引爆的泡在客户端走本地钉子触发（+192 自动补偿激活），
+                // 不能向客户端发 state=1（sub_534B18 会把水泡瞬移回未截断的远端墙前落点再引爆）。
+                if (!hitPin) {
+                    sink?.onBombStateChanged(b.id, b.ownerSlotId, 1)
+                }
                 // 冲击即爆飞行泡（landingFuseMs == 0）或落地在固定钉子格：同帧紧接引爆
-                if (b.landingFuseMs == 0L || board.isPinTileAt(b.gridRow, b.gridCol)) {
-                    if (chainTail < chainIds.size) {
-                        chainIds[chainTail] = b.id
-                        chainOwners[chainTail] = b.ownerSlotId
-                        chainRows[chainTail] = b.gridRow
-                        chainCols[chainTail] = b.gridCol
-                        chainPowers[chainTail] = b.power
-                        chainTail++
-                    }
-                    removeBombAtPoolIndex(i)
+                if (b.landingFuseMs == 0L || hitPin) {
+                    chainTail = enqueueBombForDetonation(i, chainTail)
                     continue
                 }
                 i++
             } else {
-                if (chainTail < chainIds.size) {
-                    chainIds[chainTail] = b.id
-                    chainOwners[chainTail] = b.ownerSlotId
-                    chainRows[chainTail] = b.gridRow
-                    chainCols[chainTail] = b.gridCol
-                    chainPowers[chainTail] = b.power
-                    chainTail++
-                }
-                removeBombAtPoolIndex(i)
-            }
-        }
-
-        // BFS 连锁引爆（无递归、零堆分配）
-        while (chainHead < chainTail) {
-            val bombId = chainIds[chainHead]
-            val ownerSlot = chainOwners[chainHead]
-            val row = chainRows[chainHead]
-            val col = chainCols[chainHead]
-            val power = chainPowers[chainHead]
-            chainHead++
-
-            sink?.onBombStateChanged(bombId, ownerSlot, 0)
-            sink?.onBombExploded(bombId, ownerSlot, row, col, power)
-            val flameCount = board.explodeAt(
-                centerRow = row,
-                centerCol = col,
-                power = power,
-                nowMs = nowMs,
-                ownerSlotId = ownerSlot,
-                sink = sink,
-            )
-
-            if (config.enableChainDetonation && activeBombCount > 0) {
-                for (f in 0 until flameCount) {
-                    val cell = board.flameScratch[f]
-                    val hitIdx = bombIndexAtCell[cell]
-                    if (hitIdx >= 0 && chainTail < chainIds.size) {
-                        val hit = bombPool[hitIdx]
-                        chainIds[chainTail] = hit.id
-                        chainOwners[chainTail] = hit.ownerSlotId
-                        chainRows[chainTail] = hit.gridRow
-                        chainCols[chainTail] = hit.gridCol
-                        chainPowers[chainTail] = hit.power
-                        chainTail++
-                        removeBombAtPoolIndex(hitIdx)
-                    }
-                }
+                chainTail = enqueueBombForDetonation(i, chainTail)
             }
         }
 
         if (chainTail > 0) {
+            drainChainDetonationQueue(chainTail, nowMs, sink)
             invalidateDangerCache()
         }
     }
@@ -1161,8 +1182,16 @@ class BattleSimulation(
         nowMs: Long = this.nowMs,
         ownerSlotId: Int = -1,
         sink: BattleEventSink? = null,
+        applyChain: Boolean = false,
     ): Int {
         val count = board.explodeAt(centerRow, centerCol, power, nowMs, ownerSlotId, sink)
+        val chainMode = config.chainDetonationMode
+        if (applyChain && chainMode != SimChainDetonationMode.NONE && activeBombCount > 0) {
+            val chainTail = enqueueChainedBombsFromFlame(count, initialTail = 0, mode = chainMode)
+            if (chainTail > 0) {
+                drainChainDetonationQueue(chainTail, nowMs, sink)
+            }
+        }
         invalidateDangerCache()
         return count
     }

@@ -10,6 +10,7 @@ import bnbemu.server.PrecomputedMapItems
 import bnbemu.server.bot.BotMoveDirection
 import bnbemu.server.sim.BattleEventSink
 import bnbemu.server.sim.BattleSimulation
+import bnbemu.server.sim.SimChainDetonationMode
 import bnbemu.server.sim.SimConfig
 import bnbemu.server.sim.SimDeathDropEntry
 import bnbemu.server.sim.SimMatchOutcome
@@ -713,5 +714,52 @@ class BattleSimulationTest {
 
         assertTrue(sim.killActor(0))
         assertTrue(sim.drainDeathDrops(0).isEmpty(), "已失效的动态序号死亡时不得再次爆出")
+    }
+
+    @Test
+    fun `SERVER_OWNED_ONLY selectively chains simulated and non-player bombs while skipping client bombs`() {
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(
+                chainDetonationMode = SimChainDetonationMode.SERVER_OWNED_ONLY,
+                enableAutoOutcome = false,
+            ),
+        )
+        sim.reset(
+            initialTiles = openGrid(),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, isSimulated = false),
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = true),
+            ),
+        )
+
+        // 1) advanceBombs 路径：t=1000ms 时 10(真人) 到期，连锁 11(Bot) 与 12(非玩家槽 8)，但不连锁 13(真人)
+        sim.registerBomb(bombId = 10, ownerSlotId = 0, row = 3, col = 1, power = 1, expireAtOverrideMs = 1_000L)
+        sim.registerBomb(bombId = 11, ownerSlotId = 1, row = 3, col = 2, power = 1, expireAtOverrideMs = 2_800L)
+        sim.registerBomb(bombId = 12, ownerSlotId = 8, row = 3, col = 3, power = 1, expireAtOverrideMs = 2_800L)
+        sim.registerBomb(bombId = 13, ownerSlotId = 0, row = 3, col = 4, power = 1, expireAtOverrideMs = 2_800L)
+
+        val detonated = mutableListOf<Int>()
+        val sink = object : BattleEventSink {
+            override fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {
+                if (newState == 0) detonated += bombId
+            }
+        }
+        sim.advanceBombsAt(1_000L, sink)
+
+        assertEquals(listOf(10, 11, 12), detonated, "仅触发到期泡 10 及服务端归属泡 11/12")
+        assertTrue(sim.findBombById(13) != null, "真人泡 13 必须保留等待客户端 C→S op 108 上报")
+        assertEquals(1, sim.activeBombCount)
+
+        // 2) explodeAt(applyChain = true) 路径：直接引爆 (1,1) 时同样只连锁同行的 Bot 泡 21，跳过真人泡 22
+        detonated.clear()
+        sim.registerBomb(bombId = 21, ownerSlotId = 1, row = 1, col = 2, power = 1, expireAtOverrideMs = 3_000L)
+        sim.registerBomb(bombId = 22, ownerSlotId = 0, row = 2, col = 1, power = 1, expireAtOverrideMs = 3_000L)
+        sim.explodeAt(centerRow = 1, centerCol = 1, power = 1, nowMs = 1_100L, ownerSlotId = 0, sink = sink, applyChain = true)
+
+        assertEquals(listOf(21), detonated, "explodeAt(applyChain=true) 必须连锁引爆 Bot 泡 21")
+        assertTrue(sim.findBombById(21) == null)
+        assertTrue(sim.findBombById(22) != null, "真人泡 22 不得被服务端抢跑连锁")
     }
 }

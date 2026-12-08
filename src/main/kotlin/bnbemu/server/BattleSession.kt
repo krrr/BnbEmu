@@ -8,6 +8,7 @@ import bnbemu.server.sim.BattleEventSink
 import bnbemu.server.sim.BattleSimulation
 import bnbemu.server.sim.SimBomb
 import bnbemu.server.sim.SimBoard
+import bnbemu.server.sim.SimChainDetonationMode
 import bnbemu.server.sim.SimConfig
 import bnbemu.server.sim.SimSlotSpec
 import bnbemu.server.sim.SimSlotState
@@ -421,7 +422,8 @@ class BattleSession(
             bombFuseMs = config.bombFuseMs,
             matchTimeoutMs = config.matchTimeoutMs,
             gameOverDelayMs = config.gameOverDelayMs,
-            enableChainDetonation = false,
+            // 混战模式：真人/客户端AI泡由其客户端 CGOBomb::Update 上报 op 108；服务端仅自动连锁 Bot 及非玩家槽水泡
+            chainDetonationMode = SimChainDetonationMode.SERVER_OWNED_ONLY,
             enableAutoOutcome = false,
             enableDeathItemDrop = (contextSlot != BATTLE_CONTEXT_MONSTER) && config.enableDeathItemDrop,
             deathDropPercent = config.deathDropPercent,
@@ -603,74 +605,96 @@ class BattleSession(
             return
         }
 
-        val state1Ids = ArrayList<Int>(4)
-        val monsterExplosions = ArrayList<Int>(4)
-        val otherExplosions = ArrayList<Int>(4)
-        val explodedAudits = if (debugMode && (sim.activeBombCount > 0 || sim.hasPendingDartDetonations)) ArrayList<BombExplosionAudit>(4) else null
         if (sim.activeBombCount > 0 || sim.hasPendingDartDetonations) {
-            sim.advanceBombsAt(now, object : BattleEventSink {
-                override fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {
-                    when {
-                        newState == 1 -> state1Ids += bombId
-                        newState == 0 && ownerSlotId == MONSTER_BOMB_SLOT -> monsterExplosions += bombId
-                        newState == 0 -> otherExplosions += bombId
-                    }
-                }
-
-                override fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {
-                    explodedAudits?.add(BombExplosionAudit(bombId, ownerSlotId, row, col, power))
-                }
-
-                override fun onBoxDestroyed(
-                    row: Int,
-                    col: Int,
-                    revealedItemSeq: Int,
-                    revealedItemType: Int,
-                    ownerSlotId: Int,
-                ) {
-                    markDestroyedBoxCell(row, col)
-                    explodedAudits?.lastOrNull()?.destroyedBoxes?.add(
-                        "($row,$col)->seq=$revealedItemSeq,type=$revealedItemType"
-                    )
-                }
-            })
+            runBombPhase(now, auditLabel = "水泡引爆") { sink ->
+                sim.advanceBombsAt(now, sink)
+            }
         } else {
             sim.syncClock(now)
         }
 
-        if (!isDestroyed) {
-            // 先下发 state=1（含怪物海豹系 landingFuseMs==0 冲击即爆泡的落地激活），再发 state=0 引爆
-            for (id in state1Ids) {
-                broadcast(SetBombState(id, state = 1))
-                if (debugMode) {
-                    Logger.debug("[BattleAudit][op138] +${elapsedAuditMs(now)}ms 落地激活(tick): bombId=$id state=1")
-                }
-            }
-            if (monsterExplosions.isNotEmpty()) {
-                broadcast(SetBombStateBatch(monsterExplosions))
-                if (debugMode) {
-                    Logger.debug(
-                        "[BattleAudit][op138] +${elapsedAuditMs(now)}ms 怪物泡批引爆: bombIds=$monsterExplosions state=0"
-                    )
-                }
-            }
-            for (id in otherExplosions) {
-                broadcast(SetBombState(id, state = 0))
-            }
-            if (explodedAudits != null && explodedAudits.isNotEmpty()) {
-                val elapsed = elapsedAuditMs(now)
-                for (audit in explodedAudits) {
-                    Logger.debug(
-                        "[BattleAudit][op138] +${elapsed}ms 水泡引爆: bombId=${audit.bombId} owner=${audit.ownerSlot} " +
-                            "grid=(${audit.row},${audit.col}) power=${audit.power} " +
-                            "destroyed=${audit.destroyedBoxes} remainingBombs=${sim.activeBombCount}"
-                    )
-                }
-            }
-        }
-
         if (!isDestroyed && !gameOverSent) {
             botRunner?.tick(now, dtMs)
+        }
+    }
+
+    private inline fun runBombPhase(
+        now: Long,
+        auditLabel: String,
+        seedAudit: BombExplosionAudit? = null,
+        block: (BattleEventSink) -> Unit,
+    ) {
+        val state1Ids = ArrayList<Int>(4)
+        val monsterExplosions = ArrayList<Int>(4)
+        val otherExplosions = ArrayList<Int>(4)
+        val explodedAudits = if (debugMode) {
+            ArrayList<BombExplosionAudit>(4).apply {
+                if (seedAudit != null) add(seedAudit)
+            }
+        } else {
+            null
+        }
+        block(object : BattleEventSink {
+            override fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {
+                when {
+                    newState == 1 -> state1Ids += bombId
+                    newState == 0 -> {
+                        launchedBombActivations.remove(bombId)?.cancel(false)
+                        if (ownerSlotId == MONSTER_BOMB_SLOT) {
+                            monsterExplosions += bombId
+                        } else {
+                            otherExplosions += bombId
+                        }
+                    }
+                }
+            }
+
+            override fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {
+                explodedAudits?.add(BombExplosionAudit(bombId, ownerSlotId, row, col, power))
+            }
+
+            override fun onBoxDestroyed(
+                row: Int,
+                col: Int,
+                revealedItemSeq: Int,
+                revealedItemType: Int,
+                ownerSlotId: Int,
+            ) {
+                markDestroyedBoxCell(row, col)
+                explodedAudits?.lastOrNull()?.destroyedBoxes?.add(
+                    "($row,$col)->seq=$revealedItemSeq,type=$revealedItemType"
+                )
+            }
+        })
+
+        if (isDestroyed) return
+        // 先下发 state=1（含怪物海豹系 landingFuseMs==0 冲击即爆泡的落地激活），再发 state=0 引爆
+        for (id in state1Ids) {
+            broadcast(SetBombState(id, state = 1))
+            if (debugMode) {
+                Logger.debug("[BattleAudit][op138] +${elapsedAuditMs(now)}ms 落地激活(tick): bombId=$id state=1")
+            }
+        }
+        if (monsterExplosions.isNotEmpty()) {
+            broadcast(SetBombStateBatch(monsterExplosions))
+            if (debugMode) {
+                Logger.debug(
+                    "[BattleAudit][op138] +${elapsedAuditMs(now)}ms 怪物泡批引爆: bombIds=$monsterExplosions state=0"
+                )
+            }
+        }
+        for (id in otherExplosions) {
+            broadcast(SetBombState(id, state = 0))
+        }
+        if (explodedAudits != null && explodedAudits.isNotEmpty()) {
+            val elapsed = elapsedAuditMs(now)
+            for (audit in explodedAudits) {
+                Logger.debug(
+                    "[BattleAudit][op138] +${elapsed}ms $auditLabel: bombId=${audit.bombId} owner=${audit.ownerSlot} " +
+                        "grid=(${audit.row},${audit.col}) power=${audit.power} " +
+                        "destroyed=${audit.destroyedBoxes} remainingBombs=${sim.activeBombCount}"
+                )
+            }
         }
     }
 
@@ -1028,34 +1052,18 @@ class BattleSession(
         reason: String,
     ) {
         val now = nowMs()
-        if (!debugMode) {
-            sim.explodeAt(row, col, power, now)
-            return
+        val seedAudit = if (debugMode) BombExplosionAudit(bombId, ownerSlotId, row, col, power) else null
+        runBombPhase(now, auditLabel = "$reason 广播引爆", seedAudit = seedAudit) { sink ->
+            sim.explodeAt(
+                centerRow = row,
+                centerCol = col,
+                power = power,
+                nowMs = now,
+                ownerSlotId = ownerSlotId,
+                sink = sink,
+                applyChain = true,
+            )
         }
-        val destroyed = ArrayList<String>(4)
-        sim.explodeAt(
-            centerRow = row,
-            centerCol = col,
-            power = power,
-            nowMs = now,
-            ownerSlotId = ownerSlotId,
-            sink = object : BattleEventSink {
-                override fun onBoxDestroyed(
-                    row: Int,
-                    col: Int,
-                    revealedItemSeq: Int,
-                    revealedItemType: Int,
-                    ownerSlotId: Int,
-                ) {
-                    markDestroyedBoxCell(row, col)
-                    destroyed += "($row,$col)->seq=$revealedItemSeq,type=$revealedItemType"
-                }
-            },
-        )
-        Logger.debug(
-            "[BattleAudit][op138] +${elapsedAuditMs(now)}ms $reason 广播引爆: bombId=$bombId " +
-                "owner=$ownerSlotId grid=($row,$col) power=$power destroyed=$destroyed"
-        )
     }
 
     fun dartDetonationState(bombId: Int): DartDetonation? = dartDetonations[bombId]
@@ -1518,7 +1526,8 @@ class BattleSession(
     /**
      * 登记坦克发射型水泡（`C→S op 106` `bombFlags & 0x20`）：
      * 客户端 `sub_5635FB` 上报的 `(landingRow, landingCol)` 不避让钉子，实际沿途遇到固定钉子格会立刻在钉子格截停引爆；
-     * 因此服务端沿 `origin -> landing` 检查首个钉子格，若命中则将水泡注册在该钉子格上并以飞行比例时长后落地即爆，
+     * 因此服务端沿 `origin -> landing` 检查首个钉子格，若命中则将水泡注册在该钉子格上并按真端 `sub_459C69`
+     * 飞行耗时（外加真人 `op 108` 网络往返兜底缓冲）设为主动引爆兜底定时，避免服务端抢跑下发包覆盖客户端钉子命中；
      * 否则按常规发射泡登记并排程 [scheduleLaunchedBombActivation]。
      */
     fun addLaunchedBomb(
@@ -1550,13 +1559,16 @@ class BattleSession(
 
         val pinRow = hitPacked ushr 16
         val pinCol = hitPacked and 0xFFFF
-        val totalSteps = kotlin.math.max(kotlin.math.abs(landingRow - originRow), kotlin.math.abs(landingCol - originCol)).coerceAtLeast(1)
-        val hitSteps = kotlin.math.max(kotlin.math.abs(pinRow - originRow), kotlin.math.abs(pinCol - originCol))
-        val travelMs = if (hitSteps == 0) {
-            0L
-        } else {
-            config.launchedBombActivationDelayMs.coerceAtLeast(0L) * hitSteps / totalSteps
-        }
+        val clientHitMs = estimateClientLaunchedBombPinHitMs(
+            originRow = originRow,
+            originCol = originCol,
+            landingRow = landingRow,
+            landingCol = landingCol,
+            pinRow = pinRow,
+            pinCol = pinCol,
+        )
+        val isServerBot = slotStates.getOrNull(slotId)?.actor is BattleActor.ServerBot
+        val travelMs = if (isServerBot) clientHitMs else clientHitMs + LAUNCHED_BOMB_PIN_FALLBACK_MARGIN_MS
         return addBomb(
             slotId = slotId,
             gridX = pinRow,
@@ -2314,5 +2326,74 @@ class BattleSession(
          */
         const val DYNAMIC_ITEM_SEQ_FIRST = 600
         const val DYNAMIC_ITEM_SEQ_LAST = 999
+
+        /**
+         * 命中钉子的真人发射泡等待客户端 `op 108` 的服务端兜底宽限（ms）：
+         * 必须覆盖 `RTT + 客户端 30ms tick 对齐抖动`，避免服务端在客户端尚未飞抵钉子格前抢跑发包。
+         */
+        const val LAUNCHED_BOMB_PIN_FALLBACK_MARGIN_MS = 200L
+
+        /**
+         * 按真端 `CA.exe sub_45A633 + sub_459C69 + sub_4741C5` 估算发射泡从 `origin` 飞往 `landing`
+         * 途中首次触发 `(pinRow, pinCol)` 钉子判定的时间（ms）。
+         */
+        internal fun estimateClientLaunchedBombPinHitMs(
+            originRow: Int,
+            originCol: Int,
+            landingRow: Int,
+            landingCol: Int,
+            pinRow: Int,
+            pinCol: Int,
+        ): Long {
+            val cell = SimConfig.CELL_PX
+            var curX = originCol * cell
+            var curY = originRow * cell + (cell - 1)
+            val dstX = landingCol * cell
+            val dstY = landingRow * cell + (cell - 1)
+            var ticks = 0
+            while (ticks < 60) {
+                ticks++
+                if (curY / cell == pinRow && curX / cell == pinCol) {
+                    return ticks * SimConfig.CLIENT_TICK_MS
+                }
+                if (curX == dstX && curY == dstY) {
+                    break
+                }
+                val stepX = clientLaunchStepPx(curX, dstX)
+                val stepY = clientLaunchStepPx(curY, dstY)
+                if (dstX < curX) {
+                    curX -= stepX
+                    if (stepX > cell && curX / cell + 1 == pinCol && curY / cell == pinRow) {
+                        curX = pinCol * cell
+                    }
+                } else if (dstX > curX) {
+                    curX += stepX
+                    if (stepX > cell && curX / cell - 1 == pinCol && curY / cell == pinRow) {
+                        curX = pinCol * cell
+                    }
+                } else if (dstY > curY) {
+                    curY += stepY
+                    if (stepY > cell && curY / cell - 1 == pinRow && curX / cell == pinCol) {
+                        curY = pinRow * cell
+                    }
+                } else if (dstY < curY) {
+                    curY -= stepY
+                    if (stepY > cell && curY / cell + 1 == pinRow && curX / cell == pinCol) {
+                        curY = pinRow * cell
+                    }
+                }
+            }
+            return ticks * SimConfig.CLIENT_TICK_MS
+        }
+
+        private fun clientLaunchStepPx(cur: Int, dst: Int): Int {
+            val dist = kotlin.math.abs(dst - cur)
+            return when {
+                dist > 520 -> 40
+                dist > 152 -> (dist - 1) / 8 + 1
+                dist > 20 -> 20
+                else -> dist
+            }
+        }
     }
 }

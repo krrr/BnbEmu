@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.util.concurrent.TimeUnit
 
 /**
  * C→S op 106 / S→C op 139 的变长协议回归测试。
@@ -322,15 +323,74 @@ class SetBomberEventTest {
             assertEquals(4, bomb.gridCol, "服务端落点必须截断至途中首个钉子格 (3,4)")
             assertTrue(bomb.isMoving)
             assertEquals(0L, bomb.landingFuseMs)
-            assertFalse(battle.launchedBombActivationPending(bombId), "命中钉子的发射泡由 advanceBombs 激活并引爆，不再另排程")
+            assertFalse(battle.launchedBombActivationPending(bombId), "命中钉子的发射泡由 advanceBombs 兜底引爆，不再另排程")
 
-            // 推进比例飞行时长 (600 * 3 / 6 = 300ms) 后落地即爆
+            // 推进真实客户端飞行耗时 (180ms) + 兜底宽限 (200ms) = 380ms 后落地即爆
+            val expectedTravelMs = BattleSession.estimateClientLaunchedBombPinHitMs(3, 1, 3, 7, 3, 4) +
+                BattleSession.LAUNCHED_BOMB_PIN_FALLBACK_MARGIN_MS
+            assertEquals(380L, expectedTravelMs)
             val baseNow = battle.sim.nowMs
-            battle.sim.advanceBombsAt(baseNow + 299L)
-            assertNotNull(battle.getBomb(bombId), "到达钉子格前不得提前引爆")
-            battle.sim.advanceBombsAt(baseNow + 300L)
-            assertTrue(battle.getBomb(bombId) == null, "飞抵钉子格 (3,4) 必须立即引爆")
-            assertTrue(battle.sim.board.isCellOnFlame(3, 4, baseNow + 300L), "火焰必须以钉子格 (3,4) 为中心展开")
+            battle.sim.advanceBombsAt(baseNow + expectedTravelMs - 1L)
+            assertNotNull(battle.getBomb(bombId), "到达客户端钉子判定宽限前不得提前引爆")
+            battle.sim.advanceBombsAt(baseNow + expectedTravelMs)
+            assertTrue(battle.getBomb(bombId) == null, "兜底到期后必须立即引爆")
+            assertTrue(battle.sim.board.isCellOnFlame(3, 4, baseNow + expectedTravelMs), "火焰必须以钉子格 (3,4) 为中心展开")
+        } finally {
+            Room.leave()
+            ch.finish()
+        }
+    }
+
+    @Test
+    fun testUpwardClosePinShotWaitsForClientPinHitAndNeverSendsState1() {
+        val cs = ClientSocket()
+        val ch = EmbeddedChannel(cs)
+        val room = Room.enter(Room(executor = ch.eventLoop()))
+        try {
+            val tester = PlayerService.registerProfile(PlayerProfile(userId = 1, username = "tester", charName = "tester"))
+            room.slots[0].assignHuman(tester.userId, cs)
+            room.mapId = MapCatalog.refByName("Camp01")!!.mapId
+            val battle = room.startGame()
+            assertTrue(battle.sim.board.isPinTileAt(9, 4), "Camp01 (9,4) 应为 PinGround01")
+            ch.outboundMessages().clear()
+
+            // 从 (10,4) 紧挨钉子下方向上发射到墙前 (1,4)，途中 (9,4) 为钉子（旧比例公式仅 500*1/9=55ms，早于客户端 90ms+RTT）
+            val bodyBuf = Unpooled.buffer()
+            with(SendPacketBase(bodyBuf)) {
+                Encode2(0)                 // contextSlot
+                Encode1(0)                 // slotId
+                Encode4(41)                // bombToken
+                Encode1(10)                // originGridX (row)
+                Encode1(4)                 // originGridY (col)
+                Encode1(0)                 // isSquareExplosion
+                Encode1(1 or BOMB_FLAG_LAUNCHED)
+                Encode1(1)                 // landingGridX
+                Encode1(4)                 // landingGridY
+                Encode1(1)                 // launchDirection (UP)
+                Encode2(2000)              // flightRange
+            }
+            val rawBody = ByteArray(bodyBuf.readableBytes()).also { bodyBuf.readBytes(it) }
+            with(SetBomberEventReq) { Unpooled.wrappedBuffer(rawBody).handle(cs) }
+
+            val bombId = firstServerBombId
+            ch.outboundMessages().clear()
+
+            // 客户端至少需要 2~3 tick（60~90ms）才能上移跨入 (9,4)；前 150ms 内服务端不得抢跑发包
+            ch.advanceTimeBy(150L, TimeUnit.MILLISECONDS)
+            ch.runPendingTasks()
+            assertNotNull(battle.getBomb(bombId), "150ms 内应保留水泡等待客户端上移命中钉子后发 op 108")
+            assertTrue(ch.outboundMessages().isEmpty(), "客户端未报 op 108 前不得抢跑广播 state=1/state=0")
+
+            // 就算未收到客户端 op 108 走服务端兜底引爆，也绝不能发 SetBombState(state=1) 把泡瞬移回 (1,4) 墙前
+            ch.advanceTimeBy(200L, TimeUnit.MILLISECONDS)
+            ch.runPendingTasks()
+            assertTrue(battle.getBomb(bombId) == null, "宽限期后兜底必须引爆")
+            val statePackets = ch.outboundMessages().toList().map { encode(it as PKT) }
+            assertEquals(
+                listOf(encode(SetBombState(bombId, state = 0)).toHexString()),
+                statePackets.map { it.toHexString() },
+                "命中钉子格的兜底引爆绝不能下发 state=1，只应下发 state=0"
+            )
         } finally {
             Room.leave()
             ch.finish()

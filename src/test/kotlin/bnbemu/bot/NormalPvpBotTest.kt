@@ -2,6 +2,7 @@ package bnbemu.bot
 
 import bnbemu.data.MapCatalog
 import bnbemu.domain.PlayerProfile
+import bnbemu.handler.battle.BombHitReq
 import bnbemu.handler.battle.BomberActionAckReq
 import bnbemu.handler.battle.DestroyBoxReq
 import bnbemu.handler.lobby.CreateSessionReq
@@ -44,6 +45,7 @@ import bnbemu.utils.ServerConfig
 import io.netty.buffer.ByteBuf
 import io.netty.buffer.Unpooled
 import io.netty.channel.embedded.EmbeddedChannel
+import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -818,5 +820,132 @@ class NormalPvpBotTest {
         assertFalse(botState.isTrapped)
         val ops = drainPackets().map { it.first }
         assertTrue(159 in ops && 146 in ops, "受困超时后必须广播 BomberDie(159) 与 BomberDeathList(146): $ops")
+    }
+
+    @Test
+    fun `mixed human and ServerBot session selectively chains Bot bombs on tick and op108`() {
+        val room = createNormalPvpRoom("Selective Chain Arena")
+        val botSlot = room.addServerBot(color = 3)!!
+        drainPackets()
+
+        val camp01Id = MapCatalog.refByName("Camp01")!!.mapId
+        val battle = room.startGame(loadedMapId = camp01Id)
+        battle.botRunner = null // 固定棋盘上的测试水泡，避免 Bot 自主乱跑/放泡干扰
+        drainPackets()
+
+        fun decodeDetonatedBombIds(): List<Int> =
+            drainPackets()
+                .filter { it.first == 138 }
+                .flatMap { (_, body) ->
+                    val count = body.Decode1
+                    val ids = ArrayList<Int>(count)
+                    repeat(count) {
+                        val id = body.Decode2
+                        val state = body.Decode1
+                        if (state == 0) {
+                            body.Decode4
+                            ids += id
+                        }
+                    }
+                    ids
+                }
+
+        // 在 Camp01 上找一块非钉子且全可通行的 2x2 空地（避免地图箱/墙/钉子干扰）
+        var baseR = -1
+        var baseC = -1
+        for (r in 1 until battle.boardHeight - 2) {
+            for (c in 1 until battle.boardWidth - 2) {
+                val b = battle.sim.board
+                val ok = b.isWalkable(r, c) && !b.isPinTileAt(r, c) &&
+                    b.isWalkable(r, c + 1) && !b.isPinTileAt(r, c + 1) &&
+                    b.isWalkable(r + 1, c) && !b.isPinTileAt(r + 1, c) &&
+                    b.isWalkable(r + 1, c + 1) && !b.isPinTileAt(r + 1, c + 1)
+                if (ok) {
+                    baseR = r
+                    baseC = c
+                    break
+                }
+            }
+            if (baseR >= 0) break
+        }
+        assertTrue(baseR >= 0, "Camp01 应存在至少一处非钉子 2x2 连续可通行空地")
+
+        // 1) onTick 到期路径：Bot 泡 201 到期引爆 -> 连锁 Bot 泡 202 并广播 op 138 state=0，
+        //    但相邻真人泡 101 不被服务端抢跑，保留等待真人客户端 C→S op 108
+        val t0 = battle.sim.nowMs
+        battle.sim.registerBomb(
+            bombId = 201,
+            ownerSlotId = botSlot,
+            row = baseR,
+            col = baseC,
+            power = 1,
+            expireAtOverrideMs = t0 + 100L,
+        )
+        battle.sim.registerBomb(
+            bombId = 202,
+            ownerSlotId = botSlot,
+            row = baseR,
+            col = baseC + 1,
+            power = 1,
+            expireAtOverrideMs = t0 + 2_800L,
+        )
+        battle.sim.registerBomb(
+            bombId = 101,
+            ownerSlotId = 0,
+            row = baseR + 1,
+            col = baseC,
+            power = 1,
+            expireAtOverrideMs = t0 + 2_800L,
+        )
+
+        // 推进定时模拟循环到 201 到期
+        ch.advanceTimeBy(120L, TimeUnit.MILLISECONDS)
+        ch.runPendingTasks()
+
+        val tickDetonated = decodeDetonatedBombIds()
+        assertTrue(201 in tickDetonated, "到期 Bot 泡 201 必须广播 op 138 state=0: $tickDetonated")
+        assertTrue(202 in tickDetonated, "被连锁的 Bot 泡 202 必须同帧广播 op 138 state=0: $tickDetonated")
+        assertFalse(101 in tickDetonated, "真人泡 101 应等待客户端 op 108，不得被服务端提前引爆")
+        assertNull(battle.getBomb(201))
+        assertNull(battle.getBomb(202))
+        assertNotNull(battle.getBomb(101))
+
+        // 2) C→S op 108 路径：真人泡 101 (baseR+1, baseC) 被 op 108 引爆 -> 连锁相邻 Bot 泡 203 (baseR+1, baseC+1)
+        //    （含取消未触发的延时激活排程），同时不抢跑连锁相邻真人泡 102 (baseR, baseC)
+        battle.sim.registerBomb(
+            bombId = 203,
+            ownerSlotId = botSlot,
+            row = baseR + 1,
+            col = baseC + 1,
+            power = 1,
+            isSpecial = true,
+            expireAtOverrideMs = battle.sim.nowMs + 2_800L,
+        )
+        battle.scheduleLaunchedBombActivation(203)
+        assertTrue(battle.launchedBombActivationPending(203))
+        battle.sim.registerBomb(
+            bombId = 102,
+            ownerSlotId = 0,
+            row = baseR,
+            col = baseC,
+            power = 1,
+            expireAtOverrideMs = battle.sim.nowMs + 2_800L,
+        )
+        drainPackets()
+
+        val op108 = encodeReq {
+            Encode2(101)
+            Encode1(baseR + 1)
+            Encode1(baseC)
+            Encode2(0)
+        }
+        with(BombHitReq) { op108.handle(cs) }
+
+        val op108Detonated = decodeDetonatedBombIds()
+        assertEquals(listOf(101, 203), op108Detonated, "op 108 引爆 101 时必须立即连锁广播 Bot 泡 203，跳过真人泡 102")
+        assertNull(battle.getBomb(101))
+        assertNull(battle.getBomb(203))
+        assertFalse(battle.launchedBombActivationPending(203), "被连锁引爆的泡必须取消待执行的落地激活排程")
+        assertNotNull(battle.getBomb(102), "相邻真人泡 102 必须留在池中等待客户端 op 108")
     }
 }
