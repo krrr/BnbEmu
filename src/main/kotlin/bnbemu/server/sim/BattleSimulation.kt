@@ -424,10 +424,21 @@ class BattleSimulation(
         advanceBombs(sink)
     }
 
-    private fun enqueueBombForDetonation(poolIdx: Int, chainTail: Int): Int {
+    private fun enqueueBombForDetonation(
+        poolIdx: Int,
+        chainTail: Int,
+        sink: BattleEventSink?,
+    ): Int {
         var nextTail = chainTail
         if (nextTail < chainIds.size) {
             val b = bombPool[poolIdx]
+            // 踢/抛滑行中的水泡在客户端处于未激活态（sub_4598AB/sub_459935 置 +192=0），
+            // 而 op138 state=0（sub_534B18 -> sub_565E9F）会忽略 +192==0 的水泡；
+            // 若在滑行期内被连锁或飞镖提前引爆，必须在入队时先补发 state=1（sub_45976E 恢复 +192=1），
+            // 否则水泡将永久滞留场上（正常落地路径已先清 b.isMoving=false，不会触发此分支）。
+            if (b.isMoving) {
+                sink?.onBombStateChanged(b.id, b.ownerSlotId, 1)
+            }
             chainIds[nextTail] = b.id
             chainOwners[nextTail] = b.ownerSlotId
             chainRows[nextTail] = b.gridRow
@@ -443,13 +454,14 @@ class BattleSimulation(
         fromOpenIdx: Int,
         toOpenIdx: Int,
         initialTail: Int,
+        sink: BattleEventSink?,
     ): Int {
         var tail = initialTail
         for (i in fromOpenIdx until toOpenIdx) {
             val cell = board.waveOpenCellAt(i)
             val hitIdx = bombIndexAtCell[cell]
             if (hitIdx >= 0 && tail < chainIds.size) {
-                tail = enqueueBombForDetonation(hitIdx, tail)
+                tail = enqueueBombForDetonation(hitIdx, tail, sink)
             }
         }
         return tail
@@ -477,7 +489,7 @@ class BattleSimulation(
             board.expandExplosionWave(row, col, power, ownerSlot)
 
             if (chainEnabled && activeBombCount > 0) {
-                chainTail = enqueueChainedBombsFromOpenCells(prevOpen, board.waveOpenCount, chainTail)
+                chainTail = enqueueChainedBombsFromOpenCells(prevOpen, board.waveOpenCount, chainTail, sink)
             }
         }
     }
@@ -520,7 +532,7 @@ class BattleSimulation(
                 }
             }
             if (poolIdx >= 0) {
-                chainTail = enqueueBombForDetonation(poolIdx, chainTail)
+                chainTail = enqueueBombForDetonation(poolIdx, chainTail, sink)
             }
         }
 
@@ -547,12 +559,12 @@ class BattleSimulation(
                 }
                 // 冲击即爆飞行泡（landingFuseMs == 0）或落地在固定钉子格：同帧紧接引爆
                 if (b.landingFuseMs == 0L || hitPin) {
-                    chainTail = enqueueBombForDetonation(i, chainTail)
+                    chainTail = enqueueBombForDetonation(i, chainTail, sink)
                     continue
                 }
                 i++
             } else {
-                chainTail = enqueueBombForDetonation(i, chainTail)
+                chainTail = enqueueBombForDetonation(i, chainTail, sink)
             }
         }
 
@@ -1168,7 +1180,7 @@ class BattleSimulation(
         board.beginExplosionWave()
         board.expandExplosionWave(centerRow, centerCol, power, ownerSlotId)
         if (applyChain && config.enableChainDetonation && activeBombCount > 0) {
-            val chainTail = enqueueChainedBombsFromOpenCells(0, board.waveOpenCount, initialTail = 0)
+            val chainTail = enqueueChainedBombsFromOpenCells(0, board.waveOpenCount, initialTail = 0, sink = sink)
             if (chainTail > 0) {
                 drainChainDetonationQueue(chainTail, sink)
             }
@@ -1697,6 +1709,7 @@ class BattleSimulation(
                 b.gridRow = toRow
                 b.gridCol = toCol
                 b.isMoving = true
+                b.state = -1
                 b.expireAtMs = nowMs + moveDurationMs.coerceIn(0L, 10_000L)
                 if (board.inBounds(toRow, toCol)) {
                     bombIndexAtCell[board.cellIndex(toRow, toCol)] = i

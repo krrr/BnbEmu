@@ -231,10 +231,9 @@ class DartDetonationTest {
         assertFalse(activeBattle.activateLaunchedBomb(bombId), "取消后不得再补发 state=1")
 
         val sent = ch.outboundMessages().toList()
-        assertEquals(1, sent.size, "发送者必须立刻收到 op138 state=0 解锁 bomb+240")
-        val pkt = sent[0] as PKT
-        assertEquals(138, OpcodeManager.getSendOp(pkt::class.java))
-        assertEquals(encode(SetBombState(bombId, state = 0)).toHexString(), encode(pkt).toHexString())
+        assertEquals(2, sent.size, "未激活发射泡提前引爆需先发 state=1 激活，再发 state=0 引爆/解锁 bomb+240")
+        assertEquals(encode(SetBombState(bombId, state = 1)).toHexString(), encode(sent[0] as PKT).toHexString())
+        assertEquals(encode(SetBombState(bombId, state = 0)).toHexString(), encode(sent[1] as PKT).toHexString())
     }
 
     @Test
@@ -247,8 +246,9 @@ class DartDetonationTest {
         assertEquals(0, hitBuf.readableBytes())
         assertTrue(activeBattle.getBomb(547) == null, "滑行泡半路早爆应按 bombId 命中并从活跃水泡池移除")
         val sent = ch.outboundMessages().toList()
-        assertEquals(1, sent.size)
-        assertEquals(encode(SetBombState(547, state = 0)).toHexString(), encode(sent[0] as PKT).toHexString())
+        assertEquals(2, sent.size)
+        assertEquals(encode(SetBombState(547, state = 1)).toHexString(), encode(sent[0] as PKT).toHexString())
+        assertEquals(encode(SetBombState(547, state = 0)).toHexString(), encode(sent[1] as PKT).toHexString())
     }
 
     @Test
@@ -279,8 +279,9 @@ class DartDetonationTest {
         assertNotNull(activeBattle.getBomb(41), "途经格上另一颗静止泡 41 不得被误炸")
         assertFalse(activeBattle.launchedBombActivationPending(bombId))
         val sent = ch.outboundMessages().toList()
-        assertEquals(1, sent.size)
-        assertEquals(encode(SetBombState(bombId, state = 0)).toHexString(), encode(sent[0] as PKT).toHexString())
+        assertEquals(2, sent.size)
+        assertEquals(encode(SetBombState(bombId, state = 1)).toHexString(), encode(sent[0] as PKT).toHexString())
+        assertEquals(encode(SetBombState(bombId, state = 0)).toHexString(), encode(sent[1] as PKT).toHexString())
     }
 
     @Test

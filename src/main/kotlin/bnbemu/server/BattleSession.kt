@@ -629,9 +629,19 @@ class BattleSession(
         block(object : BattleEventSink {
             override fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {
                 when {
-                    newState == 1 -> state1Ids += bombId
+                    newState == 1 -> {
+                        if (bombId !in state1Ids) {
+                            state1Ids += bombId
+                        }
+                    }
                     newState == 0 -> {
-                        launchedBombActivations.remove(bombId)?.cancel(false)
+                        // 发射型水泡在 500ms 落地激活排程到期前若被连锁引爆，客户端仍为 +192=0；
+                        // 取消延时排程的同时必须补发 state=1（且先于 state=0 下发），防止 state=0 被静默忽略。
+                        if (launchedBombActivations.remove(bombId)?.also { it.cancel(false) } != null &&
+                            bombId !in state1Ids
+                        ) {
+                            state1Ids += bombId
+                        }
                         if (ownerSlotId == MONSTER_BOMB_SLOT) {
                             monsterExplosions += bombId
                         } else {
@@ -901,8 +911,6 @@ class BattleSession(
         if (prev == next && now - (bombMoveSentAt[bombId] ?: 0L) < config.bombMoveDedupeWindowMs) {
             return false
         }
-        bombMoves[bombId] = next
-        bombMoveSentAt[bombId] = now
 
         // 更新服务端水泡状态: 滑行期间暂停倒计时, 到点后由 BattleSimulation.advanceBombs 续 2s 再引爆；
         // 直线滑行踢泡 (kind in 4..7) 若途经固定钉子格，截断落点至首个钉子格并按比例缩放耗时（对齐 CA.exe sub_459C69）。
@@ -921,13 +929,20 @@ class BattleSession(
                 simDurationMs = moveDuration.toLong().coerceAtLeast(0L) * hitSteps / totalSteps
             }
         }
-        sim.moveBomb(
-            bombId = bombId,
-            toRow = simToRow,
-            toCol = simToCol,
-            moveDurationMs = simDurationMs,
-            nowMs = now,
-        )
+        // 服务端水泡已过期或已被提前移除（如飞镖延时引爆期间）时不得广播 op 141，
+        // 否则迟到的踢泡包会把客户端水泡重新打回 +192=0，导致紧随其后的 state=0 引爆失效。
+        if (!sim.moveBomb(
+                bombId = bombId,
+                toRow = simToRow,
+                toCol = simToCol,
+                moveDurationMs = simDurationMs,
+                nowMs = now,
+            )
+        ) {
+            return false
+        }
+        bombMoves[bombId] = next
+        bombMoveSentAt[bombId] = now
 
         // 回显 = op 107 前 7 字节原样 (action = kind, 4..7 滑行 / 0..3 抛掷)。
         // oldX/oldY 传 from: 客户端 0x54BDEA 只用 oldX 与 bomb+0x9C 做校验, 不符也照常执行。
@@ -989,9 +1004,6 @@ class BattleSession(
         if (!sim.board.inBounds(gridX, gridY)) return false
 
         val bomb = sim.removeBombByIdOrCell(targetObjectId, gridX, gridY)
-        if (bomb != null) {
-            launchedBombActivations.remove(bomb.id)?.cancel(false)
-        }
         if (bomb == null) {
             if (debugMode) {
                 val known = buildString {
@@ -1008,6 +1020,10 @@ class BattleSession(
             }
             return false
         }
+        val hadPendingActivation = launchedBombActivations.remove(bomb.id)?.also { it.cancel(false) } != null
+        // 滑行中水泡或尚未激活的发射泡在客户端均处于 +192=0，飞镖命中或贴钉子踢泡发 op 108 时
+        // 客户端并未本地引爆，必须先于 state=0 补发 state=1（若客户端已本地早爆置 bomb+8=0，sub_534B18 会安全忽略）。
+        val needsActivationBeforeDetonation = bomb.isMoving || hadPendingActivation
 
         val delay = delayMs.toLong().coerceIn(0, config.dartDetonationMaxDelayMs)
         dartDetonations[bomb.id] = DartDetonation(
@@ -1024,6 +1040,9 @@ class BattleSession(
         if (broadcast) {
             val packet = SetBombState(bomb.id, state = 0)
             if (delay == 0L) {
+                if (needsActivationBeforeDetonation) {
+                    broadcast(SetBombState(bomb.id, state = 1))
+                }
                 broadcast(packet)
                 explodeBombWithAudit(bomb.id, bomb.ownerSlotId, bomb.gridRow, bomb.gridCol, bomb.power, "op108_immediate")
             } else {
@@ -1031,6 +1050,9 @@ class BattleSession(
                 scheduled = executor.schedule({
                     scheduled?.let { dartDetonationFutures.remove(it) }
                     if (isDestroyed) return@schedule
+                    if (needsActivationBeforeDetonation) {
+                        broadcast(SetBombState(bomb.id, state = 1))
+                    }
                     broadcast(packet)
                     explodeBombWithAudit(
                         bomb.id,

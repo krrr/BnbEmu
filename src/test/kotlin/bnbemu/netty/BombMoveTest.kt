@@ -3,6 +3,7 @@ package bnbemu.netty
 import bnbemu.data.MapCatalog
 import bnbemu.handler.battle.BombKickThrowReq
 import bnbemu.packet.battle.BombKickThrow
+import bnbemu.packet.battle.SetBombState
 import bnbemu.server.BattleSession
 import bnbemu.domain.PlayerProfile
 import bnbemu.server.Room
@@ -13,10 +14,12 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import java.util.concurrent.TimeUnit
 
 class BombMoveTest {
 
@@ -47,6 +50,7 @@ class BombMoveTest {
 
     @Test
     fun testDecodeRealKickBody() {
+        battle.addBomb(slotId = 0, gridX = 2, gridY = 3, bombId = 20, broadcastInitialState = false)
         // 用户日志实测样本 (2026-11-09 踢水泡):
         //   kind=6 (踢出/滑行, 方向=kind-4=2 → gridY+1) slot=0 bombId=20 (2,3)→(2,4) ms=1000
         val raw = byteArrayOf(
@@ -74,6 +78,7 @@ class BombMoveTest {
 
     @Test
     fun testDecodeTouchPushBody() {
+        battle.addBomb(slotId = 0, gridX = 7, gridY = 9, bombId = 250, broadcastInitialState = false)
         // rev_op107.py 实测样本 B: kind=0 (触碰推行) bombId=250 (7,9)→(7,11) ms=1790
         val raw = byteArrayOf(
             0x5A.toByte(), 0xA5.toByte(), 0x93.toByte(),
@@ -153,6 +158,7 @@ class BombMoveTest {
             val tester = PlayerService.registerProfile(PlayerProfile(userId = 1, username = "tester", charName = "tester"))
             room.slots[0].assignHuman(tester.userId, cs)
             val activeBattle = room.startGame()
+            activeBattle.addBomb(slotId = 0, gridX = 2, gridY = 3, bombId = 20, broadcastInitialState = false)
             ch.outboundMessages().clear()
 
             assertTrue(activeBattle.onBombMove(0, 6, 20, 2, 3, 2, 4, 1000), "首次踢泡必须广播")
@@ -193,6 +199,7 @@ class BombMoveTest {
 
     @Test
     fun testDuplicateMoveIsNotRebroadcast() {
+        battle.addBomb(slotId = 0, gridX = 1, gridY = 1, bombId = 30, broadcastInitialState = false)
         val first = battle.onBombMove(0, 6, 30, 1, 1, 1, 2, 1000)
         val dup = battle.onBombMove(0, 6, 30, 1, 1, 1, 2, 1000)
         assertTrue(first, "首次踢泡必须广播")
@@ -205,6 +212,7 @@ class BombMoveTest {
     fun testDuplicateRebroadcastAfterWindow() {
         room.battleConfig.bombMoveDedupeWindowMs = 0
         val activeBattle = room.startGame()
+        activeBattle.addBomb(slotId = 1, gridX = 5, gridY = 5, bombId = 31, broadcastInitialState = false)
         assertTrue(activeBattle.onBombMove(1, 4, 31, 5, 5, 5, 3, 1000))
         assertTrue(
             activeBattle.onBombMove(1, 4, 31, 5, 5, 5, 3, 1000),
@@ -236,5 +244,93 @@ class BombMoveTest {
         activeBattle.sim.advanceBombsAt(t0 + 400L)
         assertTrue(activeBattle.getBomb(20) == null, "滑到钉子格 (3,4) 后必须同帧引爆")
         assertTrue(activeBattle.sim.board.isCellOnFlame(3, 4, t0 + 400L))
+    }
+
+    private fun encodePacket(pkt: PKT): ByteArray {
+        val buf = Unpooled.buffer()
+        pkt.encode(SendPacketBase(buf))
+        return ByteArray(buf.readableBytes()).also { buf.readBytes(it) }
+    }
+
+    @Test
+    fun testLateMoveForRemovedBombIsNotBroadcast() {
+        val cs = ClientSocket()
+        val ch = EmbeddedChannel(cs)
+        try {
+            val tester = PlayerService.registerProfile(PlayerProfile(userId = 2, username = "tester2", charName = "tester2"))
+            room.slots[0].assignHuman(tester.userId, cs)
+            val activeBattle = room.startGame()
+            activeBattle.addBomb(slotId = 0, gridX = 2, gridY = 3, bombId = 40, broadcastInitialState = false)
+            assertTrue(activeBattle.onBombHit(targetObjectId = 40, gridX = 2, gridY = 3, delayMs = 200))
+            ch.outboundMessages().clear()
+
+            // 水泡已被移除（例如飞镖延时引爆中），迟到的 op 107 不得再广播 op 141
+            assertFalse(activeBattle.onBombMove(0, 6, 40, 2, 3, 2, 4, 1000))
+            assertNull(activeBattle.bombMoveState(40))
+            assertTrue(ch.outboundMessages().isEmpty(), "已移除水泡的迟到踢泡不得下发 op 141")
+        } finally {
+            ch.finish()
+        }
+    }
+
+    @Test
+    fun testMovingBombChainDetonationSendsState1BeforeState0() {
+        val cs = ClientSocket()
+        val ch = EmbeddedChannel(cs)
+        try {
+            val tester = PlayerService.registerProfile(PlayerProfile(userId = 3, username = "tester3", charName = "tester3"))
+            room.slots[0].assignHuman(tester.userId, cs)
+            val activeBattle = room.startGame()
+            // 在 (2,3) 放主泡 id=50，在 (2,2) 放被踢泡 id=51 并踢到 (2,4)（在 id=50 同一十字火焰线上）
+            activeBattle.addBomb(slotId = 0, gridX = 2, gridY = 3, bombId = 50, broadcastInitialState = false)
+            activeBattle.addBomb(slotId = 0, gridX = 2, gridY = 2, bombId = 51, broadcastInitialState = false)
+            assertTrue(activeBattle.onBombMove(0, 6, 51, 2, 2, 2, 4, 1000))
+            ch.outboundMessages().clear()
+
+            // id=50 引爆，连锁波及仍在滑行期 (isMoving=true) 的 id=51
+            assertTrue(activeBattle.onBombHit(targetObjectId = 50, gridX = 2, gridY = 3, delayMs = 0))
+
+            assertNull(activeBattle.getBomb(50))
+            assertNull(activeBattle.getBomb(51))
+            val sentHex = ch.outboundMessages().toList().map { encodePacket(it as PKT).toHexString() }
+            val idxState1 = sentHex.indexOf(encodePacket(SetBombState(51, state = 1)).toHexString())
+            val idxState0 = sentHex.indexOf(encodePacket(SetBombState(51, state = 0)).toHexString())
+            assertTrue(idxState1 >= 0, "滑行中被连锁引爆必须补发 state=1 激活: $sentHex")
+            assertTrue(idxState0 > idxState1, "state=1 必须先于 state=0 下发: $sentHex")
+        } finally {
+            ch.finish()
+        }
+    }
+
+    @Test
+    fun testMovingBombDelayedDartDetonationSendsState1BeforeState0() {
+        val cs = ClientSocket()
+        val ch = EmbeddedChannel(cs)
+        try {
+            val tester = PlayerService.registerProfile(PlayerProfile(userId = 4, username = "tester4", charName = "tester4"))
+            room.slots[0].assignHuman(tester.userId, cs)
+            val activeBattle = room.startGame()
+            activeBattle.addBomb(slotId = 0, gridX = 2, gridY = 2, bombId = 60, broadcastInitialState = false)
+            assertTrue(activeBattle.onBombMove(0, 6, 60, 2, 2, 2, 5, 1000))
+            ch.outboundMessages().clear()
+
+            assertTrue(activeBattle.onBombHit(targetObjectId = 60, gridX = 2, gridY = 4, delayMs = 100))
+            assertTrue(ch.outboundMessages().isEmpty(), "延时未到前不得提前广播")
+
+            roomCh.advanceTimeBy(120L, TimeUnit.MILLISECONDS)
+            roomCh.runPendingTasks()
+
+            val sentHex = ch.outboundMessages().toList().map { encodePacket(it as PKT).toHexString() }
+            assertEquals(
+                listOf(
+                    encodePacket(SetBombState(60, state = 1)).toHexString(),
+                    encodePacket(SetBombState(60, state = 0)).toHexString(),
+                ),
+                sentHex,
+                "滑行泡被延时 op 108 引爆时必须先发 state=1 再发 state=0"
+            )
+        } finally {
+            ch.finish()
+        }
     }
 }
