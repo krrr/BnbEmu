@@ -8,7 +8,6 @@ import bnbemu.server.sim.BattleEventSink
 import bnbemu.server.sim.BattleSimulation
 import bnbemu.server.sim.SimBomb
 import bnbemu.server.sim.SimBoard
-import bnbemu.server.sim.SimChainDetonationMode
 import bnbemu.server.sim.SimConfig
 import bnbemu.server.sim.SimSlotSpec
 import bnbemu.server.sim.SimSlotState
@@ -476,7 +475,6 @@ class BattleSession(
         val row: Int,
         val col: Int,
         val power: Int,
-        val destroyedBoxes: MutableList<String> = ArrayList(4),
     )
 
     internal fun elapsedAuditMs(now: Long = nowMs()): Long =
@@ -627,6 +625,7 @@ class BattleSession(
         } else {
             null
         }
+        val waveDestroyedBoxes = if (debugMode) ArrayList<String>(4) else null
         block(object : BattleEventSink {
             override fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {
                 when {
@@ -654,8 +653,8 @@ class BattleSession(
                 ownerSlotId: Int,
             ) {
                 markDestroyedBoxCell(row, col)
-                explodedAudits?.lastOrNull()?.destroyedBoxes?.add(
-                    "($row,$col)->seq=$revealedItemSeq,type=$revealedItemType"
+                waveDestroyedBoxes?.add(
+                    "($row,$col)->seq=$revealedItemSeq,type=$revealedItemType,owner=$ownerSlotId"
                 )
             }
         })
@@ -681,11 +680,23 @@ class BattleSession(
         }
         if (explodedAudits != null && explodedAudits.isNotEmpty()) {
             val elapsed = elapsedAuditMs(now)
-            for (audit in explodedAudits) {
+            if (explodedAudits.size == 1) {
+                val audit = explodedAudits[0]
                 Logger.debug(
                     "[BattleAudit][op138] +${elapsed}ms $auditLabel: bombId=${audit.bombId} owner=${audit.ownerSlot} " +
                         "grid=(${audit.row},${audit.col}) power=${audit.power} " +
-                        "destroyed=${audit.destroyedBoxes} remainingBombs=${sim.activeBombCount}"
+                        "destroyed=$waveDestroyedBoxes remainingBombs=${sim.activeBombCount}"
+                )
+            } else {
+                for (audit in explodedAudits) {
+                    Logger.debug(
+                        "[BattleAudit][op138] +${elapsed}ms $auditLabel: bombId=${audit.bombId} owner=${audit.ownerSlot} " +
+                            "grid=(${audit.row},${audit.col}) power=${audit.power} remainingBombs=${sim.activeBombCount}"
+                    )
+                }
+                Logger.debug(
+                    "[BattleAudit][op138] +${elapsed}ms $auditLabel 波次消块: bombs=${explodedAudits.map { it.bombId }} " +
+                        "destroyed=$waveDestroyedBoxes remainingBombs=${sim.activeBombCount}"
                 )
             }
         }

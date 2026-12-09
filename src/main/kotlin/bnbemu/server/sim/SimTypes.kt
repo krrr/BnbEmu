@@ -8,20 +8,6 @@ import bnbemu.data.ShipSpec
 import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.server.bot.BotMoveDirection
 
-/** 服务端水泡连锁引爆策略。 */
-enum class SimChainDetonationMode {
-    /** 全量连锁引爆（无头仿真与纯服务端对局默认，水柱命中任意在场水泡均同帧 BFS 连锁）。 */
-    ALL,
-    /**
-     * 仅自动连锁「无在线客户端上报兜底」的水泡（在线人机混战模式）：
-     * - 服务端托管槽位（[SimSlotState.isSimulated] == true，如 `ServerBot`）与非玩家槽位（炮台/怪物）自动连锁；
-     * - 真人与客户端 AI 槽位（`isSimulated == false`）交由其所属客户端 `CGOBomb::Update` 上报 `C→S op 108` 触发。
-     */
-    SERVER_OWNED_ONLY,
-    /** 完全关闭服务端连锁引爆。 */
-    NONE,
-}
-
 /**
  * 纯确定性战斗仿真参数（零 Netty / 协议 / 墙钟依赖）。
  *
@@ -63,8 +49,8 @@ data class SimConfig(
     val matchTimeoutMs: Long = DEFAULT_MATCH_TIMEOUT_MS,
     /** 终局结算缓冲期（ms；0 表示命中终局条件当帧立即完成结算，无头推荐 0）。 */
     val gameOverDelayMs: Long = 0L,
-    /** 服务端连锁引爆策略（无头仿真默认 [SimChainDetonationMode.ALL] 以匹配客户端水柱连锁）。 */
-    val chainDetonationMode: SimChainDetonationMode = SimChainDetonationMode.ALL,
+    /** 是否启用服务端连锁引爆（在线与无头仿真均开启以匹配客户端真实水柱连锁行为）。 */
+    val enableChainDetonation: Boolean = true,
     /** 是否由仿真内核自动执行阵营胜负判定（怪物模式等由外层接管胜负时置 false）。 */
     val enableAutoOutcome: Boolean = true,
     /** 是否启用“角色阵亡时将本局吃过的道具爆回棋盘”（对齐 CA.exe `sub_65EBF1` + `S2C op 146 state=4`）。 */

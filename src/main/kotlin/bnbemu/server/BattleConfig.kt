@@ -1,6 +1,5 @@
 package bnbemu.server
 
-import bnbemu.server.sim.SimChainDetonationMode
 import bnbemu.server.sim.SimConfig
 
 /**
@@ -12,7 +11,7 @@ import bnbemu.server.sim.SimConfig
  */
 data class BattleConfig(
     /**
-     * 组合的纯仿真规则配置（在线默认开启 1s 终局动画缓冲、仅连锁服务端托管泡并关闭内核自动胜负判定）。
+     * 组合的纯仿真规则配置（在线默认开启 1s 终局动画缓冲、全量水柱连锁引爆并关闭内核自动胜负判定）。
      */
     var sim: SimConfig = defaultOnlineSimConfig(),
     /** 结算包之后多久下发 S→C op 155 [bnbemu.packet.battle.BackToRoom]; <0 表示不自动排程回房 */
@@ -51,8 +50,7 @@ data class BattleConfig(
         /** 在线对局默认的 [SimConfig] 预设。 */
         fun defaultOnlineSimConfig(): SimConfig = SimConfig(
             gameOverDelayMs = DEFAULT_ONLINE_GAME_OVER_DELAY_MS,
-            // 混战模式：真人/客户端AI泡由其客户端 CGOBomb::Update 上报 op 108；服务端仅自动连锁 Bot 及非玩家槽水泡
-            chainDetonationMode = SimChainDetonationMode.SERVER_OWNED_ONLY,
+            enableChainDetonation = true,
             enableAutoOutcome = false,
         )
     }

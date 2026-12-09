@@ -10,7 +10,6 @@ import bnbemu.server.PrecomputedMapItems
 import bnbemu.server.bot.BotMoveDirection
 import bnbemu.server.sim.BattleEventSink
 import bnbemu.server.sim.BattleSimulation
-import bnbemu.server.sim.SimChainDetonationMode
 import bnbemu.server.sim.SimConfig
 import bnbemu.server.sim.SimDeathDropEntry
 import bnbemu.server.sim.SimMatchOutcome
@@ -719,12 +718,12 @@ class BattleSimulationTest {
     }
 
     @Test
-    fun `SERVER_OWNED_ONLY selectively chains simulated and non-player bombs while skipping client bombs`() {
+    fun `enableChainDetonation chains all player and non-player bombs while false disables chaining`() {
         val sim = BattleSimulation(
             width = 7,
             height = 7,
             config = SimConfig(
-                chainDetonationMode = SimChainDetonationMode.SERVER_OWNED_ONLY,
+                enableChainDetonation = true,
                 enableAutoOutcome = false,
             ),
         )
@@ -736,7 +735,7 @@ class BattleSimulationTest {
             ),
         )
 
-        // 1) advanceBombs 路径：t=1000ms 时 10(真人) 到期，连锁 11(Bot) 与 12(非玩家槽 8)，但不连锁 13(真人)
+        // 1) advanceBombs 路径：t=1000ms 时 10(真人) 到期，同帧连锁 11(Bot)、12(非玩家槽 8) 与 13(真人)
         sim.registerBomb(bombId = 10, ownerSlotId = 0, row = 3, col = 1, power = 1, expireAtOverrideMs = 1_000L)
         sim.registerBomb(bombId = 11, ownerSlotId = 1, row = 3, col = 2, power = 1, expireAtOverrideMs = 2_800L)
         sim.registerBomb(bombId = 12, ownerSlotId = 8, row = 3, col = 3, power = 1, expireAtOverrideMs = 2_800L)
@@ -750,19 +749,78 @@ class BattleSimulationTest {
         }
         sim.advanceBombsAt(1_000L, sink)
 
-        assertEquals(listOf(10, 11, 12), detonated, "仅触发到期泡 10 及服务端归属泡 11/12")
-        assertTrue(sim.findBombById(13) != null, "真人泡 13 必须保留等待客户端 C→S op 108 上报")
-        assertEquals(1, sim.activeBombCount)
+        assertEquals(listOf(10, 11, 12, 13), detonated, "开启全量连锁后必须同帧连锁全部在场水泡（含真人泡）")
+        assertEquals(0, sim.activeBombCount)
 
-        // 2) explodeAt(applyChain = true) 路径：直接引爆 (1,1) 时同样只连锁同行的 Bot 泡 21，跳过真人泡 22
+        // 2) explodeAt(applyChain = true) 路径：直接引爆 (1,1) 时同样连锁全部相邻泡 (21 Bot + 22 真人)
         detonated.clear()
         sim.registerBomb(bombId = 21, ownerSlotId = 1, row = 1, col = 2, power = 1, expireAtOverrideMs = 3_000L)
         sim.registerBomb(bombId = 22, ownerSlotId = 0, row = 2, col = 1, power = 1, expireAtOverrideMs = 3_000L)
         sim.explodeAt(centerRow = 1, centerCol = 1, power = 1, nowMs = 1_100L, ownerSlotId = 0, sink = sink, applyChain = true)
 
-        assertEquals(listOf(21), detonated, "explodeAt(applyChain=true) 必须连锁引爆 Bot 泡 21")
-        assertTrue(sim.findBombById(21) == null)
-        assertTrue(sim.findBombById(22) != null, "真人泡 22 不得被服务端抢跑连锁")
+        assertEquals(listOf(22, 21), detonated, "explodeAt(applyChain=true) 必须按水柱扩展顺序连锁引爆所有相邻泡")
+        assertEquals(0, sim.activeBombCount)
+
+        // 3) 关闭连锁时互不触发
+        val noChainSim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(enableChainDetonation = false, enableAutoOutcome = false),
+        )
+        noChainSim.reset(
+            initialTiles = openGrid(),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, isSimulated = false),
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = true),
+            ),
+        )
+        noChainSim.registerBomb(bombId = 30, ownerSlotId = 0, row = 3, col = 1, power = 2, expireAtOverrideMs = 1_000L)
+        noChainSim.registerBomb(bombId = 31, ownerSlotId = 1, row = 3, col = 2, power = 2, expireAtOverrideMs = 2_800L)
+        detonated.clear()
+        noChainSim.advanceBombsAt(1_000L, sink)
+        assertEquals(listOf(30), detonated)
+        assertTrue(noChainSim.findBombById(31) != null)
+    }
+
+    @Test
+    fun `two-phase chain wave blocks chained flame at first box layer and applies single hit per multi-hp box`() {
+        val grid = openGrid(w = 8, h = 7) { g ->
+            // 第一层 1HP 箱 (3,4) 与第二层 1HP 箱 (3,5)
+            g[3 * 8 + 4] = InitialCellTile(TileKind.BOX, durability = 1)
+            g[3 * 8 + 5] = InitialCellTile(TileKind.BOX, durability = 1)
+            // 多耐久 2HP 箱 (1,4)，被同一波连锁两泡命中时整波仅应扣 1 点耐久
+            g[1 * 8 + 4] = InitialCellTile(TileKind.BOX, durability = 2)
+        }
+        val sim = BattleSimulation(
+            width = 8,
+            height = 7,
+            config = SimConfig(enableChainDetonation = true, enableAutoOutcome = false),
+        )
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, isSimulated = false),
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = true),
+            ),
+        )
+
+        // (3,1) power=5 与 (3,3) power=5 同波连锁：若不两阶段，(3,1) 先拆 (3,4) 后 (3,3) 会穿透炸掉 (3,5)
+        sim.registerBomb(bombId = 10, ownerSlotId = 0, row = 3, col = 1, power = 5, expireAtOverrideMs = 1_000L)
+        sim.registerBomb(bombId = 11, ownerSlotId = 0, row = 3, col = 3, power = 5, expireAtOverrideMs = 2_800L)
+        sim.advanceBombsAt(1_000L)
+
+        assertEquals(0, sim.activeBombCount)
+        assertEquals(TileKind.EMPTY, sim.board.tileKindAt(3, 4), "第一层箱 (3,4) 应被炸毁")
+        assertEquals(TileKind.BOX, sim.board.tileKindAt(3, 5), "第二层箱 (3,5) 必须被第一层箱挡住，不得在同波穿透炸毁")
+        assertFalse(sim.board.isCellOnFlame(3, 5, 1_000L), "同波水柱不得进入被首层箱阻挡后的 (3,5)")
+
+        // explodeAt(applyChain=true) 同理：两泡 (1,1) 与 (1,3) 同波命中 2HP 箱 (1,4)，整波只扣 1 点耐久
+        sim.registerBomb(bombId = 20, ownerSlotId = 1, row = 1, col = 3, power = 5, expireAtOverrideMs = 3_000L)
+        sim.explodeAt(centerRow = 1, centerCol = 1, power = 5, nowMs = 1_500L, ownerSlotId = 0, applyChain = true)
+
+        assertEquals(0, sim.activeBombCount)
+        assertEquals(TileKind.BOX, sim.board.tileKindAt(1, 4), "2HP 箱 (1,4) 在同一波两次命中后仍应保留")
+        assertEquals(1, sim.board.tileHpAt(1, 4), "对齐 CA.exe sub_565E9F：每格每波至多受击一次 (hp 2 -> 1)")
     }
 
     @Test

@@ -424,20 +424,6 @@ class BattleSimulation(
         advanceBombs(sink)
     }
 
-    private fun shouldChainBomb(bomb: SimBomb, mode: SimChainDetonationMode): Boolean = when (mode) {
-        SimChainDetonationMode.ALL -> true
-        SimChainDetonationMode.NONE -> false
-        SimChainDetonationMode.SERVER_OWNED_ONLY -> {
-            val owner = bomb.ownerSlotId
-            if (owner !in 0 until MAX_SESSION_SLOTS) {
-                true
-            } else {
-                val slot = slots[owner]
-                slot.hasSeat && slot.isSimulated
-            }
-        }
-    }
-
     private fun enqueueBombForDetonation(poolIdx: Int, chainTail: Int): Int {
         var nextTail = chainTail
         if (nextTail < chainIds.size) {
@@ -453,16 +439,16 @@ class BattleSimulation(
         return nextTail
     }
 
-    private fun enqueueChainedBombsFromFlame(
-        flameCount: Int,
+    private fun enqueueChainedBombsFromOpenCells(
+        fromOpenIdx: Int,
+        toOpenIdx: Int,
         initialTail: Int,
-        mode: SimChainDetonationMode,
     ): Int {
         var tail = initialTail
-        for (f in 0 until flameCount) {
-            val cell = board.flameScratch[f]
+        for (i in fromOpenIdx until toOpenIdx) {
+            val cell = board.waveOpenCellAt(i)
             val hitIdx = bombIndexAtCell[cell]
-            if (hitIdx >= 0 && tail < chainIds.size && shouldChainBomb(bombPool[hitIdx], mode)) {
+            if (hitIdx >= 0 && tail < chainIds.size) {
                 tail = enqueueBombForDetonation(hitIdx, tail)
             }
         }
@@ -471,13 +457,12 @@ class BattleSimulation(
 
     private fun drainChainDetonationQueue(
         initialTail: Int,
-        explodeNowMs: Long,
         sink: BattleEventSink?,
     ) {
-        val chainMode = config.chainDetonationMode
+        val chainEnabled = config.enableChainDetonation
         var chainHead = 0
         var chainTail = initialTail
-        // BFS 连锁引爆（无递归、零堆分配）
+        // Phase 1：BFS 连锁引爆只展开全波水柱并记录首碰阻挡格，不中途拆箱（对齐 CA.exe sub_565E9F）
         while (chainHead < chainTail) {
             val bombId = chainIds[chainHead]
             val ownerSlot = chainOwners[chainHead]
@@ -488,17 +473,11 @@ class BattleSimulation(
 
             sink?.onBombStateChanged(bombId, ownerSlot, 0)
             sink?.onBombExploded(bombId, ownerSlot, row, col, power)
-            val flameCount = board.explodeAt(
-                centerRow = row,
-                centerCol = col,
-                power = power,
-                nowMs = explodeNowMs,
-                ownerSlotId = ownerSlot,
-                sink = sink,
-            )
+            val prevOpen = board.waveOpenCount
+            board.expandExplosionWave(row, col, power, ownerSlot)
 
-            if (chainMode != SimChainDetonationMode.NONE && activeBombCount > 0) {
-                chainTail = enqueueChainedBombsFromFlame(flameCount, chainTail, chainMode)
+            if (chainEnabled && activeBombCount > 0) {
+                chainTail = enqueueChainedBombsFromOpenCells(prevOpen, board.waveOpenCount, chainTail)
             }
         }
     }
@@ -578,7 +557,9 @@ class BattleSimulation(
         }
 
         if (chainTail > 0) {
-            drainChainDetonationQueue(chainTail, nowMs, sink)
+            board.beginExplosionWave()
+            drainChainDetonationQueue(chainTail, sink)
+            board.commitExplosionWave(nowMs, sink)
             invalidateDangerCache()
         }
     }
@@ -1184,14 +1165,15 @@ class BattleSimulation(
         sink: BattleEventSink? = null,
         applyChain: Boolean = false,
     ): Int {
-        val count = board.explodeAt(centerRow, centerCol, power, nowMs, ownerSlotId, sink)
-        val chainMode = config.chainDetonationMode
-        if (applyChain && chainMode != SimChainDetonationMode.NONE && activeBombCount > 0) {
-            val chainTail = enqueueChainedBombsFromFlame(count, initialTail = 0, mode = chainMode)
+        board.beginExplosionWave()
+        board.expandExplosionWave(centerRow, centerCol, power, ownerSlotId)
+        if (applyChain && config.enableChainDetonation && activeBombCount > 0) {
+            val chainTail = enqueueChainedBombsFromOpenCells(0, board.waveOpenCount, initialTail = 0)
             if (chainTail > 0) {
-                drainChainDetonationQueue(chainTail, nowMs, sink)
+                drainChainDetonationQueue(chainTail, sink)
             }
         }
+        val count = board.commitExplosionWave(nowMs, sink)
         invalidateDangerCache()
         return count
     }

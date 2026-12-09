@@ -12,7 +12,6 @@ import bnbemu.server.BattleConfig
 import bnbemu.server.BattleSession
 import bnbemu.server.Room
 import bnbemu.server.SlotMatchState
-import bnbemu.server.sim.SimChainDetonationMode
 import bnbemu.server.sim.SimConfig
 import bnbemu.service.PlayerService
 import bnbemu.utils.ServerConfig
@@ -202,7 +201,7 @@ class BattleSessionLifecycleTest {
     fun `BattleConfig composes SimConfig as single source of truth with snapshot isolation`() {
         val base = BattleConfig()
         assertEquals(1_000L, base.sim.gameOverDelayMs)
-        assertEquals(SimChainDetonationMode.SERVER_OWNED_ONLY, base.sim.chainDetonationMode)
+        assertTrue(base.sim.enableChainDetonation)
         assertFalse(base.sim.enableAutoOutcome)
         assertEquals(SimConfig.DEFAULT_MATCH_TIMEOUT_MS, base.sim.matchTimeoutMs)
 
@@ -247,7 +246,7 @@ class BattleSessionLifecycleTest {
         assertEquals(666L, battle.sim.config.flameWindowMs)
         assertEquals(0L, battle.sim.config.gameOverDelayMs)
         assertEquals(90, battle.sim.config.deathDropPercent)
-        assertEquals(SimChainDetonationMode.SERVER_OWNED_ONLY, battle.sim.config.chainDetonationMode)
+        assertTrue(battle.sim.config.enableChainDetonation)
         assertFalse(battle.sim.config.enableAutoOutcome)
 
         // ServerConfig YAML 解析写入 battle.sim 并保留在线默认策略
@@ -269,7 +268,7 @@ class BattleSessionLifecycleTest {
             assertEquals(250L, loaded.battle.sim.gameOverDelayMs)
             assertFalse(loaded.battle.sim.enableDeathItemDrop)
             assertEquals(45, loaded.battle.sim.deathDropPercent)
-            assertEquals(SimChainDetonationMode.SERVER_OWNED_ONLY, loaded.battle.sim.chainDetonationMode)
+            assertTrue(loaded.battle.sim.enableChainDetonation)
             assertFalse(loaded.battle.sim.enableAutoOutcome)
         } finally {
             ServerConfig.resetToDefaults()

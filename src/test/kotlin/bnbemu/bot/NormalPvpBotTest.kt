@@ -823,8 +823,8 @@ class NormalPvpBotTest {
     }
 
     @Test
-    fun `mixed human and ServerBot session selectively chains Bot bombs on tick and op108`() {
-        val room = createNormalPvpRoom("Selective Chain Arena")
+    fun `mixed human and ServerBot session chains all bombs in two phases without layer2 penetration`() {
+        val room = createNormalPvpRoom("Full Two-Phase Chain Arena")
         val botSlot = room.addServerBot(color = 3)!!
         drainPackets()
 
@@ -870,8 +870,7 @@ class NormalPvpBotTest {
         }
         assertTrue(baseR >= 0, "Camp01 应存在至少一处非钉子 2x2 连续可通行空地")
 
-        // 1) onTick 到期路径：Bot 泡 201 到期引爆 -> 连锁 Bot 泡 202 并广播 op 138 state=0，
-        //    但相邻真人泡 101 不被服务端抢跑，保留等待真人客户端 C→S op 108
+        // 1) onTick 到期路径：Bot 泡 201 到期引爆 -> 同帧连锁 Bot 泡 202 与相邻真人泡 101，全部广播 op 138 state=0
         val t0 = battle.sim.nowMs
         battle.sim.registerBomb(
             bombId = 201,
@@ -905,13 +904,21 @@ class NormalPvpBotTest {
         val tickDetonated = decodeDetonatedBombIds()
         assertTrue(201 in tickDetonated, "到期 Bot 泡 201 必须广播 op 138 state=0: $tickDetonated")
         assertTrue(202 in tickDetonated, "被连锁的 Bot 泡 202 必须同帧广播 op 138 state=0: $tickDetonated")
-        assertFalse(101 in tickDetonated, "真人泡 101 应等待客户端 op 108，不得被服务端提前引爆")
+        assertTrue(101 in tickDetonated, "被连锁的真人泡 101 必须同帧连锁并广播 op 138 state=0: $tickDetonated")
         assertNull(battle.getBomb(201))
         assertNull(battle.getBomb(202))
-        assertNotNull(battle.getBomb(101))
+        assertNull(battle.getBomb(101))
 
-        // 2) C→S op 108 路径：真人泡 101 (baseR+1, baseC) 被 op 108 引爆 -> 连锁相邻 Bot 泡 203 (baseR+1, baseC+1)
-        //    （含取消未触发的延时激活排程），同时不抢跑连锁相邻真人泡 102 (baseR, baseC)
+        // 2) C→S op 108 路径：真人泡 101 (baseR+1, baseC) 被 op 108 引爆 ->
+        //    同时连锁相邻 Bot 泡 203 (baseR+1, baseC+1)（含取消延时激活）与相邻真人泡 102 (baseR, baseC)
+        battle.sim.registerBomb(
+            bombId = 101,
+            ownerSlotId = 0,
+            row = baseR + 1,
+            col = baseC,
+            power = 1,
+            expireAtOverrideMs = battle.sim.nowMs + 2_800L,
+        )
         battle.sim.registerBomb(
             bombId = 203,
             ownerSlotId = botSlot,
@@ -942,10 +949,56 @@ class NormalPvpBotTest {
         with(BombHitReq) { op108.handle(cs) }
 
         val op108Detonated = decodeDetonatedBombIds()
-        assertEquals(listOf(101, 203), op108Detonated, "op 108 引爆 101 时必须立即连锁广播 Bot 泡 203，跳过真人泡 102")
+        assertEquals(listOf(101, 102, 203), op108Detonated, "op 108 引爆 101 时必须立即连锁广播真人泡 102 与 Bot 泡 203")
         assertNull(battle.getBomb(101))
         assertNull(battle.getBomb(203))
+        assertNull(battle.getBomb(102))
         assertFalse(battle.launchedBombActivationPending(203), "被连锁引爆的泡必须取消待执行的落地激活排程")
-        assertNotNull(battle.getBomb(102), "相邻真人泡 102 必须留在池中等待客户端 op 108")
+
+        // 3) 线上防幽灵消块回归：找同一行内连续 2 格空地 + 2 格可破坏箱（空, 空, 箱1, 箱2）
+        var rowClear = -1
+        var c0 = -1
+        for (r in 0 until battle.boardHeight) {
+            for (c in 0 until battle.boardWidth - 3) {
+                val b = battle.sim.board
+                if (b.isWalkable(r, c) && !b.isPinTileAt(r, c) &&
+                    b.isWalkable(r, c + 1) && !b.isPinTileAt(r, c + 1) &&
+                    b.isDestructible(r, c + 2) && b.tileHpAt(r, c + 2) == 1 &&
+                    b.isDestructible(r, c + 3)
+                ) {
+                    rowClear = r
+                    c0 = c
+                    break
+                }
+            }
+            if (rowClear >= 0) break
+        }
+        assertTrue(rowClear >= 0, "Camp01 应存在连续 2 格非钉子空地紧邻 2 格可破坏箱子的行段")
+
+        val t1 = battle.sim.nowMs
+        // Bot 泡 204 在 c0 即将到期，紧邻的真人泡 103 在 c0+1 还有 2.5s 引信，两泡 power=5 均覆盖箱1(c0+2)与箱2(c0+3)
+        battle.sim.registerBomb(bombId = 204, ownerSlotId = botSlot, row = rowClear, col = c0, power = 5, expireAtOverrideMs = t1 + 60L)
+        battle.sim.registerBomb(bombId = 103, ownerSlotId = 0, row = rowClear, col = c0 + 1, power = 5, expireAtOverrideMs = t1 + 2_500L)
+        drainPackets()
+
+        ch.advanceTimeBy(90L, TimeUnit.MILLISECONDS)
+        ch.runPendingTasks()
+
+        assertNull(battle.getBomb(204))
+        assertNull(battle.getBomb(103), "真人泡 103 必须同帧随 Bot 泡 204 一起引爆，不再滞留至 2.5s 后穿透二层箱")
+        assertTrue(battle.sim.board.isWalkable(rowClear, c0 + 2), "第一层箱 (rowClear, c0+2) 应被炸毁")
+        assertTrue(battle.sim.board.isDestructible(rowClear, c0 + 3), "两阶段连锁下第二层箱 (rowClear, c0+3) 必须保持完好")
+
+        // 客户端稍后补发 op 126 消除第一层箱，并推进到原 103 到期时刻，第二层箱依然完好
+        val op126 = encodeReq {
+            Encode1(rowClear)
+            Encode1(c0 + 2)
+            Encode1(0)
+            Encode2(0xFFFF)
+        }
+        with(DestroyBoxReq) { op126.handle(cs) }
+        ch.advanceTimeBy(2_600L, TimeUnit.MILLISECONDS)
+        ch.runPendingTasks()
+        assertTrue(battle.sim.board.isDestructible(rowClear, c0 + 3), "原真人泡到期时刻后第二层箱仍不得被幽灵引爆破坏")
     }
 }

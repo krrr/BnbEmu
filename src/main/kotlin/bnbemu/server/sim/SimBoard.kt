@@ -65,6 +65,16 @@ class SimBoard(
     /** 可复用的水柱格输出缓冲区（每次 [explodeAt] / [computeFlameCellsInto] 覆盖前 `count` 项）。 */
     val flameScratch = IntArray(cellCount)
 
+    // 两阶段波次引爆缓冲区（对齐 CA.exe sub_565E9F: Phase 1 展开并截断全波水柱，Phase 2 统一清道具与消块）
+    private val waveMark = ByteArray(cellCount)
+    private val waveOpenCells = IntArray(cellCount)
+    private val waveOpenOwners = IntArray(cellCount)
+    private val waveBlockedCells = IntArray(cellCount)
+    private val waveBlockedOwners = IntArray(cellCount)
+    internal var waveOpenCount: Int = 0
+        private set
+    private var waveBlockedCount: Int = 0
+
     /** 可复用的逐格危险时间图缓冲区（行主序 `width * height`）。 */
     val dangerBuf = IntArray(cellCount) { DANGER_SAFE }
 
@@ -136,6 +146,9 @@ class SimBoard(
         activeItemCount = 0
         revealedFast.fill(false)
         revealedOverflow?.clear()
+        waveMark.fill(WAVE_NONE)
+        waveOpenCount = 0
+        waveBlockedCount = 0
     }
 
     // ========================================================================
@@ -330,8 +343,110 @@ class SimBoard(
         return out
     }
 
+    /** 获取当前引爆波次中第 [index] 个水柱格的扁平格下标。 */
+    internal fun waveOpenCellAt(index: Int): Int = waveOpenCells[index]
+
     /**
-     * 水泡引爆登记（零堆分配）：
+     * 开始一轮两阶段波次引爆（对齐客户端 `CA.exe sub_565E9F`）：
+     * - Phase 1 调用一次或多次 [expandExplosionWave]，在**不破坏箱子**的前提下计算整波 BFS 水柱与阻挡边界；
+     * - Phase 2 调用 [commitExplosionWave]，统一写入火焰窗口、烧毁旧地面道具并结算阻挡箱耐久/破箱。
+     */
+    internal fun beginExplosionWave() {
+        for (i in 0 until waveOpenCount) waveMark[waveOpenCells[i]] = WAVE_NONE
+        for (i in 0 until waveBlockedCount) waveMark[waveBlockedCells[i]] = WAVE_NONE
+        waveOpenCount = 0
+        waveBlockedCount = 0
+    }
+
+    /**
+     * Phase 1：在当前未变更的棋盘地形上展开一颗水泡的十字水柱，并记录首碰的阻挡格（不立即拆箱）。
+     */
+    internal fun expandExplosionWave(
+        centerRow: Int,
+        centerCol: Int,
+        power: Int,
+        ownerSlotId: Int = -1,
+    ) {
+        if (!inBounds(centerRow, centerCol)) return
+        val centerIdx = cellIndex(centerRow, centerCol)
+        if (waveMark[centerIdx] == WAVE_NONE) {
+            waveMark[centerIdx] = WAVE_OPEN
+            waveOpenOwners[waveOpenCount] = ownerSlotId
+            waveOpenCells[waveOpenCount++] = centerIdx
+        }
+        val effPower = power.coerceAtLeast(1)
+        for (d in 0 until 4) {
+            val dr = DIR_DR[d]
+            val dc = DIR_DC[d]
+            for (step in 1..effPower) {
+                val r = centerRow + dr * step
+                val c = centerCol + dc * step
+                if (!inBounds(r, c)) break
+                val idx = cellIndex(r, c)
+                val mark = waveMark[idx]
+                if (mark == WAVE_BLOCKED) break
+                if (TILE_KINDS[tileKindOrd[idx].toInt()].blocksFlame) {
+                    waveMark[idx] = WAVE_BLOCKED
+                    waveBlockedOwners[waveBlockedCount] = ownerSlotId
+                    waveBlockedCells[waveBlockedCount++] = idx
+                    break
+                }
+                if (mark == WAVE_NONE) {
+                    waveMark[idx] = WAVE_OPEN
+                    waveOpenOwners[waveOpenCount] = ownerSlotId
+                    waveOpenCells[waveOpenCount++] = idx
+                }
+            }
+        }
+    }
+
+    /**
+     * Phase 2：提交整波水柱结果，写入 [flameExpireAt]、烧毁火焰格旧道具，并对每处首碰箱格统一扣血/破箱一次。
+     *
+     * @return 本波次覆盖的开放水柱格总数（并同步写入 [flameScratch][0 until returnValue]）。
+     */
+    internal fun commitExplosionWave(
+        nowMs: Long,
+        sink: BattleEventSink? = null,
+    ): Int {
+        val openCount = waveOpenCount
+        val expiresAt = nowMs + flameWindowMs
+
+        for (i in 0 until openCount) {
+            val idx = waveOpenCells[i]
+            flameScratch[i] = idx
+            val prev = flameExpireAt[idx]
+            if (expiresAt >= prev) {
+                flameExpireAt[idx] = expiresAt
+                flameOwnerAt[idx] = waveOpenOwners[i].toByte()
+            }
+            if (itemSeqAtCell[idx] >= 0 && itemSpawnedAtCell[idx] < nowMs) {
+                removeGroundItemAtIndex(idx)
+            }
+            waveMark[idx] = WAVE_NONE
+        }
+
+        for (i in 0 until waveBlockedCount) {
+            val idx = waveBlockedCells[i]
+            val kind = TILE_KINDS[tileKindOrd[idx].toInt()]
+            if (kind == TileKind.BOX || kind == TileKind.MOVABLE_BOX) {
+                val hp = tileHp[idx].toInt()
+                if (hp > 1) {
+                    tileHp[idx] = (hp - 1).toByte()
+                } else {
+                    destroyBoxAndReveal(rowOf(idx), colOf(idx), idx, nowMs, waveBlockedOwners[i], sink)
+                }
+            }
+            waveMark[idx] = WAVE_NONE
+        }
+
+        waveOpenCount = 0
+        waveBlockedCount = 0
+        return openCount
+    }
+
+    /**
+     * 单泡水泡引爆登记（零堆分配，内部走 [beginExplosionWave] → [expandExplosionWave] → [commitExplosionWave]）：
      * 1. 计算精确十字水柱并写入 [flameScratch][0 until count] 与 [flameExpireAt]；
      * 2. 烧毁火焰格上先前存在的地面道具（`spawnedAtMs < nowMs`）；
      * 3. 扣减四向首个可破坏方块的耐久，归零时清为空地并揭示隐藏道具（触发 [sink] 的 `onBoxDestroyed`）。
@@ -346,47 +461,9 @@ class SimBoard(
         ownerSlotId: Int = -1,
         sink: BattleEventSink? = null,
     ): Int {
-        val count = computeFlameCellsInto(centerRow, centerCol, power, flameScratch, 0)
-        val expiresAt = nowMs + flameWindowMs
-        val ownerByte = ownerSlotId.toByte()
-
-        for (i in 0 until count) {
-            val idx = flameScratch[i]
-            val prev = flameExpireAt[idx]
-            if (expiresAt >= prev) {
-                flameExpireAt[idx] = expiresAt
-                flameOwnerAt[idx] = ownerByte
-            }
-            if (itemSeqAtCell[idx] >= 0 && itemSpawnedAtCell[idx] < nowMs) {
-                removeGroundItemAtIndex(idx)
-            }
-        }
-
-        if (inBounds(centerRow, centerCol)) {
-            val effPower = power.coerceAtLeast(1)
-            for (d in 0 until 4) {
-                val dr = DIR_DR[d]
-                val dc = DIR_DC[d]
-                for (step in 1..effPower) {
-                    val r = centerRow + dr * step
-                    val c = centerCol + dc * step
-                    if (!inBounds(r, c)) break
-                    val idx = cellIndex(r, c)
-                    val kind = TILE_KINDS[tileKindOrd[idx].toInt()]
-                    if (!kind.blocksFlame) continue
-                    if (kind == TileKind.BOX || kind == TileKind.MOVABLE_BOX) {
-                        val hp = tileHp[idx].toInt()
-                        if (hp > 1) {
-                            tileHp[idx] = (hp - 1).toByte()
-                        } else {
-                            destroyBoxAndReveal(r, c, idx, nowMs, ownerSlotId, sink)
-                        }
-                    }
-                    break
-                }
-            }
-        }
-        return count
+        beginExplosionWave()
+        expandExplosionWave(centerRow, centerCol, power, ownerSlotId)
+        return commitExplosionWave(nowMs, sink)
     }
 
     private fun destroyBoxAndReveal(
@@ -730,6 +807,9 @@ class SimBoard(
         const val UNOVERRIDABLE_ITEM_TYPE = 139
         private const val SEQ_FAST_LIMIT = 1024
         private const val MAX_DANGER_BOMBS = 64
+        private const val WAVE_NONE: Byte = 0
+        private const val WAVE_OPEN: Byte = 1
+        private const val WAVE_BLOCKED: Byte = 2
 
         private val TILE_KINDS = TileKind.entries.toTypedArray()
         private val TILE_EMPTY_ORD = TileKind.EMPTY.ordinal.toByte()
