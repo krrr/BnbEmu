@@ -5,9 +5,18 @@ import bnbemu.codec.Adler32
 import bnbemu.codec.buildSsdBlock
 import bnbemu.codec.ssdEncode
 import bnbemu.codec.*
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+
+private const val SHOP_CATALOG_SOURCE_PATH = "data/shop_catalog.json"
+private const val SHOP_CATALOG_SCHEMA = "bnbemu/shop_catalog@1"
 
 /** 商城支付币种（对应 CA.exe `CShopItem::GetPayType` `0x0066108D` = `ShopItemTail.payType`） */
 enum class ShopCurrency {
@@ -139,11 +148,128 @@ data class ShopItemEntry(
 }
 
 /**
- * 商城目录主数据管理器（与 [MapCatalog] 平级）。
- * 负责加载 `data/shop_catalog_base.bin`、商品查询、缓存块与版本戳生成。
+ * 商城目录主数据管理器（与 [FxdynMapInfo] / [MapCatalog] 平级）。
+ * 负责从单一事实源 `data/shop_catalog.json` 加载商品列表、商品查询、缓存块与版本戳生成。
  */
 object ShopCatalogData {
-    fun loadBaseItems(): List<ShopItemEntry> = decodeBlock(DataResource.bytes("data/shop_catalog_base.bin"))
+    private val KNOWN_ITEM_KEYS = setOf(
+        "prod_id", "category", "name", "period_type", "item_id", "count", "desc",
+        "price1", "price2", "f3", "f4", "f5", "f6", "f7", "f8", "pay_type",
+        "f10", "f11", "f12", "f13", "f14",
+    )
+
+    /** 读取源 JSON 文本，供加载与回归测试复用。 */
+    fun readSourceText(): String = DataResource.text(SHOP_CATALOG_SOURCE_PATH)
+
+    fun loadBaseItems(): List<ShopItemEntry> = parseItems(readSourceText())
+
+    fun parseItems(text: String): List<ShopItemEntry> {
+        val root = Json.parseToJsonElement(text) as? JsonObject
+            ?: error("shop_catalog.json 根节点必须是 JSON 对象")
+        val schema = stringField(root, "schema")
+        check(schema == SHOP_CATALOG_SCHEMA) {
+            "shop_catalog.json schema 不符: 期望 $SHOP_CATALOG_SCHEMA, 实得 $schema"
+        }
+        val arr = root["items"] as? JsonArray
+            ?: error("shop_catalog.json 缺少 items 数组")
+        check(arr.isNotEmpty()) { "shop_catalog.json 的 items 为空" }
+        check(arr.size <= 0xFFFF) { "商品数 ${arr.size} 超过 u16 count 上限" }
+        val encoder = ACP.newEncoder()
+        return arr.mapIndexed { idx, el ->
+            val obj = el as? JsonObject
+                ?: error("shop_catalog.json items[$idx] 必须是 JSON 对象")
+            val unknown = obj.keys - KNOWN_ITEM_KEYS
+            check(unknown.isEmpty()) { "shop_catalog.json items[$idx] 含未知字段: $unknown" }
+
+            val name = acpString(obj, "name", idx, encoder)
+            val desc = optAcpString(obj, "desc", "", idx, encoder)
+            ShopItemEntry(
+                prodId = i32(obj, "prod_id", idx),
+                category = u8(obj, "category", idx),
+                name = name,
+                periodType = optU16(obj, "period_type", 1, idx),
+                itemId = i32(obj, "item_id", idx),
+                count = optI32(obj, "count", 1, idx),
+                desc = desc,
+                tail = ShopItemTail(
+                    price1 = optI32(obj, "price1", 0, idx),
+                    price2 = optI32(obj, "price2", 0, idx),
+                    f3 = optU16(obj, "f3", 0, idx),
+                    f4 = optU8(obj, "f4", 0, idx),
+                    f5 = optU16(obj, "f5", 0, idx),
+                    f6 = optU16(obj, "f6", 0, idx),
+                    f7 = optU32(obj, "f7", 0L, idx),
+                    f8 = optU8(obj, "f8", 0, idx),
+                    payType = optU8(obj, "pay_type", 0, idx),
+                    f10 = optU32(obj, "f10", 0L, idx),
+                    f11 = optU16(obj, "f11", 0, idx),
+                    f12 = optU32(obj, "f12", 0L, idx),
+                    f13 = optU32(obj, "f13", 0L, idx),
+                    f14 = optU8(obj, "f14", 1, idx),
+                ),
+            )
+        }
+    }
+
+    private fun stringField(obj: JsonObject, key: String): String {
+        val prim = obj[key] as? JsonPrimitive
+            ?: error("shop_catalog.json 缺少字段 $key")
+        check(prim.isString) { "shop_catalog.json 字段 $key 必须是字符串" }
+        return prim.content
+    }
+
+    private fun acpString(obj: JsonObject, key: String, idx: Int, encoder: java.nio.charset.CharsetEncoder): String {
+        val prim = obj[key] as? JsonPrimitive
+            ?: error("shop_catalog.json items[$idx] 缺少字段 $key")
+        check(prim.isString) { "shop_catalog.json items[$idx].$key 必须是字符串" }
+        val s = prim.content
+        check(encoder.canEncode(s)) { "shop_catalog.json items[$idx].$key 含非 windows-1252 字符: $s" }
+        return s
+    }
+
+    private fun optAcpString(
+        obj: JsonObject,
+        key: String,
+        default: String,
+        idx: Int,
+        encoder: java.nio.charset.CharsetEncoder,
+    ): String = if (key in obj) acpString(obj, key, idx, encoder) else default
+
+    private fun i32(obj: JsonObject, key: String, idx: Int): Int {
+        val prim = obj[key] as? JsonPrimitive
+            ?: error("shop_catalog.json items[$idx] 缺少字段 $key")
+        check(!prim.isString) { "shop_catalog.json items[$idx].$key 必须是整数" }
+        return prim.intOrNull ?: error("shop_catalog.json items[$idx].$key 不是有效 32 位整数: ${prim.content}")
+    }
+
+    private fun optI32(obj: JsonObject, key: String, default: Int, idx: Int): Int =
+        if (key in obj) i32(obj, key, idx) else default
+
+    private fun u8(obj: JsonObject, key: String, idx: Int): Int {
+        val v = i32(obj, key, idx)
+        check(v in 0..0xFF) { "shop_catalog.json items[$idx].$key 越界 (u8): $v" }
+        return v
+    }
+
+    private fun optU8(obj: JsonObject, key: String, default: Int, idx: Int): Int =
+        if (key in obj) u8(obj, key, idx) else default
+
+    private fun optU16(obj: JsonObject, key: String, default: Int, idx: Int): Int {
+        if (key !in obj) return default
+        val v = i32(obj, key, idx)
+        check(v in 0..0xFFFF) { "shop_catalog.json items[$idx].$key 越界 (u16): $v" }
+        return v
+    }
+
+    private fun optU32(obj: JsonObject, key: String, default: Long, idx: Int): Long {
+        if (key !in obj) return default
+        val prim = obj[key] as? JsonPrimitive
+            ?: error("shop_catalog.json items[$idx] 缺少字段 $key")
+        check(!prim.isString) { "shop_catalog.json items[$idx].$key 必须是整数" }
+        val v = prim.longOrNull ?: error("shop_catalog.json items[$idx].$key 不是有效整数: ${prim.content}")
+        check(v in 0L..0xFFFFFFFFL) { "shop_catalog.json items[$idx].$key 越界 (u32): $v" }
+        return v
+    }
 
     fun decodeBlock(bytes: ByteArray): List<ShopItemEntry> {
         val plain = unpackSsdBlock(bytes)

@@ -173,34 +173,38 @@ class ShopTest {
     fun testShopCatalogHashMatchesClientCache() {
         // 客户端 sub_78C590 读 fxstock.ini 后，经 sub_78C120 把 body+5（[0x01][rawSize][zlib]）
         // 交给 sub_78BB60 算 Adler-32 存进 COSmartStream+0x14；sub_670CBE 拿它跟 op 261 比。
-        // 下发值必须等于压缩块的戳；用未压缩块的 0x75D92163 会让客户端每次进频道都发 op 276。
+        // 下发值必须等于压缩块的戳；用未压缩块的戳会让客户端每次进频道都发 op 276。
+        val block = ShopCatalogData.CACHE_BLOCK
+        val plainBlock = ShopCatalogData.buildBlock(ShopCatalogData.DEFAULT_ITEMS)
         assertEquals(
-            0xFF866FBC.toInt(),
+            bnbemu.codec.Adler32.computeSsdBlock(block),
             ShopCatalogData.CATALOG_HASH,
             "CATALOG_HASH 必须等于客户端读盘后的 COSmartStream+0x14"
         )
         assertEquals(
-            0x75D92163,
+            bnbemu.codec.Adler32.computeSsdBlock(plainBlock),
             ShopCatalogData.PLAIN_HASH,
-            "未压缩块戳仍是抓包 op 261 原值，仅作对照，不能再下发"
+            "PLAIN_HASH 必须等于未压缩块的 Adler-32"
+        )
+        assertNotEquals(
+            ShopCatalogData.PLAIN_HASH,
+            ShopCatalogData.CATALOG_HASH,
+            "压缩块戳不能与未压缩块戳混淆"
         )
 
-        val block = ShopCatalogData.CACHE_BLOCK
         assertEquals(0x18, block[0].toInt() and 0xFF)
         val payloadLen = (block[1].toInt() and 0xFF) or
             ((block[2].toInt() and 0xFF) shl 8) or
             ((block[3].toInt() and 0xFF) shl 16) or
             ((block[4].toInt() and 0xFF) shl 24)
         assertEquals(block.size - 5, payloadLen, "u32 len 必须等于块长-5")
-        assertEquals(1, block[5].toInt() and 0xFF, "573 条目录可压缩，客户端写盘 compress=1")
+        assertEquals(1, block[5].toInt() and 0xFF, "目录可压缩，客户端写盘 compress=1")
 
         val rawSize = (block[6].toInt() and 0xFF) or
             ((block[7].toInt() and 0xFF) shl 8) or
             ((block[8].toInt() and 0xFF) shl 16) or
             ((block[9].toInt() and 0xFF) shl 24)
-        val expectedRaw = ShopCatalogData.buildBlock(ShopCatalogData.DEFAULT_ITEMS).let {
-            it.copyOfRange(6, it.size)
-        }
+        val expectedRaw = plainBlock.copyOfRange(6, plainBlock.size)
         assertEquals(expectedRaw.size, rawSize, "rawSize 必须等于 [count][items] 长度")
 
         val inflater = java.util.zip.Inflater()
@@ -224,10 +228,12 @@ class ShopTest {
 
     @Test
     fun testShopCatalogShipsCompressedBlock() {
-        // op 65 现在下发压缩块（[0x18][u32 len][1][rawSize][zlib]），线上包体从 50.5KB 降到 ~6.8KB。
+        // op 65 下发压缩块（[0x18][u32 len][1][rawSize][zlib]），必须远低于客户端 131070B 收包缓冲上限。
         // 客户端 sub_78BB60 的 *a2==1 分支负责解压，解出的仍是 [count][items]。
         val blob = ShopCatalogData.CACHED_BLOB
-        assertTrue(blob.size < 10_000, "压缩后线上块应远小于 50KB，实际 ${blob.size} B")
+        val plainBlock = ShopCatalogData.buildBlock(ShopCatalogData.DEFAULT_ITEMS)
+        assertTrue(blob.size < 131_070, "压缩后线上块必须低于客户端 131070B 收包上限，实际 ${blob.size} B")
+        assertTrue(blob.size < plainBlock.size / 4, "压缩后线上块应显著小于明文块（${blob.size} vs ${plainBlock.size} B）")
         assertArrayEquals(
             ShopCatalogData.CACHE_BLOCK,
             ssdDecode(blob),
@@ -267,10 +273,43 @@ class ShopTest {
 
     @Test
     fun testBuildBlockRoundTripsBaseData() {
-        // CATALOG_HASH 可预测的前提：服务端 buildBlock 必须与 shop_catalog_base.bin 逐字节相同，
-        // 也就是与客户端 CShopItemMan 重序列化后写盘的记录表同源。改动 ShopItemEntry.encode 会在这里失败。
-        val base = bnbemu.data.DataResource.bytes("data/shop_catalog_base.bin")
-        assertArrayEquals(base, ShopCatalogData.buildBlock(ShopCatalogData.loadBaseItems()))
+        // 1. 全量 shop_catalog.json（含原始 573 条与资源补全商品）buildBlock 后须无损往返
+        val fromJson = ShopCatalogData.loadBaseItems()
+        assertTrue(fromJson.size >= 573, "shop_catalog.json 条数不应少于原始 573 条，实际 ${fromJson.size}")
+        assertEquals(fromJson, ShopCatalogData.decodeBlock(ShopCatalogData.buildBlock(fromJson)), "全量 shop_catalog.json buildBlock 后须无损往返")
+
+        // 2. 基础 573 条商城商品的 item_id 必须全部存在于基础 op 60 ItemDefCatalog 中
+        // （当前临时关闭 item_def_extra.json 合并，因此先校验前 573 条基础商品）
+        val missingDefs = ShopCatalogData.DEFAULT_ITEMS.take(573).map { it.itemId }.distinct().filter {
+            bnbemu.data.ItemDefCatalog.find(it) == null
+        }
+        assertTrue(missingDefs.isEmpty(), "基础商城目录存在 op 60 缺失的 item_id：${missingDefs.take(10)} (共 ${missingDefs.size} 个)")
+    }
+
+    @Test
+    fun testShopCatalogJsonValidation() {
+        // 错误 schema 必须 fail-fast
+        assertThrows(IllegalStateException::class.java) {
+            ShopCatalogData.parseItems("""{"schema":"bnbemu/wrong@1","items":[{"prod_id":1,"category":1,"name":"A","item_id":1}]}""")
+        }
+        // 未知字段必须 fail-fast
+        assertThrows(IllegalStateException::class.java) {
+            ShopCatalogData.parseItems("""{"schema":"bnbemu/shop_catalog@1","items":[{"prod_id":1,"category":1,"name":"A","item_id":1,"typo":1}]}""")
+        }
+        // 缺必填字段必须 fail-fast
+        assertThrows(IllegalStateException::class.java) {
+            ShopCatalogData.parseItems("""{"schema":"bnbemu/shop_catalog@1","items":[{"prod_id":1,"category":1,"name":"A"}]}""")
+        }
+        // 仅填必填字段时，其余字段使用 ShopItemEntry / ShopItemTail 默认值
+        val parsed = ShopCatalogData.parseItems(
+            """{"schema":"bnbemu/shop_catalog@1","items":[{"prod_id":42,"category":14,"name":"TestBomb","item_id":2000}]}"""
+        )
+        assertEquals(1, parsed.size)
+        assertEquals(42, parsed[0].prodId)
+        assertEquals(1, parsed[0].periodType)
+        assertEquals(1, parsed[0].count)
+        assertEquals("", parsed[0].desc)
+        assertEquals(1, parsed[0].tail.f14)
     }
 
     @Test

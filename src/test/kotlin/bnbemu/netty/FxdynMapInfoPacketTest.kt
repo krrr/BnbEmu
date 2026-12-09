@@ -87,7 +87,39 @@ class FxdynMapInfoPacketTest {
             rawBlock.copyOfRange(6, rawBlock.size),
             zlibDecompress(compressedBlock, 10, compressedBlock.size - 10),
         )
-        assertTrue(ItemDefCatalog.blobFor(0).size < 20_000, "压缩后 op60 块应小于 20 KB，实际=${ItemDefCatalog.blobFor(0).size}")
+        val blobSize = ItemDefCatalog.blobFor(0).size
+        assertTrue(blobSize < 131_070, "压缩后 op60 块应低于客户端 131070B 收包上限，实际=$blobSize")
+        assertTrue(blobSize < rawBlock.size / 3, "压缩后 op60 块应显著小于明文（$blobSize vs ${rawBlock.size}）")
+    }
+
+    @Test
+    fun `item_def json 校验 fail-fast 与默认值`() {
+        // 错误 schema 必须 fail-fast
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException::class.java) {
+            ItemDefCatalog.parseItems("""{"schema":"bnbemu/wrong@1","items":[{"item_id":1,"category":14,"name":"A"}]}""")
+        }
+        // 未知字段必须 fail-fast
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException::class.java) {
+            ItemDefCatalog.parseItems("""{"schema":"bnbemu/item_def@1","items":[{"item_id":1,"category":14,"name":"A","typo":1}]}""")
+        }
+        // 缺必填字段必须 fail-fast
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException::class.java) {
+            ItemDefCatalog.parseItems("""{"schema":"bnbemu/item_def@1","items":[{"item_id":1,"category":14}]}""")
+        }
+        // 仅填必填字段时，其余字段使用 ItemDefEntry 默认值
+        val parsed = ItemDefCatalog.parseItems(
+            """{"schema":"bnbemu/item_def@1","items":[{"item_id":930000999,"category":14,"name":"Item/Bomb"}]}"""
+        )
+        assertEquals(1, parsed.size)
+        assertEquals(930000999, parsed[0].itemId)
+        assertEquals(14, parsed[0].category)
+        assertEquals("Item/Bomb", parsed[0].name)
+        assertEquals(0, parsed[0].skinId)
+        assertEquals(0, parsed[0].targetCharId)
+        assertEquals(0, parsed[0].param)
+        assertEquals("", parsed[0].desc)
+        assertEquals(0, parsed[0].flags)
+        assertEquals(1, parsed[0].status)
     }
 
     @Test

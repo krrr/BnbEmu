@@ -146,7 +146,8 @@ class CharSelectSyncTest {
     fun testOp60RebuiltPerCharacter() {
         // 宝宝会话: 所有 cat=3 表情/动作定义换成 name "Boz" / skin 5，其余条目保留底表
         val boz = ItemDefCatalog.itemsFor(5)
-        assertEquals(882, boz.size, "两张角色版 op60 条目数一致 (882)")
+        assertTrue(boz.size >= 882, "op60 条目数不应少于原始 882 条（当前 ${boz.size}）")
+        assertEquals(ItemDefCatalog.DEFAULT_ITEMS.size, boz.size, "两张角色版 op60 条目数一致")
 
         val bozActions = boz.filter { it.category == 3 }
         assertTrue(bozActions.isNotEmpty(), "cat=3 (表情/动作) 定义应存在")
