@@ -1,6 +1,7 @@
 package bnbemu.packet.room
 
 import bnbemu.codec.encodeName
+import bnbemu.domain.AppearanceRules
 import bnbemu.domain.CharacterType
 import bnbemu.data.ItemDefCatalog
 import bnbemu.data.ItemDefEntry
@@ -218,6 +219,7 @@ fun SetPlayer(
     slotBomber: Int = slot?.bomber?.toInt() ?: CharacterType.Boz.value,
     slotColor: Int = slot?.color?.toInt() ?: 0,
     equips: Map<Int, Int> = player?.equips.orEmpty(),
+    namePlateStyle: Int = AppearanceRules.namePlateStyle(equips),
 ) = PKT {
     val acc = slotAccessoriesOf(equips)
     if (!acc.isEmpty) {
@@ -251,10 +253,10 @@ fun SetPlayer(
     Encode4(0)     // user_v3
     Encode1(0)     // user_v4
     Encode4(0)     // user_v5
-    Encode2(level) // 等级 level (核心字段: 计算槽位外观与段位图标)
-    Encode4(0)     // user_v7
-    Encode4(0)     // user_v8
-    Encode4(0)     // user_v9
+    Encode2(level)          // 等级 level (核心字段: 计算槽位外观与段位图标)
+    Encode4(0)              // user_v7
+    Encode4(namePlateStyle) // user_v8: 名牌样式 (CSimpleUserInfo +0xB4, category 18 ID_DECO.skinId)
+    Encode4(0)              // user_v9
     Encode4(0)     // user_v10
     Encode1(0)     // user_v11
     Encode4(0)     // user_v12

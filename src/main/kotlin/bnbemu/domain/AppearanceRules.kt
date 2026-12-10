@@ -17,12 +17,15 @@ object AppearanceRules {
      * 装备大类 = 9（`sub_67884E`: category 10/18 → 大类 9，槽位 216~239），
      * 因此从 [PlayerProfile.equips] 里按物品定义分类筛即可，不必解析槽位。
      */
-    fun namePlateStyle(profile: PlayerProfile): Int =
-        profile.equips.values
+    fun namePlateStyle(profile: PlayerProfile): Int = namePlateStyle(profile.equips)
+
+    fun namePlateStyle(equips: Map<Int, Int>): Int =
+        equips.entries
             .asSequence()
-            .mapNotNull { ItemDefCatalog.find(it) }
+            .sortedBy { it.key }
+            .mapNotNull { (_, itemId) -> if (itemId == 0) null else ItemDefCatalog.find(itemId) }
             .firstOrNull { it.category == ItemCategory.ID_DECO }
-            ?.skinId ?: 0
+            ?.skinId?.coerceAtLeast(0) ?: 0
 
     /**
      * 等级内的经验千分比 0..999。

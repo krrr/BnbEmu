@@ -480,4 +480,51 @@ class SetPlayerTest {
         with(ChangeEquipReq) { off.handle(cs) }
         assertEquals(255, decodeAccessories(body(SetPlayer(slotId = 0, player = user, isStart = true)), true).f29)
     }
+
+    // ========================================================================
+    // 名牌样式 (category 18 ID_DECO.skinId) → CUser::Decode user_v8 (+0xB4)
+    // ========================================================================
+
+    private fun decodeNamePlate(bytes: ByteArray, isStart: Boolean = false): Int {
+        val buf = Unpooled.wrappedBuffer(bytes)
+        buf.skipBytes(if (isStart) 12 else 13)
+        val sessionLen = buf.Decode2
+        // session + v1(1)+v2(1)+v3(4)+v4(1)+v5(4)+level(2)+v7(4) = sessionLen + 17
+        buf.skipBytes(sessionLen + 17)
+        return buf.Decode4
+    }
+
+    @Test
+    fun testEquippedNamePlateGoesIntoUserV8() {
+        val plate = ItemDefCatalog.find(2441)!!
+        assertEquals(18, plate.category)
+        assertTrue(plate.skinId > 0)
+
+        val roomBody = body(captureSetPlayer(slotId = 0, level = 1, isStart = false, equips = mapOf(220 to plate.itemId)))
+        assertEquals(plate.skinId, decodeNamePlate(roomBody, isStart = false))
+
+        val startBody = body(captureSetPlayer(slotId = 0, level = 1, isStart = true, equips = mapOf(220 to plate.itemId)))
+        assertEquals(plate.skinId, decodeNamePlate(startBody, isStart = true))
+
+        val emptyBody = body(captureSetPlayer(slotId = 0, level = 1, isStart = false))
+        assertEquals(0, decodeNamePlate(emptyBody, isStart = false))
+    }
+
+    @Test
+    fun testEquipNamePlateViaOp273ReachesSetPlayer() {
+        val cs = ClientSocket()
+        val user = PlayerService.registerProfile(PlayerProfile(9104, "setplayer_plate", "plate"))
+        cs.playerId = user.userId
+        val plate = ItemDefCatalog.find(2441)!!
+
+        val equip = Unpooled.wrappedBuffer(e1(5) + e1(0) + e2(1) + e1(220) + e4(plate.itemId) + e1(1) + e1(1))
+        with(ChangeEquipReq) { equip.handle(cs) }
+        assertEquals(0, equip.readableBytes())
+        assertEquals(plate.skinId, decodeNamePlate(body(SetPlayer(slotId = 0, player = user, isStart = false)), false))
+        assertEquals(plate.skinId, decodeNamePlate(body(SetPlayer(slotId = 0, player = user, isStart = true)), true))
+
+        val unequip = Unpooled.wrappedBuffer(e1(5) + e1(0) + e2(1) + e1(0xFF) + e4(plate.itemId) + e1(1) + e1(1))
+        with(ChangeEquipReq) { unequip.handle(cs) }
+        assertEquals(0, decodeNamePlate(body(SetPlayer(slotId = 0, player = user, isStart = true)), true))
+    }
 }
