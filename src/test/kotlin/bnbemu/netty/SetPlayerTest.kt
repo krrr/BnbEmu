@@ -380,4 +380,104 @@ class SetPlayerTest {
         with(ChangeEquipReq) { off.handle(cs) }
         assertEquals(0, decodeAccessories(body(SetPlayer(slotId = 0, player = user, isStart = true)), true).f32)
     }
+
+    // ========================================================================
+    // 幻影特效 (category 12, name == "Item/MotionBlur") → 尾部 E1 f29
+    // 客户端 sub_44A856 读 f29 → sub_4F6E89/sub_68747F 写 CFxContext+0x1BC →
+    // sub_535E60/sub_687DDE 读回 → CGOBomber_SetMotionBlurType ([fx+0x27A8])。
+    // 255 = 未装备; 0 = Basic 半透明残影; 2..6 = Rainbow/Stripe/Shiny/Heart/Clover。
+    // ========================================================================
+
+    @Test
+    fun testRealItemDefForMotionBlur() {
+        val expectedParams = mapOf(
+            900800001 to 0, // Basic Swish
+            900800002 to 2, // Rainbow Swish
+            900800003 to 3, // Stripe Swish
+            900800004 to 4, // Glitter Swish
+            900800005 to 5, // Love Swish
+            900800006 to 6, // Clover Swish
+        )
+        expectedParams.forEach { (itemId, param) ->
+            val def = ItemDefCatalog.find(itemId)
+            assertEquals(12, def?.category, "itemId=$itemId category 必须为 12")
+            assertEquals("Item/MotionBlur", def?.name, "itemId=$itemId name 必须为 Item/MotionBlur")
+            assertEquals(param, def?.param, "itemId=$itemId param 必须为 $param")
+        }
+        // 普通 CharDeco (如 2073 CharDeco B0002) 也有 param=2, 但 name 不是 Item/MotionBlur
+        val charDeco = ItemDefCatalog.find(2073)
+        assertEquals(12, charDeco?.category)
+        assertEquals("Item/CharDeco", charDeco?.name)
+        assertEquals(2, charDeco?.param)
+    }
+
+    @Test
+    fun testEquippedMotionBlurGoesIntoF29AndSurvivesGameStart() {
+        listOf(
+            900800001 to 0,
+            900800002 to 2,
+            900800003 to 3,
+            900800004 to 4,
+            900800005 to 5,
+            900800006 to 6,
+        ).forEach { (itemId, expectedParam) ->
+            val roomBody = body(
+                captureSetPlayer(slotId = 0, level = 1, isStart = false, equips = mapOf(bombSlot(8) to itemId))
+            )
+            assertEquals(
+                expectedParam,
+                decodeAccessories(roomBody, isStart = false).f29,
+                "房间包 f29 必须等于 item=$itemId 的 param=$expectedParam",
+            )
+            val startBody = body(
+                captureSetPlayer(slotId = 0, level = 1, isStart = true, equips = mapOf(bombSlot(8) to itemId))
+            )
+            assertEquals(
+                expectedParam,
+                decodeAccessories(startBody, isStart = true).f29,
+                "开局包 f29 必须等于 item=$itemId 的 param=$expectedParam",
+            )
+        }
+    }
+
+    @Test
+    fun testRegularCharDecoWithParam2To6DoesNotAffectF29() {
+        // 2073 "CharDeco B0002": category=12, name="Item/CharDeco", param=2
+        val got = body(captureSetPlayer(slotId = 0, level = 1, equips = mapOf(241 to 2073)))
+        val acc = decodeAccessories(got)
+        assertEquals(255, acc.f29, "普通 CharDeco 不能误写入 f29")
+        assertEquals(listOf(Triple(-1, 1, 2)), acc.effects)
+    }
+
+    @Test
+    fun testMotionBlurInvalidParamIgnored() {
+        val fakeDef = { param: Int ->
+            ItemDefEntry(
+                itemId = 900800099, category = 12, name = "Item/MotionBlur",
+                skinId = -1, targetCharId = 8, param = param,
+            )
+        }
+        assertEquals(255, slotAccessoriesOf(mapOf(bombSlot(8) to 900800099)) { fakeDef(1) }.motionBlurType)
+        assertEquals(255, slotAccessoriesOf(mapOf(bombSlot(8) to 900800099)) { fakeDef(7) }.motionBlurType)
+        assertEquals(255, slotAccessoriesOf(mapOf(bombSlot(8) to 900800099)) { fakeDef(-1) }.motionBlurType)
+    }
+
+    @Test
+    fun testEquipMotionBlurViaOp273ReachesStartPacket() {
+        val cs = ClientSocket()
+        val user = PlayerService.registerProfile(PlayerProfile(9103, "setplayer_blur", "blur"))
+        cs.playerId = user.userId
+
+        // 穿上 Rainbow Swish (900800002, param=2)
+        val payload = e1(5) + e1(0) + e2(1) + e1(bombSlot(8)) + e4(900800002) + e1(1) + e1(1)
+        val buf = Unpooled.wrappedBuffer(payload)
+        with(ChangeEquipReq) { buf.handle(cs) }
+        assertEquals(0, buf.readableBytes())
+        assertEquals(2, decodeAccessories(body(SetPlayer(slotId = 0, player = user, isStart = true)), true).f29)
+
+        // 卸下后 f29 恢复 255
+        val off = Unpooled.wrappedBuffer(e1(5) + e1(0) + e2(1) + e1(0xFF) + e4(900800002) + e1(1) + e1(1))
+        with(ChangeEquipReq) { off.handle(cs) }
+        assertEquals(255, decodeAccessories(body(SetPlayer(slotId = 0, player = user, isStart = true)), true).f29)
+    }
 }

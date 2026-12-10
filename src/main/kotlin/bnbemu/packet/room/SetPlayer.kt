@@ -135,9 +135,15 @@ data class SlotAccessories(
      * 0 = 未装备, 客户端回落默认水泡 "Bomb/Bomb"。
      */
     val bombSkin: Int = 0,
+    /**
+     * 尾部 E1 (f29): 当前装备的幻影特效 (Item/MotionBlur) 类型 = ItemDef.param。
+     * 255 = 未装备; 0 = Basic 半透明残影, 2..6 = Rainbow/Stripe/Shiny/Heart/Clover。
+     */
+    val motionBlurType: Int = 255,
 ) {
     val isEmpty: Boolean get() =
-        decorations.isEmpty() && effects.isEmpty() && avatars.isEmpty() && bombSkin == 0
+        decorations.isEmpty() && effects.isEmpty() && avatars.isEmpty() &&
+            bombSkin == 0 && motionBlurType == 255
 }
 
 /**
@@ -156,6 +162,7 @@ fun slotAccessoriesOf(
     val effects = ArrayList<Triple<Int, Int, Int>>()
     val avatars = ArrayList<Triple<Int, Int, Int>>()
     var bombSkin = 0
+    var motionBlurType = 255
 
     for ((compositeSlot, itemId) in equips.entries.sortedBy { it.key }) {
         if (itemId == 0 || compositeSlot == EquipSlot.BAG) continue
@@ -165,11 +172,19 @@ fun slotAccessoriesOf(
             ItemCategory.SLOT_DECO -> if (def.targetCharId in 0..8 && def.skinId in 0..0xFFFF) {
                 decorations += def.targetCharId to def.skinId
             }
-            // 角色特效: 与 sub_687B3D 的落库校验保持一致
-            ItemCategory.CHAR_DECO -> if ((def.skinId + 2).toUInt() <= 9u &&
-                def.targetCharId.toUInt() <= 8u && def.param >= 0
-            ) {
-                effects += Triple(def.skinId, def.targetCharId, def.param)
+            // 角色特效: 与 sub_687B3D 的落库校验保持一致;
+            // Item/MotionBlur (category 12) 额外把 param (0, 2..6) 写入 f29 → CFxContext+0x1BC → 局内残影。
+            ItemCategory.CHAR_DECO -> {
+                if ((def.skinId + 2).toUInt() <= 9u &&
+                    def.targetCharId.toUInt() <= 8u && def.param >= 0
+                ) {
+                    effects += Triple(def.skinId, def.targetCharId, def.param)
+                }
+                if (motionBlurType == 255 && def.name == "Item/MotionBlur" &&
+                    (def.param == 0 || def.param in 2..6)
+                ) {
+                    motionBlurType = def.param
+                }
             }
             // 水泡皮肤: f32 = param (水泡序号, 如 Bomb 655 → 655)。
             // 客户端 sub_687B3D 只在 >0 时写入 CFxContext+472, <=0 一律按默认水泡。
@@ -183,7 +198,7 @@ fun slotAccessoriesOf(
             }
         }
     }
-    return SlotAccessories(decorations, effects, avatars, bombSkin)
+    return SlotAccessories(decorations, effects, avatars, bombSkin, motionBlurType)
 }
 
 fun SetPlayer(
@@ -208,7 +223,7 @@ fun SetPlayer(
     if (!acc.isEmpty) {
         Logger.debug(
             "[SetPlayer] 槽 $slotId 装扮: 背景/边框=${acc.decorations.joinToString { "(${it.first},${it.second})" }} " +
-                "特效=${acc.effects.size} 纸娃娃=${acc.avatars.size} 水泡皮肤=${acc.bombSkin}"
+                "特效=${acc.effects.size} 纸娃娃=${acc.avatars.size} 水泡皮肤=${acc.bombSkin} 幻影=${acc.motionBlurType}"
         )
     }
 
@@ -266,7 +281,7 @@ fun SetPlayer(
         Encode4(b)
         Encode4(c)
     }
-    Encode1(255)   // acc_f29
+    Encode1(acc.motionBlurType) // acc_f29 (CFxContext+0x1BC → CGOBomber_SetMotionBlurType; 255=未装备)
     Encode1(0)     // acc_f30
     // f32 = 水泡皮肤编号 (CFxContext+472 → bomber 水泡贴图 "BombDeco/Bomb%03d")。
     // ⚠️ 恒 0 会让客户端每收到一次 op 100 就把水泡覆写成默认, 见文件头注释。
