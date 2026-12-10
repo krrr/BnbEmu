@@ -278,12 +278,11 @@ class ShopTest {
         assertTrue(fromJson.size >= 573, "shop_catalog.json 条数不应少于原始 573 条，实际 ${fromJson.size}")
         assertEquals(fromJson, ShopCatalogData.decodeBlock(ShopCatalogData.buildBlock(fromJson)), "全量 shop_catalog.json buildBlock 后须无损往返")
 
-        // 2. 基础 573 条商城商品的 item_id 必须全部存在于基础 op 60 ItemDefCatalog 中
-        // （当前临时关闭 item_def_extra.json 合并，因此先校验前 573 条基础商品）
-        val missingDefs = ShopCatalogData.DEFAULT_ITEMS.take(573).map { it.itemId }.distinct().filter {
+        // 2. 客户端 sub_6615FF 要求 op 65 中的每条 item_id 都必须在 op 60 ItemDefCatalog 中存在
+        val missingDefs = ShopCatalogData.DEFAULT_ITEMS.map { it.itemId }.distinct().filter {
             bnbemu.data.ItemDefCatalog.find(it) == null
         }
-        assertTrue(missingDefs.isEmpty(), "基础商城目录存在 op 60 缺失的 item_id：${missingDefs.take(10)} (共 ${missingDefs.size} 个)")
+        assertTrue(missingDefs.isEmpty(), "商城目录存在 op 60 缺失的 item_id：${missingDefs.take(10)} (共 ${missingDefs.size} 个)")
     }
 
     @Test

@@ -29,7 +29,8 @@ enum class ShopCurrency {
  * 商城物品属性尾部 (36 字节)
  * 对应 CA.exe CShopItem::Read (0x00662171 ~ 0x0066228D) 反序列化的价格与属性字段:
  * - price1, price2: 2 × u32 LE (常规价 / 折扣价)
- * - f3 ~ f8, f10 ~ f13: 状态/参数栏位
+ * - sortOrder: i32 LE (商城排序权重，升序排列；<= -10000 进 NEW，-9999..-1001 进 HOT，-999..-1 仅分类内置顶，>= 0 普通)
+ * - f3 ~ f6, f8, f10 ~ f13: 状态/参数栏位
  * - payType: u8 (支付币种: 0=NX Cash, 1=Lucci, 2=GCoupon)
  * - f14: u8 (0x01 = 激活/可拥有标志)
  */
@@ -40,7 +41,7 @@ data class ShopItemTail(
     val f4: Int = 0,
     val f5: Int = 0,
     val f6: Int = 0,
-    val f7: Long = 0,
+    val sortOrder: Int = 0,
     val f8: Int = 0,
     val payType: Int = 0,
     val f10: Long = 0,
@@ -56,7 +57,7 @@ data class ShopItemTail(
         out.u8(f4)
         out.u16le(f5)
         out.u16le(f6)
-        out.u32le((f7 and 0xFFFFFFFFL).toInt())
+        out.u32le(sortOrder)
         out.u8(f8)
         out.u8(payType)
         out.u32le((f10 and 0xFFFFFFFFL).toInt())
@@ -76,7 +77,7 @@ data class ShopItemTail(
             val f4 = buf.get().toInt() and 0xFF
             val f5 = buf.short.toInt() and 0xFFFF
             val f6 = buf.short.toInt() and 0xFFFF
-            val f7 = buf.int.toLong() and 0xFFFFFFFFL
+            val sortOrder = buf.int
             val f8 = buf.get().toInt() and 0xFF
             val payType = buf.get().toInt() and 0xFF
             val f10 = buf.int.toLong() and 0xFFFFFFFFL
@@ -84,7 +85,7 @@ data class ShopItemTail(
             val f12 = buf.int.toLong() and 0xFFFFFFFFL
             val f13 = buf.int.toLong() and 0xFFFFFFFFL
             val f14 = buf.get().toInt() and 0xFF
-            return ShopItemTail(p1, p2, f3, f4, f5, f6, f7, f8, payType, f10, f11, f12, f13, f14)
+            return ShopItemTail(p1, p2, f3, f4, f5, f6, sortOrder, f8, payType, f10, f11, f12, f13, f14)
         }
     }
 }
@@ -154,7 +155,7 @@ data class ShopItemEntry(
 object ShopCatalogData {
     private val KNOWN_ITEM_KEYS = setOf(
         "prod_id", "category", "name", "period_type", "item_id", "count", "desc",
-        "price1", "price2", "f3", "f4", "f5", "f6", "f7", "f8", "pay_type",
+        "price1", "price2", "f3", "f4", "f5", "f6", "sort_order", "f8", "pay_type",
         "f10", "f11", "f12", "f13", "f14",
     )
 
@@ -198,7 +199,7 @@ object ShopCatalogData {
                     f4 = optU8(obj, "f4", 0, idx),
                     f5 = optU16(obj, "f5", 0, idx),
                     f6 = optU16(obj, "f6", 0, idx),
-                    f7 = optU32(obj, "f7", 0L, idx),
+                    sortOrder = optI32(obj, "sort_order", 0, idx),
                     f8 = optU8(obj, "f8", 0, idx),
                     payType = optU8(obj, "pay_type", 0, idx),
                     f10 = optU32(obj, "f10", 0L, idx),

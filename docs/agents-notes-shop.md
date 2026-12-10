@@ -89,3 +89,14 @@
     `CShopStage_ApplyBomber(this=0)` 必崩（实测崩在 `0x46BFE1`，`this=0x3520 = 0x2F74+0x5AC`）。
   - 个人交易市场有同构代码（预览 `sub_6A7823` @ `0x6A7831`，选角 `sub_6A7B99` @ `0x6A7BDC`），
     目前未纳入补丁；若市场同样变 Dao，按相同思路处理（同样注意栈平衡）。
+- **幻影特效（`Item/MotionBlur` & `Item/AdvMotionBlur`）参数语义与商城预览机制**：
+  - 商城预览调用链：`sub_5CEE70` → `sub_5CCFDF` / `sub_5BF580` → `sub_5BF15A` → `sub_46A19A(this, a2=skin_id, a3=target_char_id, a4=param)`。
+  - `item_def.json` 三个字段在幻影类道具上的含义：
+    - `target_char_id`（偏移 `+68`，传给 `a3`）：装饰部位槽位（`0..8` 对应图标前缀 `A..I`），**`8` 专指 MotionBlur 槽位**；只有 `a3 == 8` 才走残影分支，填 `0` 会误走普通头饰分支。
+    - `param`（偏移 `+80`，传给 `a4`）：`a3 == 8` 分支内的分流值——**`a4 == 1` 仅置 `AdvMotionBlur` 延长拖尾标志**（`sub_45BE25(bomber, 1)`，不改残影类型），**`a4 != 1` 才设置残影样式**（`sub_45BE18(bomber, a4)`，初始值 `255` 表示关闭：`0`=Basic 半透明人物残影、`2`=Rainbow、`3`=Stripe、`4`=Glitter、`5`=Love、`6`=Clover）。
+    - `skin_id`（偏移 `+56`，传给 `a2`）：装饰染色模式标记（`-1`=固定色，`-2`=可染色 `CharDecoAdj`）；`a3 == 8` 分支不读 `a2`，幻影类统一填 `-1`。
+  - **关键配置坑**：
+    - `Basic Swish`（`900800001`）必须配 `param = 0`（对应图标 `CharDeco_I0000icon.bin`）；若误配 `param = 1`，只开高级标志而残影类型仍为 `255`，预览与加速（`sub_5BD763`）均不触发。
+    - `Advanced Swish`（`920000001`, `category = 20`）预览走 `sub_5BF580`：若当前残影为 `255`，会先调 `sub_5BF15A(skin_id, target_char_id, 0)` 临时开基础残影打底，再调 `sub_5BF15A(skin_id, target_char_id, param)` 叠加高级标志；因此必须配 `skin_id = -1, target_char_id = 8, param = 1`。
+  - **Stripe Swish（`param = 3`）客户端角色限制**：`MotionBlur/StripeBlur{,Static,Adjust}.bin`（与 `RainbowBlur*`）均只有 **48 帧**（经典角色 `bomberId = 0..11` × 4 方向）。在 `sub_4669EE` 中，`Rainbow` 对 `bomberId >= 20` 有回退到 `dir`（0~3 帧）的兜底，而 `Stripe` 直接取 `frameIdx = dir + 4 * bomberId` **无任何兜底**；`bomberId >= 12` 时 `CGameObjectTemplate::sub_47AFCB` 越界静默返回无画面（`Glitter/Love/Clover` 使用角色无关粒子贴图，全角色可用）。
+
