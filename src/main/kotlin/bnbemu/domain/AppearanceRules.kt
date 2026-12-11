@@ -28,6 +28,24 @@ object AppearanceRules {
             ?.skinId?.coerceAtLeast(0) ?: 0
 
     /**
+     * 已穿戴进场特效的样式序号（255 = 未穿戴，客户端读为 -1）。
+     *
+     * 进场特效 = [ItemCategory.FANFARE]（`Item/Fanfare###`），大类 9（槽位 216~239），
+     * 对应 `SetPlayer` 头部 `enterEffectId`，客户端 `CA.exe sub_4D70D5` 播放 `"Fanfare%03d"`。
+     */
+    fun fanfareStyle(profile: PlayerProfile): Int = fanfareStyle(profile.equips)
+
+    fun fanfareStyle(equips: Map<Int, Int>): Int =
+        equips.entries
+            .asSequence()
+            .sortedBy { it.key }
+            .mapNotNull { (_, itemId) -> if (itemId == 0) null else ItemDefCatalog.find(itemId) }
+            .firstOrNull { it.category == ItemCategory.FANFARE }
+            ?.skinId
+            ?.takeIf { it in 0..254 }
+            ?: 255
+
+    /**
      * 等级内的经验千分比 0..999。
      *
      * 等级模型 ([bnbemu.service.PlayerService.settleMatch]) 里 exp 本身就是「本级内的千分比」

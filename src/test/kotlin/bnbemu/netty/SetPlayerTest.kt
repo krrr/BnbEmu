@@ -527,4 +527,96 @@ class SetPlayerTest {
         with(ChangeEquipReq) { unequip.handle(cs) }
         assertEquals(0, decodeNamePlate(body(SetPlayer(slotId = 0, player = user, isStart = true)), true))
     }
+
+    // ========================================================================
+    // 进阶幻影 (category 20 Item/AdvMotionBlur) → 尾部 E1 f30
+    // ========================================================================
+
+    @Test
+    fun testEquippedAdvMotionBlurGoesIntoF30() {
+        val advDef = ItemDefCatalog.find(920000001)!!
+        assertEquals(20, advDef.category)
+        assertEquals("Item/AdvMotionBlur", advDef.name)
+        assertEquals(8, advDef.targetCharId)
+        assertEquals(1, advDef.param)
+
+        // 单独装备 category 20 进阶幻影 → f30=1 (f29 不改动，仍为 255)
+        val advSlot = 24 * 7 + 5
+        val roomAcc = decodeAccessories(
+            body(captureSetPlayer(slotId = 0, level = 1, isStart = false, equips = mapOf(advSlot to 920000001))),
+            isStart = false,
+        )
+        assertEquals(1, roomAcc.f30)
+        assertEquals(255, roomAcc.f29)
+
+        val startAcc = decodeAccessories(
+            body(captureSetPlayer(slotId = 0, level = 1, isStart = true, equips = mapOf(advSlot to 920000001))),
+            isStart = true,
+        )
+        assertEquals(1, startAcc.f30)
+        assertEquals(255, startAcc.f29)
+    }
+
+    @Test
+    fun testEquipAdvMotionBlurViaOp273ReachesStartPacket() {
+        val cs = ClientSocket()
+        val user = PlayerService.registerProfile(PlayerProfile(9105, "setplayer_advblur", "advblur"))
+        cs.playerId = user.userId
+
+        val advSlot = 24 * 7 + 5
+        val equip = Unpooled.wrappedBuffer(e1(5) + e1(0) + e2(1) + e1(advSlot) + e4(920000001) + e1(1) + e1(1))
+        with(ChangeEquipReq) { equip.handle(cs) }
+        assertEquals(0, equip.readableBytes())
+        assertEquals(1, decodeAccessories(body(SetPlayer(slotId = 0, player = user, isStart = true)), true).f30)
+
+        val unequip = Unpooled.wrappedBuffer(e1(5) + e1(0) + e2(1) + e1(0xFF) + e4(920000001) + e1(1) + e1(1))
+        with(ChangeEquipReq) { unequip.handle(cs) }
+        assertEquals(0, decodeAccessories(body(SetPlayer(slotId = 0, player = user, isStart = true)), true).f30)
+    }
+
+    // ========================================================================
+    // 进场特效 (category 4 Item/Fanfare### skinId) → 头部 E1 enterEffectId
+    // ========================================================================
+
+    private fun decodeEnterEffectId(bytes: ByteArray): Int {
+        // CSetPlayerPacket (isStart=false): slot(1)+userId(4)+flag16(1)+flag20(1)+flag36(1)+dummy(1) = 9B,
+        // 第 10 字节 (offset 9) 即 Encode1(enterEffectId)
+        return (bytes[9].toInt() and 0xFF) xor 0x5A
+    }
+
+    @Test
+    fun testEquippedFanfareGoesIntoEnterEffectId() {
+        val fanfare0 = ItemDefCatalog.find(2227)!! // Fanfare 000, skinId=0
+        assertEquals(4, fanfare0.category)
+        assertEquals(0, fanfare0.skinId)
+
+        val fanfare6 = ItemDefCatalog.find(2233)!! // Fanfare 006, skinId=6
+        assertEquals(4, fanfare6.category)
+        assertEquals(6, fanfare6.skinId)
+
+        // 未装备时回落 255
+        assertEquals(255, decodeEnterEffectId(body(captureSetPlayer(slotId = 0, level = 1, isStart = false))))
+        // 装备 Fanfare 000 → enterEffectId = 0 (注意不能与未装备混淆)
+        assertEquals(0, decodeEnterEffectId(body(captureSetPlayer(slotId = 0, level = 1, isStart = false, equips = mapOf(216 to 2227)))))
+        // 装备 Fanfare 006 → enterEffectId = 6
+        assertEquals(6, decodeEnterEffectId(body(captureSetPlayer(slotId = 0, level = 1, isStart = false, equips = mapOf(216 to 2233)))))
+        // 开局态 (isStart=true) 不含 enterEffectId, 长度仍为 77B
+        assertEquals(77, body(captureSetPlayer(slotId = 0, level = 1, isStart = true, equips = mapOf(216 to 2233))).size)
+    }
+
+    @Test
+    fun testEquipFanfareViaOp273ReachesSetPlayer() {
+        val cs = ClientSocket()
+        val user = PlayerService.registerProfile(PlayerProfile(9106, "setplayer_fanfare", "fanfare"))
+        cs.playerId = user.userId
+
+        val equip = Unpooled.wrappedBuffer(e1(5) + e1(0) + e2(1) + e1(216) + e4(2228) + e1(1) + e1(1))
+        with(ChangeEquipReq) { equip.handle(cs) }
+        assertEquals(0, equip.readableBytes())
+        assertEquals(1, decodeEnterEffectId(body(SetPlayer(slotId = 0, player = user, isStart = false))))
+
+        val unequip = Unpooled.wrappedBuffer(e1(5) + e1(0) + e2(1) + e1(0xFF) + e4(2228) + e1(1) + e1(1))
+        with(ChangeEquipReq) { unequip.handle(cs) }
+        assertEquals(255, decodeEnterEffectId(body(SetPlayer(slotId = 0, player = user, isStart = false))))
+    }
 }

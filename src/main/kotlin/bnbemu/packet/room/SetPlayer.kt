@@ -141,10 +141,15 @@ data class SlotAccessories(
      * 255 = 未装备; 0 = Basic 半透明残影, 2..6 = Rainbow/Stripe/Shiny/Heart/Clover。
      */
     val motionBlurType: Int = 255,
+    /**
+     * 尾部 E1 (f30): 当前装备的进阶幻影 (Item/AdvMotionBlur, category 20)。
+     * 0 = 未装备, 1 = 启用 (0x686118)。
+     */
+    val motionBlurPlus: Int = 0,
 ) {
     val isEmpty: Boolean get() =
         decorations.isEmpty() && effects.isEmpty() && avatars.isEmpty() &&
-            bombSkin == 0 && motionBlurType == 255
+            bombSkin == 0 && motionBlurType == 255 && motionBlurPlus == 0
 }
 
 /**
@@ -164,6 +169,7 @@ fun slotAccessoriesOf(
     val avatars = ArrayList<Triple<Int, Int, Int>>()
     var bombSkin = 0
     var motionBlurType = 255
+    var motionBlurPlus = 0
 
     for ((compositeSlot, itemId) in equips.entries.sortedBy { it.key }) {
         if (itemId == 0 || compositeSlot == EquipSlot.BAG) continue
@@ -187,6 +193,10 @@ fun slotAccessoriesOf(
                     motionBlurType = def.param
                 }
             }
+            // 进阶幻影 (category 20, Item/AdvMotionBlur): 写入 f30 → 0x686118
+            ItemCategory.ADVANCE_BLUR -> if (def.name == "Item/AdvMotionBlur" && def.targetCharId == 8 && def.param == 1) {
+                motionBlurPlus = 1
+            }
             // 水泡皮肤: f32 = param (水泡序号, 如 Bomb 655 → 655)。
             // 客户端 sub_687B3D 只在 >0 时写入 CFxContext+472, <=0 一律按默认水泡。
             // 同一玩家理论上只装备一件, 按复合槽位排序取第一件, 保证结果确定。
@@ -199,7 +209,7 @@ fun slotAccessoriesOf(
             }
         }
     }
-    return SlotAccessories(decorations, effects, avatars, bombSkin, motionBlurType)
+    return SlotAccessories(decorations, effects, avatars, bombSkin, motionBlurType, motionBlurPlus)
 }
 
 fun SetPlayer(
@@ -220,6 +230,7 @@ fun SetPlayer(
     slotColor: Int = slot?.color?.toInt() ?: 0,
     equips: Map<Int, Int> = player?.equips.orEmpty(),
     namePlateStyle: Int = AppearanceRules.namePlateStyle(equips),
+    enterEffectId: Int = AppearanceRules.fanfareStyle(equips),
 ) = PKT {
     val acc = slotAccessoriesOf(equips)
     if (!acc.isEmpty) {
@@ -241,7 +252,7 @@ fun SetPlayer(
     Encode1(0)     // flag36
     Encode1(0)     // dummy
     if (!isStart) {
-        Encode1(255) // enterEffectId
+        Encode1(enterEffectId) // enterEffectId (category 4 FANFARE.skinId; 255=未装备)
     }
     EncodeSlotMeta(state = slotState, bomber = slotBomber, color = slotColor)
 
@@ -284,7 +295,7 @@ fun SetPlayer(
         Encode4(c)
     }
     Encode1(acc.motionBlurType) // acc_f29 (CFxContext+0x1BC → CGOBomber_SetMotionBlurType; 255=未装备)
-    Encode1(0)     // acc_f30
+    Encode1(acc.motionBlurPlus) // acc_f30 (0x686118 进阶幻影; 0=未装备, 1=启用)
     // f32 = 水泡皮肤编号 (CFxContext+472 → bomber 水泡贴图 "BombDeco/Bomb%03d")。
     // ⚠️ 恒 0 会让客户端每收到一次 op 100 就把水泡覆写成默认, 见文件头注释。
     Encode4(acc.bombSkin)

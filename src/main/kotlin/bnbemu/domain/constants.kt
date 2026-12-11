@@ -103,6 +103,9 @@ object ItemCategory {
     /** 19 = 纸娃娃（`CGOAvatar`，大类 5，走 op 100 的 count3，要求 `param > 0`） */
     const val AVATAR = 19
 
+    /** 20 = 超级幻影 **/
+    const val ADVANCE_BLUR = 20
+
     /** 29 = 天梯段位装饰（`LadderDeco/LadderDeco_*`，大类 9） */
     const val LADDER_DECO = 29
 
