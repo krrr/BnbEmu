@@ -20,6 +20,12 @@ private val STACKABLE_CATEGORIES = setOf(
 )
 
 /**
+ * 虽属于可堆叠分类（如 cat 13 [ItemCategory.ITEM_BAG]），但业务上属于一次性解锁、
+ * 仅允许持有 1 个的道具（20069 = Bag Expansion `Item/ItemBag2`）。
+ */
+private val UNIQUE_ITEM_IDS = setOf(20069)
+
+/**
  * 背包与装备槽位领域规则。
  */
 object InventoryRules {
@@ -34,6 +40,9 @@ object InventoryRules {
         val cat = ItemDefCatalog.find(itemId)?.category ?: fallbackCategory ?: return false
         return isStackableCategory(cat)
     }
+
+    /** 判断物品是否属于“全局仅限持有 1 个、不可重复购买”的特例道具。 */
+    fun isUniqueItem(itemId: Int): Boolean = itemId in UNIQUE_ITEM_IDS
 
     /**
      * category → 装备大类, CA.exe `sub_67884E` (`0x0067884E`) 的逐 case 镜像。

@@ -672,4 +672,53 @@ class ShopTest {
             ch.finishAndReleaseAll()
         }
     }
+
+    @Test
+    fun testAddedBattleSuppliesAndSetsAreValidAndPurchasable() {
+        val packages = bnbemu.data.ShopPackageData.packages
+        assertEquals(59, packages.size, "应包含 59 个套装")
+        assertEquals(166, bnbemu.data.ShopPackageData.mapEntries.size, "应包含 166 条 op 66 映射")
+
+        for (pkg in packages) {
+            val catalogEntry = ShopCatalogData.findByProdId(pkg.prodId)
+            assertNotNull(catalogEntry, "套装 ${pkg.prodId} (${pkg.name}) 必须在商城目录中")
+            for (memberProdId in pkg.memberProdIds) {
+                assertNotNull(
+                    ShopCatalogData.findByProdId(memberProdId),
+                    "套装 ${pkg.name} 的子商品 $memberProdId 必须在商城目录中"
+                )
+            }
+        }
+
+        // 验证 15 个战斗消耗品 + 1 个背包扩容均可查表且定义完整
+        val supplyProdIds = (91_000_001..91_000_016).toList()
+        for (pid in supplyProdIds) {
+            val entry = ShopCatalogData.findByProdId(pid)
+            assertNotNull(entry, "缺少商品 $pid")
+            assertNotNull(bnbemu.data.ItemDefCatalog.find(entry!!.itemId), "缺少物品定义 ${entry.itemId}")
+        }
+
+        // 购买套装应展开所有子商品；重复购买纯外观套装报 ALREADY_OWNED
+        val user = PlayerService.registerProfile(PlayerProfile(9902, "pkg_tester", "tester", lucci = 1_000_000))
+        val setEntry = ShopCatalogData.findByProdId(92_004_014)!! // Golden Jade Set (3 items)
+        val pkgRes = PlayerService.purchaseCatalogItem(user.userId, setEntry)
+        assertEquals(bnbemu.service.PurchaseStatus.SUCCESS, pkgRes.status)
+        assertEquals(1_000_000 - setEntry.price, user.lucci)
+        val pkgDef = bnbemu.data.ShopPackageData.findByProdId(setEntry.prodId)!!
+        assertTrue(pkgDef.memberItemIds.all { mid -> user.items.any { it.itemId == mid } })
+        assertEquals(
+            bnbemu.service.PurchaseStatus.ALREADY_OWNED,
+            PlayerService.purchaseCatalogItem(user.userId, setEntry).status
+        )
+
+        // 购买战斗消耗品（针 x10）可堆叠；购买背包扩容（20069）不可重复购买
+        val needle = ShopCatalogData.findByProdId(91_000_001)!!
+        assertEquals(bnbemu.service.PurchaseStatus.SUCCESS, PlayerService.purchaseCatalogItem(user.userId, needle).status)
+        assertEquals(bnbemu.service.PurchaseStatus.SUCCESS, PlayerService.purchaseCatalogItem(user.userId, needle).status)
+        assertEquals(20, user.items.first { it.itemId == needle.itemId }.count)
+
+        val bag = ShopCatalogData.findByProdId(91_000_015)!!
+        assertEquals(bnbemu.service.PurchaseStatus.SUCCESS, PlayerService.purchaseCatalogItem(user.userId, bag).status)
+        assertEquals(bnbemu.service.PurchaseStatus.ALREADY_OWNED, PlayerService.purchaseCatalogItem(user.userId, bag).status)
+    }
 }

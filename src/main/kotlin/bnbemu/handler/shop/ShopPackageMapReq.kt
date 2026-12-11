@@ -2,6 +2,7 @@ package bnbemu.handler.shop
 
 import bnbemu.netty.PKTHandler
 
+import bnbemu.data.ShopPackageData
 import bnbemu.packet.shop.ShopPackageMap
 
 // ============================================================================
@@ -14,5 +15,5 @@ import bnbemu.packet.shop.ShopPackageMap
 //     若本地檔案不存在或版本不一致, 客戶端於 0x00670DD2 自動向伺服器發送 C→S op 258 (空載荷).
 //   伺服器回應 S→C op 66 ShopPackageMap（0x18 智能流容器，当前为空表）.
 val ShopPackageMapReq = PKTHandler { c ->
-    c send ShopPackageMap()
+    c send ShopPackageMap(ShopPackageData.mapEntries)
 }

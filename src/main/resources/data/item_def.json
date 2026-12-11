@@ -7307,6 +7307,22 @@
     {"item_id":946000001,"category":28,"name":"GradeDeco/GradeDeco_S001","skin_id":0,"target_char_id":1,"param":0,"desc":"GradeDeco S001","flags":0,"status":1},
     {"item_id":946000002,"category":28,"name":"GradeDeco/GradeDeco_S002","skin_id":0,"target_char_id":2,"param":0,"desc":"GradeDeco S002","flags":0,"status":1},
     {"item_id":946000003,"category":28,"name":"GradeDeco/GradeDeco_S003","skin_id":0,"target_char_id":3,"param":0,"desc":"GradeDeco S003","flags":0,"status":1},
-    {"item_id":946000004,"category":28,"name":"GradeDeco/GradeDeco_S004","skin_id":0,"target_char_id":4,"param":0,"desc":"GradeDeco S004","flags":0,"status":1}
+    {"item_id":946000004,"category":28,"name":"GradeDeco/GradeDeco_S004","skin_id":0,"target_char_id":4,"param":0,"desc":"GradeDeco S004","flags":0,"status":1},
+    {"item_id":10000,"category":1,"name":"Item/ItemNiddle","skin_id":999999,"target_char_id":0,"param":0,"desc":"Needle","flags":0,"status":1},
+    {"item_id":10005,"category":1,"name":"Spring","skin_id":0,"target_char_id":0,"param":0,"desc":"Spring","flags":0,"status":1},
+    {"item_id":10001,"category":1,"name":"Item/ItemShield","skin_id":0,"target_char_id":0,"param":0,"desc":"Shield","flags":0,"status":1},
+    {"item_id":75,"category":1,"name":"Item/ItemCan","skin_id":0,"target_char_id":0,"param":2,"desc":"Super Can","flags":0,"status":1},
+    {"item_id":10010,"category":1,"name":"Item/ItemDart","skin_id":3,"target_char_id":0,"param":7,"desc":"Dart","flags":0,"status":1},
+    {"item_id":10002,"category":1,"name":"Item/ItemWildGinseng","skin_id":0,"target_char_id":0,"param":0,"desc":"Wild Ginseng","flags":0,"status":1},
+    {"item_id":20243,"category":1,"name":"Item/ItemSensor","skin_id":0,"target_char_id":0,"param":5,"desc":"Radar","flags":0,"status":1},
+    {"item_id":60278,"category":1,"name":"RemoteBomb","skin_id":0,"target_char_id":0,"param":0,"desc":"Remote Control","flags":0,"status":1},
+    {"item_id":10024,"category":1,"name":"HollowBomb","skin_id":0,"target_char_id":0,"param":0,"desc":"Hollow Bubble","flags":0,"status":1},
+    {"item_id":90177,"category":1,"name":"Drill","skin_id":0,"target_char_id":0,"param":0,"desc":"Drill","flags":0,"status":1},
+    {"item_id":74,"category":1,"name":"Item/ItemSpanner","skin_id":0,"target_char_id":0,"param":0,"desc":"Spanner","flags":0,"status":1},
+    {"item_id":76,"category":1,"name":"Item/ItemMotor","skin_id":0,"target_char_id":0,"param":0,"desc":"Motor","flags":0,"status":1},
+    {"item_id":77,"category":1,"name":"Item/ItemPotion","skin_id":0,"target_char_id":0,"param":0,"desc":"Antidote","flags":0,"status":1},
+    {"item_id":78,"category":1,"name":"Item/ItemScanner","skin_id":0,"target_char_id":0,"param":0,"desc":"Scanner","flags":0,"status":1},
+    {"item_id":88011,"category":1,"name":"Item/ItemRescueCoin","skin_id":0,"target_char_id":0,"param":9,"desc":"Angel Summon","flags":0,"status":1},
+    {"item_id":20069,"category":13,"name":"Item/ItemBag2","skin_id":999,"target_char_id":1,"param":1,"desc":"Bag Expansion","flags":0,"status":1}
   ]
 }

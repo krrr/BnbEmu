@@ -2,6 +2,8 @@ package bnbemu.service
 
 import bnbemu.data.ShopCurrency
 import bnbemu.data.ShopItemEntry
+import bnbemu.data.ShopPackageData
+import bnbemu.data.ShopPackageDef
 import bnbemu.domain.DEFAULT_LUCCI
 import bnbemu.domain.EquipChangeEntry
 import bnbemu.domain.EquipChangeResult
@@ -112,9 +114,13 @@ object PlayerService {
             currency = ShopCurrency.LUCCI,
         ).success
 
-    /** 按商城目录条目执行完整购买（校验持有/堆叠上限、扣除 Lucci/Cash、写入或累加背包）。 */
-    fun purchaseCatalogItem(userId: Int, entry: ShopItemEntry): PurchaseResult =
-        purchaseItem(
+    /** 按商城目录条目执行完整购买（支持套装展开、校验持有/堆叠上限、扣除 Lucci/Cash、写入或累加背包）。 */
+    fun purchaseCatalogItem(userId: Int, entry: ShopItemEntry): PurchaseResult {
+        val pkg = ShopPackageData.findByProdId(entry.prodId)
+        if (pkg != null) {
+            return purchasePackage(userId, entry, pkg)
+        }
+        return purchaseItem(
             userId = userId,
             itemId = entry.itemId,
             count = entry.count,
@@ -122,6 +128,69 @@ object PlayerService {
             currency = entry.currency,
             stackable = InventoryRules.isStackableItem(entry.itemId, fallbackCategory = entry.category),
         )
+    }
+
+    /** 购买套装：扣一次套装价格并将套装内的全部子商品写入/累加背包。 */
+    private fun purchasePackage(userId: Int, entry: ShopItemEntry, pkg: ShopPackageDef): PurchaseResult {
+        val profile = repository.findByUserId(userId)
+            ?: return PurchaseResult(PurchaseStatus.PLAYER_NOT_FOUND)
+        val unitPrice = entry.price.coerceAtLeast(0)
+        synchronized(profile) {
+            val inv = profile.mutableInventory
+            val counts = pkg.memberItemIds.groupingBy { it }.eachCount()
+            var anyGrantable = false
+            for ((memberId, addCount) in counts) {
+                val stackable = InventoryRules.isStackableItem(memberId) && !InventoryRules.isUniqueItem(memberId)
+                val existingIdx = inv.indexOfFirst { it.itemId == memberId }
+                if (stackable) {
+                    val existingCount = if (existingIdx != -1) inv[existingIdx].count else 0
+                    if (existingCount + addCount > MAX_STACK_COUNT) {
+                        return PurchaseResult(PurchaseStatus.AMOUNT_LIMIT_EXCEEDED, lucci = profile.lucci, cash = profile.cash)
+                    }
+                    anyGrantable = true
+                } else if (existingIdx == -1) {
+                    anyGrantable = true
+                }
+            }
+            if (!anyGrantable) {
+                return PurchaseResult(PurchaseStatus.ALREADY_OWNED, lucci = profile.lucci, cash = profile.cash)
+            }
+            when (entry.currency) {
+                ShopCurrency.LUCCI -> {
+                    if (profile.lucci < unitPrice) {
+                        return PurchaseResult(PurchaseStatus.INSUFFICIENT_LUCCI, lucci = profile.lucci, cash = profile.cash)
+                    }
+                    profile.lucci -= unitPrice
+                }
+                ShopCurrency.CASH -> {
+                    if (profile.cash < unitPrice) {
+                        return PurchaseResult(PurchaseStatus.INSUFFICIENT_CASH, lucci = profile.lucci, cash = profile.cash)
+                    }
+                    profile.cash -= unitPrice
+                }
+                ShopCurrency.GCOUPON -> {
+                    return PurchaseResult(PurchaseStatus.UNSUPPORTED_CURRENCY, lucci = profile.lucci, cash = profile.cash)
+                }
+            }
+            for ((memberId, addCount) in counts) {
+                val stackable = InventoryRules.isStackableItem(memberId) && !InventoryRules.isUniqueItem(memberId)
+                val existingIdx = inv.indexOfFirst { it.itemId == memberId }
+                if (stackable && existingIdx != -1) {
+                    val existingCount = inv[existingIdx].count
+                    inv[existingIdx] = inv[existingIdx].copy(count = existingCount + addCount)
+                } else if (existingIdx == -1) {
+                    inv += UserItemEntry(itemId = memberId, count = addCount)
+                }
+            }
+            repository.save(profile)
+            return PurchaseResult(
+                status = PurchaseStatus.SUCCESS,
+                lucci = profile.lucci,
+                cash = profile.cash,
+                itemCount = pkg.memberItemIds.size,
+            )
+        }
+    }
 
     /** 购买物品统一写方法：余额校验、扣款、非堆叠去重、消耗品堆叠。 */
     fun purchaseItem(
@@ -139,11 +208,12 @@ object PlayerService {
         synchronized(profile) {
             val inv = profile.mutableInventory
             val existingIdx = inv.indexOfFirst { it.itemId == itemId }
-            if (!stackable && existingIdx != -1) {
+            val effectiveStackable = stackable && !InventoryRules.isUniqueItem(itemId)
+            if (!effectiveStackable && existingIdx != -1) {
                 return PurchaseResult(PurchaseStatus.ALREADY_OWNED, lucci = profile.lucci, cash = profile.cash)
             }
             val existingCount = if (existingIdx != -1) inv[existingIdx].count else 0
-            if (stackable && existingCount + grantedCount > MAX_STACK_COUNT) {
+            if (effectiveStackable && existingCount + grantedCount > MAX_STACK_COUNT) {
                 return PurchaseResult(PurchaseStatus.AMOUNT_LIMIT_EXCEEDED, lucci = profile.lucci, cash = profile.cash)
             }
             when (currency) {
@@ -163,7 +233,7 @@ object PlayerService {
                     return PurchaseResult(PurchaseStatus.UNSUPPORTED_CURRENCY, lucci = profile.lucci, cash = profile.cash)
                 }
             }
-            val newCount = if (stackable && existingIdx != -1) {
+            val newCount = if (effectiveStackable && existingIdx != -1) {
                 val updated = inv[existingIdx].copy(count = existingCount + grantedCount)
                 inv[existingIdx] = updated
                 updated.count
