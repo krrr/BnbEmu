@@ -7323,6 +7323,20 @@
     {"item_id":77,"category":1,"name":"Item/ItemPotion","skin_id":0,"target_char_id":0,"param":0,"desc":"Antidote","flags":0,"status":1},
     {"item_id":78,"category":1,"name":"Item/ItemScanner","skin_id":0,"target_char_id":0,"param":0,"desc":"Scanner","flags":0,"status":1},
     {"item_id":88011,"category":1,"name":"Item/ItemRescueCoin","skin_id":0,"target_char_id":0,"param":9,"desc":"Angel Summon","flags":0,"status":1},
-    {"item_id":20069,"category":13,"name":"Item/ItemBag2","skin_id":999,"target_char_id":1,"param":1,"desc":"Bag Expansion","flags":0,"status":1}
+    {"item_id":20069,"category":13,"name":"Item/ItemBag2","skin_id":999,"target_char_id":1,"param":1,"desc":"Bag Expansion","flags":0,"status":1},
+    {"item_id":91000101,"category":2,"name":"Item/RoomTicket","skin_id":0,"target_char_id":0,"param":0,"desc":"Room Ticket","flags":0,"status":1},
+    {"item_id":91000102,"category":2,"name":"Item/SuperChief","skin_id":0,"target_char_id":0,"param":0,"desc":"Super Chief","flags":0,"status":1},
+    {"item_id":91000103,"category":2,"name":"Item/BanReflex","skin_id":0,"target_char_id":0,"param":0,"desc":"Kick Reflect","flags":0,"status":1},
+    {"item_id":91000104,"category":2,"name":"Item/NiddlePlus","skin_id":0,"target_char_id":0,"param":0,"desc":"Needle Plus","flags":0,"status":1},
+    {"item_id":91000105,"category":2,"name":"Item/ResurrectionTicket","skin_id":0,"target_char_id":0,"param":0,"desc":"Resurrection Ticket","flags":0,"status":1},
+    {"item_id":91000106,"category":2,"name":"Item/RescueCoinPlus","skin_id":0,"target_char_id":0,"param":0,"desc":"Rescue Coin Plus","flags":0,"status":1},
+    {"item_id":91000107,"category":9,"name":"Item/PremiumTicketDay","skin_id":0,"target_char_id":0,"param":0,"desc":"Premium Ticket (1 Day)","flags":0,"status":1},
+    {"item_id":91000108,"category":9,"name":"Item/PremiumTicketMonth","skin_id":0,"target_char_id":0,"param":0,"desc":"Premium Ticket (30 Days)","flags":0,"status":1},
+    {"item_id":91000109,"category":33,"name":"Item/DoubleExp01","skin_id":0,"target_char_id":0,"param":0,"desc":"Double EXP (1 Day)","flags":0,"status":1},
+    {"item_id":91000110,"category":33,"name":"Item/DoubleExp07","skin_id":0,"target_char_id":0,"param":0,"desc":"Double EXP (7 Days)","flags":0,"status":1},
+    {"item_id":91000111,"category":33,"name":"Item/DoubleLucci01","skin_id":0,"target_char_id":0,"param":0,"desc":"Double Lucci (1 Day)","flags":0,"status":1},
+    {"item_id":91000112,"category":33,"name":"Item/DoubleLucci07","skin_id":0,"target_char_id":0,"param":0,"desc":"Double Lucci (7 Days)","flags":0,"status":1},
+    {"item_id":91000113,"category":36,"name":"Item/UserTitle","skin_id":0,"target_char_id":0,"param":0,"desc":"User Title","flags":0,"status":1},
+    {"item_id":91000114,"category":41,"name":"Item/ItemAvatarCoupon","skin_id":0,"target_char_id":0,"param":0,"desc":"Avatar Coupon","flags":0,"status":1}
   ]
 }
