@@ -1,10 +1,9 @@
 package bnbemu.packet.shop
 
 import bnbemu.codec.*
+import bnbemu.data.ShopPackageData
 import bnbemu.netty.PKT
-import bnbemu.codec.buildSsdBlock
 import bnbemu.codec.ssdEncode
-import java.io.ByteArrayOutputStream
 
 /**
  * S→C op 66: 商城套餐映射表 (ShopPackageMap / packagemap.ini 快取)
@@ -38,14 +37,7 @@ data class PackageMapEntry(
 fun ShopPackageMap(entries: List<PackageMapEntry> = emptyList()): PKT {
     require(entries.size <= 0xFFFF) { "PackageMap 条数超出 u16 上限: ${entries.size}" }
     return PKT {
-        val body = ByteArrayOutputStream().apply {
-            u16le(entries.size)
-            entries.forEach {
-                u32le(it.packageItemId)
-                u32le(it.memberItemId)
-            }
-        }.toByteArray()
-        val block = buildSsdBlock(body)
+        val block = ShopPackageData.buildBlock(entries)
         Encode4(block.size)
         EncodeBuffer(ssdEncode(block))
     }

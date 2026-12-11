@@ -1,11 +1,16 @@
 package bnbemu.data
 
+import bnbemu.codec.Adler32
+import bnbemu.codec.buildSsdBlock
+import bnbemu.codec.u16le
+import bnbemu.codec.u32le
 import bnbemu.packet.shop.PackageMapEntry
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
+import java.io.ByteArrayOutputStream
 
 private const val SHOP_PACKAGES_SOURCE_PATH = "data/shop_packages.json"
 private const val SHOP_PACKAGES_SCHEMA = "bnbemu/shop_packages@1"
@@ -31,6 +36,22 @@ object ShopPackageData {
             pkg.memberProdIds.map { memberProdId -> PackageMapEntry(pkg.prodId, memberProdId) }
         }
     }
+
+    fun buildBlock(entries: List<PackageMapEntry> = mapEntries): ByteArray {
+        require(entries.size <= 0xFFFF) { "PackageMap 条数超出 u16 上限: ${entries.size}" }
+        val body = ByteArrayOutputStream().apply {
+            u16le(entries.size)
+            entries.forEach {
+                u32le(it.packageItemId)
+                u32le(it.memberItemId)
+            }
+        }.toByteArray()
+        return buildSsdBlock(body)
+    }
+
+    val CACHE_BLOCK: ByteArray by lazy { buildBlock(mapEntries) }
+
+    val PACKAGE_MAP_HASH: Int by lazy { Adler32.computeSsdBlock(CACHE_BLOCK) }
 
     fun findByProdId(prodId: Int): ShopPackageDef? = byProdId[prodId]
 

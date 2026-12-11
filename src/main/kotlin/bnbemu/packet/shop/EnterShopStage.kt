@@ -1,6 +1,7 @@
 package bnbemu.packet.shop
 
 import bnbemu.data.ShopCatalogData
+import bnbemu.data.ShopPackageData
 import bnbemu.netty.PKT
 
 /**
@@ -24,15 +25,17 @@ import bnbemu.netty.PKT
 fun EnterShopStage(
     shopVersion: Int = ShopCatalogData.CATALOG_HASH,
     lucci: Int = 0,
+    packageMapVersion: Int = ShopPackageData.PACKAGE_MAP_HASH,
+    stringTableVersion: Int = SHOP_STRING_TABLE_HASH,
 ) = PKT {
-    Encode1(0)          //  1 slot (本机玩家槽)
-    Encode1(0)          //  2 天梯段位
-    Encode4(0)          //  3 天梯数值 A
-    Encode4(lucci)      //  4 Lucci 金币 (CUserDynamicInfo +3s+12)
-    Encode4(0)          //  5 CUserDynamicInfo +3s+30
-    Encode4(shopVersion)//  6 catalogRevision
-    Encode4(0)          //  7 packagemap.ini 版本号 (0 = 空表，客户端每次进商城重发 op 258)
-    Encode4(0)          //  8 stringtable.ini 版本号 (同理重发 op 278)
-    EncodeStr("")       //  9 msg
-    Encode4(0)          // 10 bonusCount
+    Encode1(0)                 //  1 slot (本机玩家槽)
+    Encode1(0)                 //  2 天梯段位
+    Encode4(0)                 //  3 天梯数值 A
+    Encode4(lucci)             //  4 Lucci 金币 (CUserDynamicInfo +3s+12)
+    Encode4(0)                 //  5 CUserDynamicInfo +3s+30
+    Encode4(shopVersion)       //  6 catalogRevision
+    Encode4(packageMapVersion) //  7 packagemap.ini 版本号 (SSD 块 Adler-32 校验和)
+    Encode4(stringTableVersion)//  8 stringtable.ini 版本号 (SSD 块 Adler-32 校验和)
+    EncodeStr("")              //  9 msg
+    Encode4(0)                 // 10 bonusCount
 }

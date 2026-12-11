@@ -1,8 +1,13 @@
 package bnbemu.packet.shop
 
-import bnbemu.netty.PKT
+import bnbemu.codec.Adler32
 import bnbemu.codec.buildSsdBlock
 import bnbemu.codec.ssdEncode
+import bnbemu.codec.u16le
+import bnbemu.codec.u32le
+import bnbemu.netty.PKT
+import bnbemu.utils.ACP
+import java.io.ByteArrayOutputStream
 
 /**
  * S→C op 204: 商城字串表 (ShopStringTable / stringtable.ini 快取)
@@ -16,10 +21,34 @@ import bnbemu.codec.ssdEncode
  * （客户端 sub_78CE60 先读 u32 长度再拷字节）。
  *
  * 目前只掌握空表样本：cap/chan_s2c_op204_14B_0.bin 与 op66 抓包除 opcode 外完全相同，
- * 故这里只下发 0 条；将来要下发真实字串表时按上述布局补 encode 即可。
+ * 故这里默认下发 0 条（空表 SSD 块 Adler-32 为 0，客户端每次进商城仍会重发 op 278）；
+ * 将来填入真实字串表条目后，`SHOP_STRING_TABLE_HASH` 会自动变为非 0 并命中本地缓存。
  */
-fun ShopStringTable() = PKT {
-    val block = buildSsdBlock(byteArrayOf(0, 0)) // u16le(0)：0 条
+data class StringTableEntry(
+    val id: Int,
+    val text: String,
+)
+
+fun buildShopStringTableBlock(entries: List<StringTableEntry> = emptyList()): ByteArray {
+    require(entries.size <= 0xFFFF) { "StringTable 条数超出 u16 上限: ${entries.size}" }
+    val body = ByteArrayOutputStream().apply {
+        u16le(entries.size)
+        entries.forEach { entry ->
+            val bytes = entry.text.toByteArray(ACP)
+            u32le(entry.id)
+            u32le(bytes.size)
+            write(bytes)
+        }
+    }.toByteArray()
+    return buildSsdBlock(body)
+}
+
+val SHOP_STRING_TABLE_CACHE_BLOCK: ByteArray by lazy { buildShopStringTableBlock() }
+
+val SHOP_STRING_TABLE_HASH: Int by lazy { Adler32.computeSsdBlock(SHOP_STRING_TABLE_CACHE_BLOCK) }
+
+fun ShopStringTable(entries: List<StringTableEntry> = emptyList()) = PKT {
+    val block = if (entries.isEmpty()) SHOP_STRING_TABLE_CACHE_BLOCK else buildShopStringTableBlock(entries)
     Encode4(block.size)
     EncodeBuffer(ssdEncode(block))
 }
