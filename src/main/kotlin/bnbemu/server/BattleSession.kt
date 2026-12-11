@@ -218,6 +218,9 @@ class BattleSlotState internal constructor(
     val isAlive: Boolean get() = simSlot.hasSeat && simSlot.isAlive
     val isInMatch: Boolean get() = simSlot.hasSeat
 
+    /** 是否已通过 UDP 收到过该槽位的实时像素坐标（用于区分本地 AI 模式与联机/PvP 模式）。 */
+    var hasUdpPose: Boolean = false
+
     override fun toString(): String =
         "BattleSlotState(slotId=$slotId, actor=$actor, teamId=$teamId, " +
             "grid=($gridX,$gridY), pos=($posX,$posY), dir=$dir, " +
@@ -551,6 +554,7 @@ class BattleSession(
             it.matchState = if (it.hasSeat) SlotMatchState.ALIVE else SlotMatchState.OUT_OF_MATCH
             it.isTrapped = false
             it.trappedUntilMs = 0L
+            it.hasUdpPose = false
         }
         phase = Phase.RUNNING
         auditDestroyedBoxCells.fill(false)
@@ -1142,16 +1146,23 @@ class BattleSession(
         // 阵亡广播 = 两条包配合:
         //   1) S→C op159 BomberDie(slot) —— 客户端 0x0054C378: 置状态 17、清队伍桶、
         //      播 0x37（实测这声听不见，所以**光发它等于没声音**）；
-        //   2) Human / ServerBot：
-        //        有爆落道具时发 S→C op146 state=4 [BomberDeathDrop]（0x54DF68: 非本机槽摘除 +
+        //   2) ServerBot / 已通过 UDP 上报过实时像素坐标的 Human：
+        //        有爆落道具时发 S→C op146 state=4 [BomberDeathDrop]（0x54DF68: 设坐标 + 非本机槽摘除 +
         //        将吃过的道具从死者坐标抛向空地板格 + 0x2A 死亡音 + 刷 UI）；
         //        无爆落道具时发 S→C op146 state=5 [BomberDeathList]（0x54E0B8: 摘除Bomber + 刷 UI + 0x2A）。
-        //      ClientAi（不会通过 UDP 上报实时像素坐标）：
-        //        永远发 op146 state=5 [BomberDeathList]，爆落道具改用 op295 [DynamicItemDrop] 下发
-        //        （按单件 itemType 各自下发，sourceX/Y 取落点格中心避免从旧坐标飞出）。
+        //      ClientAi 或未启用 UDP 实时上报的 Human（如本地 AI / 练习模式）：
+        //        永远发 op146 state=5 [BomberDeathList]（带 9999 哨兵坐标，防止客户端 0x54DF68 瞬移），
+        //        爆落道具改用 op295 [DynamicItemDrop] 下发（sourceX/Y 取落点格中心）。
         //   顺序必须先 159 再 146：146 会把 bomber 摘掉，之后再发 159 会因 `[bomber+8]==0` 提前返回。
         broadcast(BomberDie(slotId))
-        if (slot.actor is BattleActor.ClientAi) {
+        val hasRealtimePos = when (slot.actor) {
+            is BattleActor.ServerBot -> true
+            is BattleActor.Human -> slot.hasUdpPose
+            is BattleActor.ClientAi, BattleActor.None -> false
+        }
+        if (drops.isEmpty()) {
+            broadcast(BomberDeathList(listOf(slotId), headerSlot = slotId))
+        } else if (!hasRealtimePos) {
             broadcast(BomberDeathList(listOf(slotId), headerSlot = slotId))
             for (drop in drops) {
                 broadcast(
@@ -1163,8 +1174,6 @@ class BattleSession(
                     )
                 )
             }
-        } else if (drops.isEmpty()) {
-            broadcast(BomberDeathList(listOf(slotId), headerSlot = slotId))
         } else {
             val (dropX, dropY) = resolveDeathPixel(slot, slotId)
             broadcast(
@@ -1667,6 +1676,7 @@ class BattleSession(
         if (isDestroyed || phase != Phase.RUNNING) return
         val state = slotStates.getOrNull(slotId) ?: return
         if (state.actor !is BattleActor.Human) return
+        state.hasUdpPose = true
         sim.syncExternalPose(slotId, posX = posX, posY = posY, action = action)
     }
 

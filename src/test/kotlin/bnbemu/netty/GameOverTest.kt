@@ -642,7 +642,8 @@ class GameOverTest {
         battle.sim.board.onBoxDestroyed(2, 3)
         assertTrue(battle.sim.board.addGroundItem(itemSeq = 10, row = 1, col = 2, itemType = 0, nowMs = 0L))
         assertTrue(battle.sim.board.addGroundItem(itemSeq = 11, row = 1, col = 3, itemType = 1, nowMs = 0L))
-        // slot 0 为 Human，保持 op 146 state=4 爆落逻辑
+        // slot 0 为 Human，模拟 PvP 模式收到过 UDP 实时像素坐标后，走 op 146 state=4 爆落逻辑
+        battle.onHumanUdpMove(slotId = 0, posX = 120, posY = 159, action = 0)
         assertTrue(battle.eatGroundItem(slotId = 0, row = 1, col = 2, itemSeq = 10, itemType = 0))
         assertTrue(battle.eatGroundItem(slotId = 0, row = 1, col = 3, itemSeq = 11, itemType = 1))
         ch.outboundMessages().clear()
@@ -652,13 +653,15 @@ class GameOverTest {
         val ops = sent.map(::opcodeOf)
         assertEquals(1, ops.count { it == 159 }, "必须先发 op 159 BomberDie, ops=$ops")
         val dropPkt = sent.firstOrNull { opcodeOf(it) == 146 }
-        assertNotNull(dropPkt, "Human 有吃过道具时必须下发 op 146 state=4, ops=$ops")
+        assertNotNull(dropPkt, "Human 有 UDP 实时坐标且吃过道具时必须下发 op 146 state=4, ops=$ops")
         assertTrue(ops.indexOf(159) < ops.indexOf(146), "op 159 必须在 op 146 state=4 之前")
 
         val body = bodyOf(dropPkt!!)
         val header = dec1(body[0])
         assertEquals(BOMBER_STATE_DEATH_DROP, header shr 4, "有吃过道具时 state 必须是 4")
         assertEquals(0, header and 0x0F, "槽位必须是 0")
+        assertEquals(120, dec2(body, 1), "op 146 state=4 的 x 必须取自最新 UDP 像素坐标")
+        assertEquals(159, dec2(body, 3), "op 146 state=4 的 y 必须取自最新 UDP 像素坐标")
         assertEquals(0xFF, dec1(body[5]), "无指定击杀者时 killerSlot 应为 0xFF")
         val count = dec1(body[6])
         assertEquals(2, count, "100% 爆率下应爆出 2 件道具")
@@ -673,6 +676,40 @@ class GameOverTest {
             assertEquals(seq, battle.sim.board.itemSeqAt(row, col), "协议落点 ($row,$col) 必须与服务端棋盘一致")
         }
         assertEquals(setOf(10, 11), droppedSeqs)
+    }
+
+    @Test
+    fun testHumanDeathWithoutUdpPoseUsesOp146State5AndOp295DynamicItemDrop() {
+        room.battleConfig.sim = room.battleConfig.sim.copy(deathDropPercent = 100)
+        val battle = room.startGame()
+        battle.sim.board.onBoxDestroyed(1, 2)
+        battle.sim.board.onBoxDestroyed(1, 3)
+        battle.sim.board.onBoxDestroyed(2, 2)
+        battle.sim.board.onBoxDestroyed(2, 3)
+        assertTrue(battle.sim.board.addGroundItem(itemSeq = 10, row = 1, col = 2, itemType = 0, nowMs = 0L))
+        assertTrue(battle.sim.board.addGroundItem(itemSeq = 11, row = 1, col = 3, itemType = 1, nowMs = 0L))
+        // 模拟本地 AI 模式：仅在放泡时上报过网格坐标，未走 UDP 实时上报像素坐标
+        battle.updateSlotGrid(slotId = 0, gridX = 5, gridY = 6)
+        assertTrue(battle.eatGroundItem(slotId = 0, row = 1, col = 2, itemSeq = 10, itemType = 0))
+        assertTrue(battle.eatGroundItem(slotId = 0, row = 1, col = 3, itemSeq = 11, itemType = 1))
+        ch.outboundMessages().clear()
+
+        battle.onBomberDie(0)
+        val sent = drain()
+        val ops = sent.map(::opcodeOf)
+        assertEquals(1, ops.count { it == 159 }, "必须先发 op 159 BomberDie, ops=$ops")
+        val statePkt = sent.firstOrNull { opcodeOf(it) == 146 }
+        assertNotNull(statePkt, "未启用 UDP 的 Human 死亡必须下发 op 146 state=5, ops=$ops")
+        assertTrue(ops.indexOf(159) < ops.indexOf(146), "op 159 必须在 op 146 state=5 之前")
+
+        val stateBody = bodyOf(statePkt!!)
+        val header = dec1(stateBody[0])
+        assertEquals(5, header shr 4, "未启用 UDP 的 Human 必须使用 op 146 state=5 以避免瞬移")
+        assertEquals(0, header and 0x0F, "槽位必须是 0")
+
+        val dropPkts = sent.filter { opcodeOf(it) == 295 }
+        assertEquals(2, dropPkts.size, "应改用 op 295 DynamicItemDrop 下发 2 件爆落道具, ops=$ops")
+        assertTrue(ops.indexOf(146) < ops.indexOf(295), "op 295 应在 op 146 之后下发")
     }
 
     @Test
