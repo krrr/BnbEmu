@@ -131,8 +131,8 @@ github.com 的 release 资产地址，启动器读清单时就地换成镜像地
 ### 发布
 
 ```powershell
-git tag launcher-v1.2.0
-git push origin launcher-v1.2.0
+git tag launcher-v1.2.1
+git push origin launcher-v1.2.1
 ```
 
 `.github/workflows/launcher-release.yml` 会：publish → 算 SHA-256 → 生成 `latest.json` →

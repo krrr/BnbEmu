@@ -58,14 +58,36 @@ public readonly record struct CheckoutState(bool Detached, CommitInfo? Head, str
     public bool IsRolledBack => Detached && Head is not null;
 }
 
+/// <summary>更新被挡住的原因。被挡住时工作区一个字节都没动过。</summary>
+public enum SyncBlockKind
+{
+    /// <summary>没被挡住。</summary>
+    None,
+
+    /// <summary>本地改过的文件正好落在本次更新范围内，快进会覆盖它们。</summary>
+    LocalChanges,
+
+    /// <summary>本地有远端历史里没有的提交（或远端被 force push），根本不能快进。</summary>
+    NotFastForward,
+}
+
 /// <summary>一次 clone / pull 的结果。</summary>
 public sealed class SyncResult
 {
     public bool Cloned { get; init; }
     public bool UpToDate { get; init; }
 
-    /// <summary>本来就与远端一致，但工作区有改动，已强制对齐。</summary>
-    public bool Repaired { get; init; }
+    /// <summary>本次是以快进方式落地（本地未提交改动按 git 规则原样保留）。</summary>
+    public bool FastForwarded { get; init; }
+
+    /// <summary>被挡住了，需要用户确认后才强制对齐。</summary>
+    public SyncBlockKind Blocked { get; init; }
+
+    /// <summary>快进会被覆盖掉的本地改动（仅 <see cref="SyncBlockKind.LocalChanges"/> 时有值）。</summary>
+    public IReadOnlyList<string> BlockingFiles { get; init; } = [];
+
+    /// <summary>工作区是否有未提交改动。</summary>
+    public bool Dirty { get; init; }
 
     public bool Diverged { get; init; }
 
@@ -79,7 +101,9 @@ public sealed class SyncResult
 /// runtime\source 的 git 操作（LibGit2Sharp，自带 libgit2，目标机器不需要装 git）。
 ///
 /// 首次：git clone 当前分支的最新提交；
-/// 之后：git fetch 判断有没有更新，更新则 git pull（快进）到远端 tip。
+/// 之后：git fetch 判断有没有更新，更新则以**快进**方式前进到远端 tip（等价 git merge --ff-only）：
+/// 只覆盖本次提交改动到的路径，与更新无关的本地改动原样保留；真会覆盖或已分叉时
+/// 返回 <see cref="SyncResult.Blocked"/> 且不动磁盘，由界面问过用户后再强制对齐。
 ///
 /// 子模块（.gitmodules 里的 resource，客户端资源）不跟源码一起拉：
 /// 克隆时 RecurseSubmodules=false，源码侧保持"只有服务端代码"；
@@ -363,11 +387,18 @@ public static class GitSource
     // ── 克隆 / 拉取 ─────────────────────────────────────────────────────
 
     /// <summary>
-    /// 把 runtime\source 对齐到远端分支 tip：没有仓库就 clone，有仓库就 pull。
+    /// 把 runtime\source 对齐到远端分支 tip：没有仓库就 clone，有仓库就快进。
+    ///
+    /// <paramref name="forceAlign"/> 默认为 false —— **默认不破坏任何本地改动**：
+    /// 只有「本地改的文件正好在本次更新范围内」或「本地已分叉」时，才返回
+    /// <see cref="SyncResult.Blocked"/> 且不动磁盘，由调用方拿去问用户；
+    /// 用户点头后再以 true 重试一次，才走强制对齐（等价 git reset --hard）。
     /// </summary>
     public static Task<SyncResult> SyncAsync(AppConfig cfg, IProgress<SetupProgress>? progress,
-        CancellationToken ct = default)
-        => Task.Run(() => WithRepoLock(ct, () => Exists ? Update(cfg, progress, ct) : Clone(cfg, progress, ct)), ct);
+        CancellationToken ct = default, bool forceAlign = false)
+        => Task.Run(() => WithRepoLock(ct, () => Exists
+            ? Update(cfg, progress, forceAlign, ct)
+            : Clone(cfg, progress, ct)), ct);
 
     private static SyncResult Clone(AppConfig cfg, IProgress<SetupProgress>? progress, CancellationToken ct)
     {
@@ -442,7 +473,8 @@ public static class GitSource
         return new SyncResult { Cloned = true, Head = head, CommitCount = 0 };
     }
 
-    private static SyncResult Update(AppConfig cfg, IProgress<SetupProgress>? progress, CancellationToken ct)
+    private static SyncResult Update(AppConfig cfg, IProgress<SetupProgress>? progress, bool forceAlign,
+        CancellationToken ct)
     {
         Initialize();
         ThrowIfInitFailed();
@@ -460,51 +492,82 @@ public static class GitSource
 
         using (repo)
         {
-            return UpdateCore(repo, cfg, progress, ct);
+            return UpdateCore(repo, cfg, progress, forceAlign, ct);
         }
     }
 
+    /// <summary>
+    /// 对齐工作区。默认走**快进**：只更新「HEAD 与远端之间有差异」的路径，
+    /// 因此与本次更新无关的本地改动会原样留着（这正是旧版 reset --hard 丢掉的东西）。
+    ///
+    /// 只在两种情况下中止并返回 <see cref="SyncResult.Blocked"/>，此时磁盘未被修改：
+    ///   1) 本地改过的文件正好在本次更新范围内（快进会覆盖它们）；
+    ///   2) 本地已分叉（本地提交 / 远端被 force push），根本不能快进。
+    /// 调用方问过用户、拿到 <paramref name="forceAlign"/>=true 后才做破坏性对齐。
+    /// </summary>
     private static SyncResult UpdateCore(Repository repo, AppConfig cfg, IProgress<SetupProgress>? progress,
-        CancellationToken ct)
+        bool forceAlign, CancellationToken ct)
     {
         EnsureRemote(repo, cfg);
-
-        var before = repo.Head.Tip;
 
         progress?.Report(SetupProgress.Indeterminate("Connecting to remote repository"));
         Fetch(repo, cfg, progress, ct);
 
         var remote = RemoteTip(repo, cfg.Branch) ?? throw new InvalidOperationException(ExplainMissingBranch(cfg));
 
+        var before = repo.Head.Tip;
+        var dirty = repo.RetrieveStatus(StatusOptions()).IsDirty;
+
         if (before is not null && before.Sha == remote.Sha)
         {
-            // "重新同步"也承担修复职责：版本没变但工作区被改乱了，照样对齐回 HEAD
-            var repaired = false;
-            if (repo.RetrieveStatus(StatusOptions()).IsDirty)
-            {
-                progress?.Report(SetupProgress.Indeterminate("Repairing working tree"));
-                repo.Reset(ResetMode.Hard, remote, new CheckoutOptions
-                {
-                    CheckoutModifiers = CheckoutModifiers.Force,
-                });
-                repaired = true;
-            }
-
+            // 版本一致：默认什么都不做，保留工作区里可能存在的本地修改（如配置文件）。
             progress?.Report(new SetupProgress($"Up to date {Short(remote)}", 100));
             return new SyncResult
             {
                 UpToDate = true,
-                Repaired = repaired,
+                Dirty = dirty,
                 From = ToCommit(before),
                 Head = ToCommit(remote),
             };
         }
 
-        // 设置里改过分支：先切到配置的分支（没有就按远端 tip 新建并跟踪）
+        // 设置里改过分支 / 处于回退态：回到配置的分支本身就是一次 checkout，会丢弃本地改动；
+        // 若目标分支已存在且与远端分叉，也必须在切分支之前就挡住，确保取消时不改写 HEAD 与工作区
         if (!string.Equals(repo.Head.FriendlyName, cfg.Branch, StringComparison.Ordinal))
-            SwitchBranch(repo, cfg, remote);
+        {
+            if (!forceAlign)
+            {
+                if (dirty)
+                    return Blocked(SyncBlockKind.LocalChanges, DirtyPaths(repo), before, remote, dirty);
 
-        var diverged = before is null || repo.ObjectDatabase.FindMergeBase(before, remote)?.Sha != before.Sha;
+                var targetTip = repo.Branches[cfg.Branch]?.Tip;
+                if (targetTip is not null &&
+                    repo.ObjectDatabase.FindMergeBase(targetTip, remote)?.Sha != targetTip.Sha)
+                    return Blocked(SyncBlockKind.NotFastForward, [], targetTip, remote, dirty);
+            }
+
+            progress?.Report(SetupProgress.Indeterminate($"Switching to branch {cfg.Branch}"));
+            SwitchBranch(repo, cfg, remote);
+            before = repo.Head.Tip;
+        }
+
+        // 空仓库（正常不会出现，clone 出来一定有 HEAD）没法快进，只能直接对齐
+        var useForce = forceAlign || before is null;
+
+        // 分叉：本地有远端历史里没有的提交，或远端被 force push 重写了
+        var diverged = before is not null
+                       && repo.ObjectDatabase.FindMergeBase(before, remote)?.Sha != before.Sha;
+
+        if (!useForce)
+        {
+            if (diverged)
+                return Blocked(SyncBlockKind.NotFastForward, [], before, remote, dirty);
+
+            var blocking = BlockingPaths(repo, before!, remote);
+            if (blocking.Count > 0)
+                return Blocked(SyncBlockKind.LocalChanges, blocking, before, remote, dirty);
+        }
+
         var commits = before is null ? NewCommits(repo, null, remote) : NewCommits(repo, before, remote);
 
         progress?.Report(SetupProgress.Indeterminate("Updating working tree"));
@@ -512,14 +575,32 @@ public static class GitSource
 
         try
         {
-            // 等价于 git pull --ff-only 的结果：直接对齐远端 tip。
-            // 之所以不用 Commands.Pull：它需要本地 user.name/user.email 生成签名，
-            // 遇到未跟踪文件被覆盖还会抛 CheckoutConflict —— 而这里的源码目录本来就是
-            // 启动器全权管理的（旧实现是整目录替换），直接对齐语义最干净。
-            repo.Reset(ResetMode.Hard, remote, new CheckoutOptions
+            if (useForce)
             {
-                CheckoutModifiers = CheckoutModifiers.Force,
-            });
+                ForceAlign(repo, remote);
+            }
+            else
+            {
+                // 等价于 git merge --ff-only：分支指针前进到远端 tip，工作区只被更新到
+                // 「本次提交改动到的路径」，且这些路径若有本地修改 libgit2 会拒绝而不是覆盖。
+                // 不用 Commands.Pull 是因为它要多一层 merge 签名与 untracked 冲突策略，
+                // 这里直接对 fetch 下来的远端提交做快进，语义最窄。
+                repo.Merge(remote, MergeSignature(), new MergeOptions
+                {
+                    FastForwardStrategy = FastForwardStrategy.FastForwardOnly,
+                });
+
+                if (!string.Equals(repo.Head.Tip?.Sha, remote.Sha, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException(
+                        $"Fast-forward to {Short(remote)} did not complete; the source has been left as it was.");
+            }
+        }
+        catch (CheckoutConflictException ex)
+        {
+            // 预检漏掉的情况（并发写入、目录/文件互换等）：libgit2 自己拒绝，磁盘同样没被改
+            throw new InvalidOperationException(
+                "The update is blocked by files that would be overwritten in the working tree; " +
+                "nothing has been changed. (" + ex.Message + ")", ex);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or LibGit2SharpException)
         {
@@ -531,12 +612,93 @@ public static class GitSource
 
         return new SyncResult
         {
+            FastForwarded = !useForce,
+            Dirty = dirty,
             Diverged = diverged,
             CommitCount = commits.Count,
             From = before is null ? null : ToCommit(before),
             Head = ToCommit(remote),
         };
     }
+
+    /// <summary>被挡住：磁盘没动，等调用方拿这些信息去问用户。</summary>
+    private static SyncResult Blocked(SyncBlockKind kind, IReadOnlyList<string> files, Commit? from, Commit to, bool dirty)
+        => new()
+        {
+            Blocked = kind,
+            Diverged = kind == SyncBlockKind.NotFastForward,
+            BlockingFiles = files,
+            Dirty = dirty,
+            From = from is null ? null : ToCommit(from),
+            Head = ToCommit(to),
+        };
+
+    /// <summary>
+    /// 快进会覆盖掉哪些本地未提交的文件。规则与 <c>git merge --ff-only</c> 一致：
+    /// 只取「本次更新改动到的路径」（HEAD tree → 目标 tree）与「工作区脏路径」的交集，
+    /// 未跟踪文件仅当它的路径正是本次新增/改动的文件时才算冲突。
+    /// 与本次更新无关的本地改动不在结果里 —— 它们本来就会被安全地保留。
+    /// </summary>
+    private static List<string> BlockingPaths(Repository repo, Commit before, Commit remote)
+    {
+        try
+        {
+            var changed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var change in repo.Diff.Compare<TreeChanges>(before.Tree, remote.Tree))
+            {
+                if (!string.IsNullOrEmpty(change.Path)) changed.Add(Normalize(change.Path));
+                if (!string.IsNullOrEmpty(change.OldPath)) changed.Add(Normalize(change.OldPath));
+            }
+
+            if (changed.Count == 0) return [];
+
+            var blocking = new List<string>();
+            foreach (var path in DirtyPaths(repo))
+                if (changed.Contains(path)) blocking.Add(path);
+
+            blocking.Sort(StringComparer.Ordinal);
+            return blocking;
+        }
+        catch (LibGit2SharpException)
+        {
+            // 算不出来就不在这层挡：交给 merge 自己拒绝（失败即中止，同样不会落盘）
+            return [];
+        }
+    }
+
+    /// <summary>工作区所有未提交改动的路径（含未跟踪，不含被忽略的文件与子模块）。</summary>
+    private static List<string> DirtyPaths(Repository repo)
+    {
+        var options = new StatusOptions
+        {
+            ExcludeSubmodules = true,
+            // 这里必须展开：合并成 "docs/" 这样的目录条目就没法和具体文件路径求交集了
+            RecurseUntrackedDirs = true,
+        };
+
+        return repo.RetrieveStatus(options)
+            .Where(e => !e.State.HasFlag(FileStatus.Ignored))
+            .Select(e => Normalize(e.FilePath))
+            .Where(p => p.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private static string Normalize(string path) => path.Replace('\\', '/').TrimEnd('/');
+
+    /// <summary>破坏性对齐（等价 git reset --hard）。只在用户确认后调用。</summary>
+    private static void ForceAlign(Repository repo, Commit remote)
+        => repo.Reset(ResetMode.Hard, remote, new CheckoutOptions
+        {
+            CheckoutModifiers = CheckoutModifiers.Force,
+        });
+
+    /// <summary>
+    /// 快进不需要真人签名，但 libgit2 的 merge 入口要求一个。
+    /// 用固定值，避免去读用户全局 git 配置（没装 git 的机器上那种配置本来就不存在）。
+    /// </summary>
+    private static Signature MergeSignature() => new("BnbLauncher", "launcher@local", DateTimeOffset.Now);
 
     // ── 回退到历史版本 / 回到最新 ───────────────────────────────────────
 

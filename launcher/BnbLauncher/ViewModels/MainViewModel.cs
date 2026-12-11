@@ -1229,29 +1229,90 @@ public sealed class MainViewModel : ObservableObject
     /// </summary>
     private Task SourceActionAsync() => IsRolledBack ? ReturnToLatestAsync() : UpdateSourceAsync();
 
+    /// <summary>
+    /// 更新源码：默认只快进。快进本身不会碰与本次更新无关的本地改动，所以**不再预先弹窗**；
+    /// 只有当快进真的会覆盖本地文件、或本地已分叉时才问一句 —— 此时磁盘还没被改，
+    /// 用户回 "No" 就等于什么都没发生，回 "Yes" 才用 forceAlign 再走一次。
+    /// </summary>
     private async Task UpdateSourceAsync()
     {
-        // 源码目录归启动器管理，本地手改的东西同步时会被覆盖，先问一句
-        if (await Task.Run(GitSource.HasLocalChanges))
-        {
-            var answer = MessageBox.Show(
-                "The local source has uncommitted changes. Syncing will force-align the working tree to the remote commit (equivalent to git reset --hard).\nContinue?",
-                "Update Source", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-            if (answer != MessageBoxResult.Yes) return;
-        }
-
         await RunOperationAsync("Updating source", async ct =>
         {
-            await SyncSourceAsync(ct);
-            StatusText = "Source updated";
+            var forceAlign = false;
+            var attempts = 0;
+
+            while (true)
+            {
+                var result = await GitSource.SyncAsync(_config, CreateProgress(), ct, forceAlign);
+                attempts++;
+
+                if (result.Blocked == SyncBlockKind.None)
+                {
+                    ApplySyncResult(result);
+                    StatusText = "Source updated";
+                    return;
+                }
+
+                // 连续两次被挡说明不是"用户确认"能解决的问题（比如算不出阻塞清单），避免死循环
+                if (attempts > 1 || !ConfirmForceAlign(result))
+                {
+                    StatusText = "Update cancelled";
+                    _log.Info("GIT", "Update cancelled; the source folder was left unchanged");
+                    return;
+                }
+
+                forceAlign = true;
+            }
         }, silent: false);
     }
 
-    /// <summary>clone（首次 / 旧版 zip 落地）或 pull（已有仓库），结果写回 state.json。</summary>
+    /// <summary>快进被挡住时问用户。只有明确的 "Yes" 才允许丢弃本地改动。</summary>
+    private bool ConfirmForceAlign(SyncResult result)
+    {
+        if (result.Blocked == SyncBlockKind.LocalChanges)
+        {
+            const int maxShown = 12;
+            var files = string.Join("\n", result.BlockingFiles.Take(maxShown).Select(f => "    " + f));
+            var more = result.BlockingFiles.Count > maxShown
+                ? $"\n    …and {result.BlockingFiles.Count - maxShown} more"
+                : "";
+
+            var message =
+                $"This update changes {result.BlockingFiles.Count} file(s) that you also edited locally:\n\n" +
+                files + more + "\n\n" +
+                $"Overwrite them and update to {result.Head?.ShortSha}?\n\n" +
+                "No = keep your changes and leave the source on the current commit " +
+                "(nothing has been modified yet).";
+
+            return MessageBox.Show(message, "Local changes block this update",
+                       MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
+                   == MessageBoxResult.Yes;
+        }
+
+        var reason = result.Diverged
+            ? "Your local source has commits that are not in the remote branch (or the branch was rewritten)."
+            : "This update cannot be applied as a fast-forward.";
+
+        var force = MessageBox.Show(
+            reason + "\n\n" +
+            "Force-align the source folder to the remote commit " +
+            "(equivalent to git reset --hard, local commits and edits are discarded)?\n\n" +
+            "No = leave the source untouched.",
+            "Cannot fast-forward", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+
+        return force == MessageBoxResult.Yes;
+    }
+
+    /// <summary>clone（首次 / 旧版 zip 落地）：没有历史可保，直接对齐远端。</summary>
     private async Task SyncSourceAsync(CancellationToken ct)
     {
         var result = await GitSource.SyncAsync(_config, CreateProgress(), ct);
+        ApplySyncResult(result);
+    }
 
+    /// <summary>把一次成功（或无需改动）的同步结果写回界面与 state.json。</summary>
+    private void ApplySyncResult(SyncResult result)
+    {
         _remoteHead = result.Head;
         RemoteLine = result.Head is null
             ? "Remote branch unavailable"
@@ -1264,12 +1325,21 @@ public sealed class MainViewModel : ObservableObject
         _hasChecked = true;
         SetCheckFailed(false);
 
-        if (result.UpToDate && result.Repaired)
-            _log.Success("GIT", $"Already up to date ({result.Head?.ShortSha}); working tree force-aligned");
+        if (result.UpToDate && result.Dirty)
+            _log.Info("GIT",
+                $"Already up to date ({result.Head?.ShortSha}); local modifications kept untouched");
         else if (result.UpToDate)
             _log.Success("GIT", $"Already up to date ({result.Head?.ShortSha})");
         else if (result.Cloned)
             _log.Success("GIT", $"Source cloned to {AppPaths.SourceDir} ({result.Head?.ShortSha})");
+        else if (result.FastForwarded && result.Dirty)
+            _log.Success("GIT",
+                $"git pull (fast-forward): {result.From?.ShortSha ?? "?"} → {result.Head?.ShortSha} " +
+                $"({result.CommitCount} commits); unrelated local modifications kept");
+        else if (result.FastForwarded)
+            _log.Success("GIT",
+                $"git pull (fast-forward): {result.From?.ShortSha ?? "?"} → {result.Head?.ShortSha} " +
+                $"({result.CommitCount} commits)");
         else
             _log.Success("GIT",
                 $"git pull complete: {result.From?.ShortSha ?? "?"} → {result.Head?.ShortSha} ({result.CommitCount} commits)");
