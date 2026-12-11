@@ -5,6 +5,7 @@ import bnbemu.netty.PKTHandler
 import bnbemu.packet.ChannelsExtraInfo
 import bnbemu.packet.ChannelsNotice
 import bnbemu.packet.ChannelsState
+import bnbemu.packet.NoticeMessage
 
 /**
  * 字符串表/过滤词库版本修订号上报请求 (Opcode 55 / 0x37)
@@ -30,6 +31,12 @@ val StringTableRevisionReq = PKTHandler { c ->
     c.send(
         ChannelsExtraInfo(),
         ChannelsState(),
-        ChannelsNotice("test"),
+        ChannelsNotice(
+            noticeTitle = "test",
+            messages = listOf(
+                NoticeMessage(type = 0, flag = 2, text = "Server Emulator https://github.com/krrr/BnbEmu"),
+                NoticeMessage(type = 0, flag = 2, text = "This project is free and open-source"),
+            ),
+        ),
     )
 }

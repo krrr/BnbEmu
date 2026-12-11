@@ -27,7 +27,7 @@ import bnbemu.netty.PKT
  */
 fun WelcomeNotice(
     text: String = "Server Emulator https://github.com/krrr/BnbEmu",
-    displayMs: Int = 35000,
+    displayMs: Int = 25000,
 ) = PKT {
     EncodeCipherStr(text)
     Encode4(displayMs)
