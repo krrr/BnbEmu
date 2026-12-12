@@ -10,11 +10,11 @@ import bnbemu.domain.UserItemEntry
 import bnbemu.netty.ClientSocket
 import bnbemu.netty.Decode1
 import bnbemu.netty.PKTHandler
-import bnbemu.packet.EN_CHANNELS
 import bnbemu.packet.user.PRESENCE_IN_CHANNEL
 import bnbemu.packet.user.UserDynamicInfoValue
 import bnbemu.packet.user.UserEquipEntry
 import bnbemu.packet.user.UserInfoResult
+import bnbemu.server.Channel
 import bnbemu.server.Room
 import bnbemu.server.bomber
 import bnbemu.service.PlayerService
@@ -103,7 +103,7 @@ fun sendUserInfo(c: ClientSocket, slotIndex: Int = 0) {
         // 房间号默认 0xFFFF = 停在频道等待室，第二行即 "In the channel waiting room."，
         // 不做「在 xx 房间 / 对局中」的细分。 // 频道名固定取第一个频道
         presenceState = PRESENCE_IN_CHANNEL,
-        channelName = EN_CHANNELS.first().name,
+        channelName = Channel.current.name,
     )
 }
 
@@ -114,9 +114,11 @@ fun sendUserInfo(c: ClientSocket, slotIndex: Int = 0) {
  * 资料页状态行固定显示 "Currently not logged in."，与真实服务器上「对方不在线」的表现一致。
  */
 fun sendOtherUserInfo(c: ClientSocket, targetCharName: String) {
-    // 优先从房间槽位玩家或档案仓储中查找
+    // 优先从房间槽位玩家、当前频道在线用户或档案仓储中查找
     val targetSlot = Room.current?.slots?.find { it.protocolProfile?.charName.equals(targetCharName, ignoreCase = true) }
-    val targetPlayer = targetSlot?.protocolProfile ?: PlayerService.findByCharName(targetCharName)
+    val targetPlayer = targetSlot?.protocolProfile
+        ?: Channel.current.findOnlineUser(targetCharName)?.profile
+        ?: PlayerService.findByCharName(targetCharName)
 
     val equips = buildEquipEntries(targetPlayer?.inventory ?: StarterKit.defaultInventory())
 

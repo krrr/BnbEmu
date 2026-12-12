@@ -3,9 +3,9 @@ package bnbemu.handler
 import bnbemu.codec.encodeName
 import bnbemu.domain.AppearanceRules
 import bnbemu.netty.PKTHandler
-import bnbemu.packet.lobby.SessionList
 import bnbemu.packet.lobby.SelfUserInfoEntry
 import bnbemu.packet.lobby.SelfUserInfo
+import bnbemu.server.Channel
 import bnbemu.service.PlayerService
 import bnbemu.service.player
 
@@ -21,6 +21,7 @@ import bnbemu.service.player
  * 详见 `packet/lobby/SelfUserInfo.kt` 的字段表。
  */
 val SelfUserInfoReq = PKTHandler { c ->
+    Channel.current.ensureUser(c)
     val player = c.player ?: PlayerService.activeProfile
     c.send(
         SelfUserInfo(
@@ -31,6 +32,6 @@ val SelfUserInfoReq = PKTHandler { c ->
                 expPercent = AppearanceRules.expPercent(player),
             )
         ),
-        SessionList(),
+        Channel.current.sessionListPacket(),
     )
 }

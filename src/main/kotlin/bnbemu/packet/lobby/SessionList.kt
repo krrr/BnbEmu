@@ -3,21 +3,26 @@ package bnbemu.packet.lobby
 import bnbemu.codec.encodeName
 import bnbemu.netty.PKT
 import bnbemu.netty.SendPacketBase
+import bnbemu.server.Channel
 
-// 频道在线用户列表 — op 72 (enter-channel.pcap 线序 seq=73)
-// 条目 = E2(len)+角色名令牌(encodeName) + 16 个固定栏位; JoinSessionResult 以同一令牌指名进房玩家
-fun SessionList(entries: List<SessionEntry> = EN_SAMPLE_ENTRIES) = PKT {
+// 频道在线用户列表 — op 72 (CA.exe sub_4E086B, 每页最多 11 条)
+// 条目 = E2(len)+角色名令牌(encodeName) + 16 个固定栏位; 默认以 Channel.current.sessionEntries() 为唯一事实来源
+fun SessionList(entries: List<SessionEntry> = Channel.current.sessionEntries()) = PKT {
     Encode2(0)
     Encode1(entries.size)
     entries.forEach { it.Encode(this) }
 }
 
-class SessionEntry(
+data class SessionEntry(
     val name: String,
     val level: Int,
+    /** +0x068 等级图标特效组（官方对所有玩家恒发 50） */
     val maxCount: Int = 50,
+    /** +0x0D4 名牌背景 IDDeco 序号（见 AppearanceRules.namePlateStyle） */
     val listItemBg: Int = 0,
+    /** +0x02C 段位码 */
     val grade: Int = 0,
+    /** +0x13C 段位子档 */
     val state2: Int = 0,
 ) {
     fun Encode(p: SendPacketBase) {
@@ -42,15 +47,3 @@ class SessionEntry(
         p.Encode2(0)
     }
 }
-
-// 抓包样本 (8 玩家) — 重编码须与原载荷逐字节一致 (replay_test enter 用例断言 op 72)
-private val EN_SAMPLE_ENTRIES = listOf(
-    SessionEntry("Kuso", level = 326, listItemBg = 16),
-    SessionEntry("Lotso", level = 317, listItemBg = 17),
-    SessionEntry("Jacko", level = 112),
-    SessionEntry("suan", level = 87),
-    SessionEntry("Hello", level = 69),
-    SessionEntry("Mirage", level = 15, grade = 1, state2 = 1),
-    SessionEntry("Static", level = 1),
-    SessionEntry("ffdf", level = 1),
-)

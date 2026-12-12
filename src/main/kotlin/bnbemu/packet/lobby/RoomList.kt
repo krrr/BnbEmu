@@ -4,6 +4,7 @@ import bnbemu.codec.*
 import bnbemu.netty.PKT
 import bnbemu.codec.buildSsdBlock
 import bnbemu.codec.ssdEncode
+import bnbemu.server.Channel
 import java.io.ByteArrayOutputStream
 
 // ============================================================================
@@ -14,13 +15,17 @@ import java.io.ByteArrayOutputStream
 //    `CGameSessionSlot +0x20` 由客户端 sub_504E9B 硬编码置 1（sub_44B4D1(this+32, 1)），流中不存在。
 //
 // server = C???::MakeRoomListPacket (原始名称未知)
+// ⚠️ 特性 67（PC-Bang 图标，sub_6C054E(67)）在 EN 客户端默认关闭：sub_504E9B 在 unkA8 后直接结束该条目，
+//    若写入 feature67 字节会导致从第 2 间房起整体错位 1 字节（房号/人数/状态全部乱码）。
+//    历史抓包 5 份单房样本尾部多出的 1B 0x00 仅在单房时未被察觉；多房默认必须 includeFeature67 = false。
 fun RoomList(
-    rooms: List<RoomEntry> = EN_SAMPLE_ROOMS,
+    rooms: List<RoomEntry> = Channel.current.roomEntries(),
     compress: Boolean = true,
+    includeFeature67: Boolean = false,
 ) = PKT {
     Encode2(rooms.size)
     if (rooms.isNotEmpty()) {
-        val enc = ssdEncode(buildSsdBlock(roomsStream(rooms), compress = compress))
+        val enc = ssdEncode(buildSsdBlock(roomsStream(rooms, includeFeature67), compress = compress))
         Encode4(enc.size)
         EncodeBuffer(enc)
     }
@@ -68,7 +73,7 @@ data class RoomEntry(
  * 组装未加密的房间条目流（纯明文原生小端序）；外层 SSD 块头/压缩由 [buildSsdBlock] 负责，
  * 线上变换由 [ssdEncode] 负责。
  */
-internal fun roomsStream(rooms: List<RoomEntry>): ByteArray {
+internal fun roomsStream(rooms: List<RoomEntry>, includeFeature67: Boolean = false): ByteArray {
     require(rooms.size <= 0xFFFF) { "RoomList 房间数 ${rooms.size} 超出 u16 上限" }
     val out = ByteArrayOutputStream()
     for (r in rooms) {
@@ -85,28 +90,9 @@ internal fun roomsStream(rooms: List<RoomEntry>): ByteArray {
         out.u8(r.sessionType)
         out.u32le(r.mapId)
         out.u8(r.unkA8)
-        out.u8(r.feature67)
+        if (includeFeature67) {
+            out.u8(r.feature67)
+        }
     }
     return out.toByteArray()
 }
-
-// enter-channel.pcap 41B 样本 = "rd" 房（1/1 人，激战模式，mapId=4）——
-// RoomList() 默认下发此样本以与 replay_test.py 的 enter 用例逐字节一致。
-private val EN_SAMPLE_ROOMS = listOf(
-    RoomEntry(
-        roomId = 61,
-        handle = 119,
-        name = "rd",
-        hasPassword = false,
-        unk54 = 0x90,
-        isPlaying = false,
-        unk78 = 0,
-        curPlusClosed = 8,
-        closedSlots = 7,
-        maxPlusClosed = 8,
-        sessionType = SESSION_TYPE_BATTLE,
-        mapId = 4,
-        unkA8 = 0,
-        feature67 = 0,
-    ),
-)

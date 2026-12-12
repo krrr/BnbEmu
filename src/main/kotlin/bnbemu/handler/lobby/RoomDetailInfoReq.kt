@@ -1,13 +1,12 @@
 package bnbemu.handler.lobby
 
-import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.netty.Decode2
 import bnbemu.netty.Decode4
 import bnbemu.netty.PKTHandler
 import bnbemu.packet.lobby.RoomDetailSlot
 import bnbemu.packet.lobby.RoomDetailInfo
+import bnbemu.server.Channel
 import bnbemu.server.FLAG_CHIEF
-import bnbemu.server.Room
 import bnbemu.server.state
 import bnbemu.service.PlayerService
 import bnbemu.service.player
@@ -44,29 +43,33 @@ val RoomDetailInfoReq = PKTHandler { c ->
     val sessionId = Decode2
     val serial = Decode4
 
+    val room = Channel.current.findRoom(sessionId)
+    if (room == null) {
+        val preset = Channel.current.findPresetRoom(sessionId)
+        if (preset != null) {
+            val previewSlots = preset.previewDetailSlots()
+            Logger.info("[RoomDetailInfoReq] 预置房 '${preset.name}' (房號=$sessionId 序號=$serial) 預覽人數=${preset.botCount}/${preset.maxPlayers}")
+            c send RoomDetailInfo(slots = previewSlots)
+            return@PKTHandler
+        }
+        Logger.info("[RoomDetailInfoReq] 房號=$sessionId 序號=$serial 未找到對應房間 -> NotValidRoomInfo")
+        c send RoomDetailInfo(slots = emptyList(), valid = 0)
+        return@PKTHandler
+    }
+
     val self = c.player
     val selfName = self?.charName?.ifEmpty { PlayerService.activeProfile.charName }
         ?: PlayerService.activeProfile.charName
+    val playState = if (room.battle != null) 1 else 0
 
-    // 房內名單以 Room.current?.slots 為準: 只列真人, AI/空槽發 E1(0) 讓客戶端留白
-    // (真端 CGameSession::m_rgPlayer 也只放真人; 練習房的 AI 屬 slotState, 不在名單裡)。
-    val slots: MutableList<RoomDetailSlot?> = Room.current?.slots?.map { slot ->
+    // 房內名單以 Channel.current 維護的房間槽位為準: 只列普通玩家(真人/服務端 Bot), AI/空槽發 E1(0) 留白
+    val slots: List<RoomDetailSlot?> = room.slots.map { slot ->
         val player = slot.protocolProfile ?: return@map null
         RoomDetailSlot(
             name = if (slot.humanClient === c) selfName.ifEmpty { player.charName } else player.charName,
             level = player.level,
-            playState = 0,                 // 未開局
+            playState = playState,
             chief = if ((slot.state.toInt() and FLAG_CHIEF) != 0) 1 else 0,
-        )
-    }?.toMutableList() ?: MutableList(MAX_SESSION_SLOTS) { null }
-
-    // 玩家還在大廳、尚未建房時 Room 是全空的。這時房間列表顯示的 rd 房 (1/1)
-    // 至少要有房主, 否則詳情對話框 8 個槽全白, 看不出回包有沒有生效。
-    if (slots.all { it == null } && self != null) {
-        slots[0] = RoomDetailSlot(
-            name = selfName.ifEmpty { self.charName },
-            level = self.level,
-            chief = 1,
         )
     }
 

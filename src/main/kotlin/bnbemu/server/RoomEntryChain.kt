@@ -7,7 +7,6 @@ import bnbemu.packet.SessionInfoResult
 import bnbemu.packet.UserSimpleInfoResult
 import bnbemu.packet.WelcomeNotice
 import bnbemu.packet.lobby.EnterSessionResult
-import bnbemu.packet.lobby.RoomEntry
 import bnbemu.packet.lobby.RoomList
 import bnbemu.packet.room.NpcAvailability
 import bnbemu.packet.room.PracticeSetPlayer
@@ -29,19 +28,7 @@ import bnbemu.service.protocolProfile
  */
 fun sendRoomEntryChain(c: ClientSocket, room: Room, init: Boolean = true) {
     val player = c.player ?: PlayerService.activeProfile
-    val closedSlots = room.slots.count { (it.state.toInt() and FLAG_CLOSED) != 0 }
-    val protocolHumanCount = room.slots.count { it.isProtocolHuman }.coerceAtLeast(1)
-    val roomEntry = RoomEntry(
-        roomId = room.sessionId,
-        handle = player.userId,
-        name = room.name,
-        hasPassword = room.password.isNotEmpty(),
-        curPlusClosed = protocolHumanCount + closedSlots,
-        closedSlots = closedSlots,
-        maxPlusClosed = MAX_SESSION_SLOTS,
-        sessionType = room.sessionType,
-        mapId = room.mapId,
-    )
+    val roomEntry = room.toRoomEntry(defaultHandle = player.userId)
     c.send(
         RoomList(listOf(roomEntry)),
         // 进房结果 (op 83): 房型必须原样回显, 客户端 0x0068626F 存进 CFxContext[0x570]。

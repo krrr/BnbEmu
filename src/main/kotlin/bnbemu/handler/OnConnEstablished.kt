@@ -1,5 +1,6 @@
 package bnbemu.handler
 
+import bnbemu.domain.PlayerProfile
 import bnbemu.utils.debugMode
 import bnbemu.netty.Decode1
 import bnbemu.netty.Decode4
@@ -7,12 +8,12 @@ import bnbemu.netty.DecodeTokenStr
 import bnbemu.netty.PKTHandler
 import bnbemu.packet.ChannelsGameState
 import bnbemu.packet.ChannelsState
-import bnbemu.packet.lobby.RoomList
 import bnbemu.packet.user.UserDynamicInfoValue
 import bnbemu.packet.WelcomeNotice
 import bnbemu.packet.PermissionInfo
 import bnbemu.packet.ChangeStage
 import bnbemu.packet.ClientStage
+import bnbemu.server.Channel
 import bnbemu.service.PlayerService
 import bnbemu.service.lucci
 import org.tinylog.kotlin.Logger
@@ -23,6 +24,7 @@ val OnConnEstablished = PKTHandler { c ->
     val userCount = if (readableBytes() >= 1) Decode1 else 0
     if (userCount in 1..2) {
         val boundUsers = mutableListOf<String>()
+        var primaryProfile: PlayerProfile? = null
         repeat(userCount) { idx ->
             val name = DecodeTokenStr
             val userId = Decode4
@@ -32,9 +34,11 @@ val OnConnEstablished = PKTHandler { c ->
             val profile = PlayerService.bindConnection(userId, name)
             if (idx == 0 || c.playerId == null) {
                 c.playerId = profile.userId
+                primaryProfile = profile
             }
             boundUsers += "${profile.userId}:${profile.charName}"
         }
+        primaryProfile?.let { Channel.current.enterUser(it, c) }
 
         // 8B 校验码 (00 00 00 00 71 B1 85 89)
         val authChecksumHigh = if (readableBytes() >= 4) readInt() else 0
@@ -69,7 +73,7 @@ val OnConnEstablished = PKTHandler { c ->
             ChannelsGameState(),
             ChangeStage(),
             UserDynamicInfoValue(0, c.lucci),
-            RoomList(),
+            Channel.current.roomListPacket(),
             WelcomeNotice(),
         )
         // 这条 ChangeStage() 默认把客户端切进大厅 (stage 11); 记录为「进商城前的来源舞台」基准

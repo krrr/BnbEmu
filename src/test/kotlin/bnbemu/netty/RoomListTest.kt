@@ -6,6 +6,7 @@ import bnbemu.packet.lobby.RoomList
 import bnbemu.packet.lobby.SESSION_TYPE_NORMAL
 import bnbemu.packet.lobby.SESSION_TYPE_PRACTICE
 import bnbemu.domain.PlayerProfile
+import bnbemu.server.Channel
 import bnbemu.server.FLAG_CHIEF
 import bnbemu.server.FLAG_CLOSED
 import bnbemu.server.Room
@@ -46,10 +47,34 @@ class RoomListTest {
     }
 
     @Test
-    fun `默认 rd 样本与 chan_s2c_op87_41B_0 逐字节一致`() {
-        val cap = File("cap/chan_s2c_op87_41B_0.bin").takeIf { it.isFile } ?: return
-        val expectedBody = cap.readBytes().drop(2).toByteArray()
-        assertArrayEquals(expectedBody, encode(RoomList()))
+    fun `无参 RoomList 默认读取 Channel current 房间列表`() {
+        Channel.reset()
+        val presetParsed = decode(encode(RoomList()))
+        assertEquals(
+            listOf("Bot 1v1", "Bot 2v2", "Bot 3v3", "Bot 4v4"),
+            presetParsed.map { it.name },
+            "无活跃房间时 RoomList() 应包含 4 个预置 Bot PvP 房",
+        )
+
+        val cs = ClientSocket()
+        val ch = EmbeddedChannel(cs)
+        val user = PlayerService.registerProfile(PlayerProfile(7215, "kcworms1", "ffdf", bomber = 0))
+        cs.playerId = user.userId
+        try {
+            val room = Room.enter(Room(executor = ch.eventLoop())).apply {
+                name = "ChannelRoom"
+                sessionType = SESSION_TYPE_NORMAL
+                mapId = 4
+                slots[0].apply { assignHuman(user.userId, cs); state = FLAG_CHIEF }
+            }
+            val parsed = decode(encode(RoomList())).first { it.roomId == room.sessionId }
+            assertEquals(room.sessionId, parsed.roomId)
+            assertEquals("ChannelRoom", parsed.name)
+            assertEquals(7215, parsed.handle)
+        } finally {
+            Channel.reset()
+            ch.finishAndReleaseAll()
+        }
     }
 
     @Test
@@ -105,9 +130,9 @@ class RoomListTest {
         for (c in cases) {
             val f = File(c.file).takeIf { it.isFile } ?: continue
             val expectedBody = f.readBytes().drop(2).toByteArray()
-            val actual = encode(RoomList(listOf(c.entry)))
+            val actual = encode(RoomList(listOf(c.entry), includeFeature67 = true))
             assertArrayEquals(expectedBody, actual, "样本 ${c.file} 重编码必须逐字节一致")
-            assertEquals(listOf(c.entry), decode(actual), "样本 ${c.file} 解码往返一致")
+            assertEquals(listOf(c.entry), decode(actual, includeFeature67 = true), "样本 ${c.file} 解码往返一致")
         }
     }
 
@@ -196,7 +221,11 @@ class RoomListTest {
 
     // ---- 独立解码器（镜像 CA.exe sub_50FF27 → sub_78E2F0 → sub_78C120 → sub_78BB60 → sub_504E9B）----
 
-    private fun decode(body: ByteArray, expectCompressed: Boolean? = null): List<RoomEntry> {
+    private fun decode(
+        body: ByteArray,
+        expectCompressed: Boolean? = null,
+        includeFeature67: Boolean = false,
+    ): List<RoomEntry> {
         var p = 0
         val count = (((body[p].toInt() and 0xFF) shl 8) or (body[p + 1].toInt() and 0xFF)) xor 0xA569
         p += 2
@@ -251,7 +280,7 @@ class RoomListTest {
             val sessionType = stream[q++].toInt() and 0xFF
             val mapId = le32(stream, q); q += 4
             val unkA8 = stream[q++].toInt() and 0xFF
-            val feature67 = stream[q++].toInt() and 0xFF
+            val feature67 = if (includeFeature67) stream[q++].toInt() and 0xFF else 0
             RoomEntry(
                 roomId = roomId,
                 handle = handle,

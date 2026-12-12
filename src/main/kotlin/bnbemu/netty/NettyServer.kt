@@ -15,6 +15,7 @@ import io.netty.channel.socket.nio.NioDatagramChannel
 import io.netty.channel.socket.nio.NioServerSocketChannel
 import bnbemu.codec.CRC8
 import bnbemu.packet.ConnEstablished
+import bnbemu.server.Channel as GameChannel
 import bnbemu.server.Room
 import bnbemu.service.PlayerService
 import bnbemu.utils.debugMode
@@ -113,13 +114,13 @@ object NettyServer {
         runCatching {
             val activeRoom = Room.current
             if (activeRoom != null && !activeRoom.executor.isShuttingDown) {
-                activeRoom.executor.submit { Room.leave() }.syncUninterruptibly()
+                activeRoom.executor.submit { GameChannel.reset() }.syncUninterruptibly()
             } else if (!workerGroup.isShuttingDown) {
-                workerGroup.next().submit { Room.leave() }.syncUninterruptibly()
+                workerGroup.next().submit { GameChannel.reset() }.syncUninterruptibly()
             } else {
-                Room.leave()
+                GameChannel.reset()
             }
-        }.onFailure { println("[NettyServer] 清理房间失败: ${it.message}") }
+        }.onFailure { println("[NettyServer] 清理频道与房间失败: ${it.message}") }
         runCatching { PassportServer.stop() }
             .onFailure { println("[NettyServer] 停止 PassportServer 失败: ${it.message}") }
         boundChannels.forEach { ch ->

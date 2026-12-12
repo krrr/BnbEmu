@@ -21,6 +21,7 @@ import bnbemu.packet.battle.GameResultSlotSnapshot
 import bnbemu.packet.battle.serverClockMs
 import bnbemu.packet.battle.WINNER_TEAM_AI
 import bnbemu.packet.battle.WINNER_TEAM_HUMAN
+import bnbemu.packet.lobby.RoomEntry
 import bnbemu.packet.lobby.SESSION_TYPE_BATTLE
 import bnbemu.packet.lobby.SESSION_TYPE_MONSTER
 import bnbemu.packet.lobby.SESSION_TYPE_NORMAL
@@ -193,6 +194,83 @@ class Room(
         }
         autoFillServerBots()
     }
+
+    /**
+     * 预置 Bot PvP 房（Bot 1v1 / 2v2 / 3v3 / 4v4）布局初始化：
+     * - 0 号槽：始终为真人玩家（房主 `FLAG_CHIEF`，A 队颜色 [teamAColor]）；
+     * - `1 until teamSize` 号槽：`teamSize - 1` 个 A 队（队友）服务端 Bot；
+     * - `teamSize until teamSize * 2` 号槽：`teamSize` 个 B 队（敌方）服务端 Bot；
+     * - 其余高槽位：封闭（`FLAG_CLOSED`）。
+     */
+    fun setupPresetBotPvpSlots(
+        player: PlayerProfile?,
+        client: ClientSocket? = null,
+        requestedBombers: List<Int> = emptyList(),
+        teamSize: Int,
+        teamAColor: Int = PresetBotRoom.TEAM_A_COLOR,
+        teamBColor: Int = PresetBotRoom.TEAM_B_COLOR,
+        brainId: String = ServerConfig.current.room.autoBotBrain,
+        botBomber: Int = ServerConfig.current.room.autoBotBomber,
+    ) {
+        assertInEventLoop()
+        val clampedTeamSize = teamSize.coerceIn(1, MAX_SESSION_SLOTS / 2)
+        val totalOpenSlots = clampedTeamSize * 2
+
+        if (player != null) {
+            val effectiveBomber = resolveAndSaveHumanBomber(player, requestedBombers)
+            slots[0].apply {
+                assignHuman(player.userId, client)
+                state = FLAG_CHIEF
+                bomber = effectiveBomber
+                color = teamAColor and SLOT_COLOR_MASK
+            }
+        } else {
+            slots[0].apply {
+                clear()
+                state = 0
+                bomber = 0
+                color = teamAColor and SLOT_COLOR_MASK
+            }
+        }
+
+        for (i in 1 until MAX_SESSION_SLOTS) {
+            slots[i].apply {
+                clear()
+                state = if (i < totalOpenSlots) 0 else FLAG_CLOSED
+                bomber = 0
+                color = 0
+            }
+        }
+
+        val resolvedBrainId = resolveBotBrainId(brainId)
+        for (slotIdx in 1 until clampedTeamSize) {
+            addServerBot(
+                slotIdx = slotIdx,
+                color = teamAColor,
+                brainId = resolvedBrainId,
+                bomber = botBomber,
+                broadcast = false,
+            )
+        }
+        for (slotIdx in clampedTeamSize until totalOpenSlots) {
+            addServerBot(
+                slotIdx = slotIdx,
+                color = teamBColor,
+                brainId = resolvedBrainId,
+                bomber = botBomber,
+                broadcast = false,
+            )
+        }
+    }
+
+    private fun resolveBotBrainId(brainId: String): String =
+        brainId.trim().lowercase().takeIf { BotBrainRegistry.exists(it) } ?: run {
+            Logger.warn(
+                "[Room] 配置的自动 Bot 大脑 '$brainId' 不存在（可用: " +
+                    "${BotBrainRegistry.registeredIds().sorted()}），回落 ${BotBrainRegistry.DEFAULT_BRAIN_ID}"
+            )
+            BotBrainRegistry.DEFAULT_BRAIN_ID
+        }
 
     /**
      * 按怪物模式 (`sessionType == 14`) 布局初始化 4 个槽位（该模式只有4个，不是8个）：
@@ -811,6 +889,28 @@ class Room(
         }
     }
 
+    /** 将当前房间元数据与槽位人数转换为协议层 [RoomEntry]（供 op 87 [bnbemu.packet.lobby.RoomList] 下发）。 */
+    fun toRoomEntry(defaultHandle: Int? = null): RoomEntry {
+        val closedSlots = slots.count { (it.state.toInt() and FLAG_CLOSED) != 0 }
+        val protocolHumanCount = slots.count { it.isProtocolHuman }.coerceAtLeast(1)
+        val chiefUserId = slots[chiefSlotIndex()].humanUserId
+            ?: slots.firstNotNullOfOrNull { it.humanUserId }
+            ?: defaultHandle
+            ?: PlayerService.activeProfile.userId
+        return RoomEntry(
+            roomId = sessionId,
+            handle = chiefUserId,
+            name = name,
+            hasPassword = password.isNotEmpty(),
+            isPlaying = battle != null,
+            curPlusClosed = protocolHumanCount + closedSlots,
+            closedSlots = closedSlots,
+            maxPlusClosed = MAX_SESSION_SLOTS,
+            sessionType = sessionType,
+            mapId = mapId,
+        )
+    }
+
     /** 销毁当前房间：终止活跃战斗会话并清空全部槽位引用。 */
     fun destroy() {
         assertInEventLoop()
@@ -827,38 +927,22 @@ class Room(
         const val START_ERR_NEED_MORE_PLAYERS = 3
         const val START_ERR_NEED_OPPONENT_TEAM = 4
 
-        var current: Room? = null
-            private set
+        /** 当前活跃房间（由 [Channel.current] 统一维护，确保频道房间列表与 Room 单例零漂移）。 */
+        val current: Room?
+            get() = Channel.current.activeRoom
 
         /** 进入新房间（先销毁可能残留的旧房间实例），并返回新实例。 */
-        fun enter(room: Room = Room()): Room {
-            val prev = current
-            if (prev !== room) {
-                prev?.destroy()
-                current = room
-            }
-            return room
-        }
+        fun enter(room: Room = Room()): Room = Channel.current.enterRoom(room)
 
         /** 离开并销毁当前房间（若存在）。 */
-        fun leave() {
-            current?.destroy()
-            current = null
-        }
+        fun leave() = Channel.current.leaveRoom()
 
         /**
          * 仅当 [client] 属于当前房间槽位时销毁房间（用于连接断开，避免登录短连线或无关连接断开误伤活跃房间）。
          * 当 [allowUnbound] 为 true 且房间未绑定任何客户端连接时也会清理（用于切回大厅的测试或兜底路径）。
          */
-        fun leaveIfMember(client: ClientSocket, allowUnbound: Boolean = false): Boolean {
-            val room = current ?: return false
-            val matchesClient = room.slots.any { it.humanClient === client }
-            val unboundRoom = allowUnbound && room.slots.none { it.humanClient != null }
-            if (!matchesClient && !unboundRoom) return false
-            room.destroy()
-            current = null
-            return true
-        }
+        fun leaveIfMember(client: ClientSocket, allowUnbound: Boolean = false): Boolean =
+            Channel.current.leaveRoomIfMember(client, allowUnbound)
 
         fun npcDefaultBomberForSlot(slotIdx: Int): Int = 20 + (slotIdx - 4).coerceAtLeast(0)
 

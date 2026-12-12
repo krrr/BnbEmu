@@ -95,14 +95,15 @@
 
 ## 4. 在线编排、玩法扩展与 Bot 架构
 
-### 4.1 房间与槽位 (`Room.kt` / `Slot.kt`)
+### 4.1 频道、房间与槽位 (`Channel.kt` / `Room.kt` / `Slot.kt`)
+* 单机版定位：同时永远只有一个活跃频道（`Channel.current`）、最多一个活跃房间（`Channel.current.activeRoom`，`Room.current` 直接代理至该引用）以及最多一名在线真人玩家（`Channel.current.onlineUser`）。
+* `Channel` 统一维护当前频道的房间列表（几个固定预置Bot PvP房）与在线用户列表的唯一事实来源。
 * 槽位占用使用封闭代数类型 `SlotOccupant`，编译期杜绝非法组合态：
   * `Empty`（空槽/封闭位）
   * `Human(userId, client)`（远端真人）
   * `ServerBot(profile, brainId)`（服务端 PvP 机器人，协议层伪装为普通玩家，不落盘）
   * `ClientAi(level)`（客户端本地 AI，练习/激战模式）
 * 支持 4 种模式：`PRACTICE`、`AI_BATTLE`、`MONSTER`、`NORMAL_PVP`。
-* 单房间，全局静态单例，单机版够用并且简单
 
 ### 4.2 对局会话 (`BattleSession.kt`)
 * 生命周期状态机：`CREATED → RUNNING → RESULT_DISPATCHED → DESTROYED`；`destroy()` 统一取消全部定时任务（`tickFuture`、`gameOverFuture`、`backToRoomFuture`、`managedFutures`、`dartDetonationFutures`、`launchedBombActivations`）。

@@ -7,6 +7,7 @@ import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.SimpleChannelInboundHandler
 import bnbemu.utils.debugMode
 import bnbemu.packet.ClientStage
+import bnbemu.server.Channel as GameChannel
 import bnbemu.server.Room
 import org.tinylog.kotlin.Logger
 import java.io.IOException
@@ -63,6 +64,7 @@ class ClientSocket : SimpleChannelInboundHandler<ByteBuf>() {
     override fun channelInactive(ctx: ChannelHandlerContext) {
         activeSockets -= this
         Room.leaveIfMember(this)
+        GameChannel.current.leaveUser(this)
         super.channelInactive(ctx)
     }
 

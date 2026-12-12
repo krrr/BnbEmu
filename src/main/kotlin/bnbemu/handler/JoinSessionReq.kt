@@ -12,11 +12,7 @@ import bnbemu.packet.FxConfig
 import bnbemu.packet.ItemDef
 import bnbemu.packet.ChatSystemNotice
 import bnbemu.packet.SYSTEM_CHAT_SENDER
-import bnbemu.packet.lobby.JoinSessionResult
-import bnbemu.packet.lobby.lobbyRosterFor
 import bnbemu.packet.user.MyPageSlots
-import bnbemu.packet.lobby.RoomList
-import bnbemu.packet.lobby.SessionList
 import bnbemu.packet.shop.ShopStringTable
 import bnbemu.packet.shop.ShopVersion
 import bnbemu.packet.WelcomeNotice
@@ -25,7 +21,7 @@ import bnbemu.packet.user.UserDynamicInfoValue
 import bnbemu.packet.user.UserInventory
 import bnbemu.packet.user.inventoryEntries
 import bnbemu.packet.user.UserInventoryInfo
-import bnbemu.service.PlayerService
+import bnbemu.server.Channel
 import bnbemu.service.player
 import org.tinylog.kotlin.Logger
 
@@ -54,6 +50,7 @@ import org.tinylog.kotlin.Logger
 //   尾 2B LE 讀 ^0xA569 按 BE 寫, 尾 1B ^0x5A). 結構化實作見 packet/JoinSessionResult.kt
 // server = C???::On??? (原始名稱未知, 綁定見 opcode_recv.yaml JoinSessionReq)
 val JoinSessionReq = PKTHandler { c ->
+    Channel.current.ensureUser(c)
     val player = c.player
     val lucci = player?.lucci ?: DEFAULT_LUCCI
 
@@ -106,7 +103,7 @@ val JoinSessionReq = PKTHandler { c ->
         // op 122 是抓包线序里原服自己的 Lucci 同步（不是给 op 20 兜底），这里保留以对齐 seq；
         // op 20 第 8 栏现在也带同一个值，两者谁先谁后都不再影响余额。
         UserDynamicInfoValue(0, lucci), FxConfig(), DynamicMapInfo(),
-        RoomList(),
+        Channel.current.roomListPacket(),
         ShopStringTable(), ChannelsGameState(tailOnes = 2),
         // ⚠️ op 20 (UserDynamicInfo) 是本機玩家動態檔案快照:
         //    第 12 欄 = 角色 ID, 必須按當前角色生成；第 8 欄 = Lucci (整包快照, 发 0 会清零余额)。
@@ -119,11 +116,8 @@ val JoinSessionReq = PKTHandler { c ->
             draw = player?.draw ?: 0,
         ), ShopVersion(), CoupleStateSync(), WelcomeNotice(),
         UserInventoryInfo(),
-        JoinSessionResult(
-            player?.let { lobbyRosterFor(it.charName, it.userId) }
-                ?: lobbyRosterFor(PlayerService.activeProfile.charName, PlayerService.activeProfile.userId)
-        ),
-        SessionList(),
+        Channel.current.rosterPacket(),
+        Channel.current.sessionListPacket(),
         ChatSystemNotice(CHANNEL_OPEN_SOURCE_NOTICE),
     )
     if (debugMode) {

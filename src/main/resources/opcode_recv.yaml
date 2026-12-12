@@ -108,6 +108,7 @@ RegisterSessionKey: 297
 UserStageSyncReq: 302
 SelfUserInfoReq: 310
 CreateSessionReq: 75
+EnterSessionReq: 76
 # S→C 對應 op 21 ChatMessage (全體) / op 23 TeamChatMessage (隊伍):
 ChatMsgReq: 18
 UserInfoReq: 73
