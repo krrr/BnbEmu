@@ -19,9 +19,9 @@ enum class CharacterType(val value: Int) {
     // 胖墩
     Plunk(7),
     // 月野兔
-    Daltokki(8),
+    Sue(8),
     // 小忽
-    Su(9),
+    HooU(9),
     // 蓝妹妹。又叫Luxury Marid
     PoshEvie(10),
     // 墩小爷
@@ -32,7 +32,7 @@ enum class CharacterType(val value: Int) {
     // 皮蛋超人
     SuperDao(14),
     // 超级月野兔
-    SuperDaltokki(15),
+    SuperSue(15),
     // 超级小强
     SuperMoss(17),
     // 洋葱妹妹
@@ -42,7 +42,7 @@ enum class CharacterType(val value: Int) {
     // 雷
     Ray(19),
     // 超级小忽
-    SuperSu(25),
+    SuperHooU(25),
     // 露西
     Lucy(26),
     // 超级雷
