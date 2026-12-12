@@ -1,6 +1,7 @@
 package bnbemu.server
 
 import bnbemu.server.sim.SimConfig
+import kotlinx.serialization.Serializable
 
 /**
  * 单局战斗的可调参数与结算奖励配置。
@@ -9,6 +10,7 @@ import bnbemu.server.sim.SimConfig
  * - 本类自身仅持有在线协议去重窗口、延时、怪物换盘与结算奖励字段；
  * - 由 [Room.battleConfig] 持有默认值，每次开局创建 [BattleSession] 时传入快照，避免对局中途参数被修改导致行为不一致。
  */
+@Serializable
 data class BattleConfig(
     /**
      * 组合的纯仿真规则配置（在线默认开启 1s 终局动画缓冲、全量水柱连锁引爆并关闭内核自动胜负判定）。

@@ -6,10 +6,13 @@ import bnbemu.domain.DEFAULT_LUCCI
 import bnbemu.server.BattleConfig
 import com.charleskorn.kaml.EmptyYamlDocumentException
 import com.charleskorn.kaml.Yaml
+import com.charleskorn.kaml.YamlConfiguration
 import com.charleskorn.kaml.YamlMap
+import com.charleskorn.kaml.YamlNode
 import com.charleskorn.kaml.YamlNull
 import com.charleskorn.kaml.YamlScalar
 import com.charleskorn.kaml.decodeFromStream
+import kotlinx.serialization.Serializable
 import org.tinylog.kotlin.Logger
 import java.io.FileNotFoundException
 import java.io.InputStream
@@ -32,16 +35,19 @@ val showDecValue: Boolean
 inline val tickCount
     get() = System.currentTimeMillis().toInt()
 
+@Serializable
 data class DatabaseConfig(
     val path: String = "./bnb.db",
 )
 
+@Serializable
 data class PlayerDefaultsConfig(
     val defaultLucci: Int = DEFAULT_LUCCI,
     val defaultCash: Int = 0,
     val defaultLevel: Int = DEFAULT_LEVEL,
 )
 
+@Serializable
 data class NetworkConfig(
     val battleUdpHost: String = "127.0.0.1",
     val battleUdpBasePort: Int = 3840,
@@ -52,6 +58,7 @@ data class NetworkConfig(
  *
  * 仅作用于普通 PvP 房（`sessionMode=1` + `sessionType=0`）；练习房 / 激战 / 怪物模式的槽位布局固定，不受影响。
  */
+@Serializable
 data class RoomConfig(
     /** 创建普通 PvP 房时自动入座的服务端 Bot 数量（0 = 不自动添加，上限 7）。 */
     val autoBotCount: Int = 3,
@@ -60,6 +67,7 @@ data class RoomConfig(
     val autoBotBomber: Int = CharacterType.PoshEvie.value,
 )
 
+@Serializable
 data class AppConfig(
     val debugMode: Boolean = true,
     val showDecValue: Boolean = false,
@@ -75,6 +83,12 @@ data class AppConfig(
  */
 object ServerConfig {
     private val defaultPath: Path = Path.of("Config.yaml")
+    private val configYaml = Yaml(
+        configuration = YamlConfiguration(
+            encodeDefaults = true,
+            strictMode = false,
+        ),
+    )
 
     @Volatile
     var current: AppConfig = loadFromFile(defaultPath, logResult = false)
@@ -136,7 +150,7 @@ object ServerConfig {
     internal fun parseYaml(text: String, sourceName: String = "Config.yaml"): AppConfig {
         if (text.isBlank()) return AppConfig()
         val node = try {
-            Yaml.default.parseToYamlNode(text)
+            configYaml.parseToYamlNode(text)
         } catch (_: EmptyYamlDocumentException) {
             return AppConfig()
         }
@@ -147,122 +161,114 @@ object ServerConfig {
         }
 
         val defaults = AppConfig()
-        val dbNode = root.childMap("database")
-        val playerNode = root.childMap("player")
-        val battleNode = root.childMap("battle")
-        val networkNode = root.childMap("network")
-        val roomNode = root.childMap("room")
-
-        return AppConfig(
-            debugMode = root.bool("debugMode", defaults.debugMode, sourceName),
-            showDecValue = root.bool("showDecValue", defaults.showDecValue, sourceName),
-            database = DatabaseConfig(
-                path = dbNode.str("path", defaults.database.path, sourceName),
-            ),
-            player = PlayerDefaultsConfig(
-                defaultLucci = playerNode.int("defaultLucci", defaults.player.defaultLucci, sourceName),
-                defaultCash = playerNode.int("defaultCash", defaults.player.defaultCash, sourceName),
-                defaultLevel = playerNode.int("defaultLevel", defaults.player.defaultLevel, sourceName),
-            ),
-            battle = parseBattleConfig(battleNode, defaults.battle, sourceName),
-            network = NetworkConfig(
-                battleUdpHost = networkNode.str("battleUdpHost", defaults.network.battleUdpHost, sourceName),
-                battleUdpBasePort = networkNode.int("battleUdpBasePort", defaults.network.battleUdpBasePort, sourceName)
-                    .coerceIn(1024, 65500),
-            ),
-            room = RoomConfig(
-                autoBotCount = roomNode.int("autoBotCount", defaults.room.autoBotCount, sourceName)
-                    .coerceIn(0, 7),
-                autoBotBrain = roomNode.str("autoBotBrain", defaults.room.autoBotBrain, sourceName),
-                autoBotBomber = roomNode.int("autoBotBomber", defaults.room.autoBotBomber, sourceName)
-                    .coerceIn(0, 32),
-            ),
+        val baseMap = encodeDefaultsMap(defaults)
+        val leafOverrides = mutableListOf<Pair<List<String>, YamlNode>>()
+        val merged = mergeYamlMaps(
+            base = baseMap,
+            override = root,
+            prefix = emptyList(),
+            sourceName = sourceName,
+            leafOverrides = leafOverrides,
         )
+        if (leafOverrides.isEmpty()) return defaults
+
+        val parsed = runCatching {
+            configYaml.decodeFromYamlNode(AppConfig.serializer(), merged)
+        }.getOrElse {
+            applyLeafOverridesIndividually(baseMap, defaults, leafOverrides, sourceName)
+        }
+        return parsed.normalized(defaults)
     }
 
-    private fun parseBattleConfig(map: YamlMap?, defaults: BattleConfig, sourceName: String): BattleConfig =
-        BattleConfig(
-            sim = defaults.sim.copy(
-                bombFuseMs = map.long("bombFuseMs", defaults.sim.bombFuseMs, sourceName),
-                launchedBombActivationDelayMs = map.long(
-                    "launchedBombActivationDelayMs",
-                    defaults.sim.launchedBombActivationDelayMs,
-                    sourceName,
-                ),
-                matchTimeoutMs = map.long("matchTimeoutMs", defaults.sim.matchTimeoutMs, sourceName),
-                gameOverDelayMs = map.long("gameOverDelayMs", defaults.sim.gameOverDelayMs, sourceName),
-                enableDeathItemDrop = map.bool("enableDeathItemDrop", defaults.sim.enableDeathItemDrop, sourceName),
-                deathDropPercent = map.int("deathDropPercent", defaults.sim.deathDropPercent, sourceName),
-            ),
-            resultReturnDelayMs = map.long("resultReturnDelayMs", defaults.resultReturnDelayMs, sourceName),
-            reenterRoomAfterBack = map.bool("reenterRoomAfterBack", defaults.reenterRoomAfterBack, sourceName),
-            movableBoxDedupeWindowMs = map.long(
-                "movableBoxDedupeWindowMs",
-                defaults.movableBoxDedupeWindowMs,
-                sourceName,
-            ),
-            bombMoveDedupeWindowMs = map.long(
-                "bombMoveDedupeWindowMs",
-                defaults.bombMoveDedupeWindowMs,
-                sourceName,
-            ),
-            dartDetonationMaxDelayMs = map.long(
-                "dartDetonationMaxDelayMs",
-                defaults.dartDetonationMaxDelayMs,
-                sourceName,
-            ),
-            winExpAfter = map.int("winExpAfter", defaults.winExpAfter, sourceName),
-            loseExpAfter = map.int("loseExpAfter", defaults.loseExpAfter, sourceName),
-            drawExpAfter = map.int("drawExpAfter", defaults.drawExpAfter, sourceName),
-            winLucci = map.int("winLucci", defaults.winLucci, sourceName),
-            loseLucci = map.int("loseLucci", defaults.loseLucci, sourceName),
-            drawLucci = map.int("drawLucci", defaults.drawLucci, sourceName),
-        )
-
-    private fun YamlMap?.childMap(key: String): YamlMap? {
-        val node = this?.entries?.entries?.firstOrNull { it.key.content == key }?.value ?: return null
-        if (node is YamlNull) return null
-        return node as? YamlMap
+    /** 以运行期默认对象（含 [BattleConfig.defaultOnlineSimConfig]）作为唯一基准，避免 YAML 缺省时回落到无头默认值。 */
+    private fun encodeDefaultsMap(defaults: AppConfig): YamlMap {
+        val text = configYaml.encodeToString(AppConfig.serializer(), defaults)
+        return configYaml.parseToYamlNode(text) as YamlMap
     }
 
-    private fun YamlMap?.scalar(key: String): String? {
-        val node = this?.entries?.entries?.firstOrNull { it.key.content == key }?.value ?: return null
-        if (node is YamlNull) return null
-        return (node as? YamlScalar)?.content
-    }
-
-    private fun YamlMap?.bool(key: String, default: Boolean, sourceName: String): Boolean {
-        val raw = scalar(key) ?: return default
-        return when (raw.trim().lowercase()) {
-            "true", "yes", "on", "1" -> true
-            "false", "no", "off", "0" -> false
-            else -> {
-                Logger.warn("[Config] $sourceName 字段 $key='$raw' 不是有效布尔值，回落默认 $default")
-                default
+    private fun mergeYamlMaps(
+        base: YamlMap,
+        override: YamlMap,
+        prefix: List<String>,
+        sourceName: String,
+        leafOverrides: MutableList<Pair<List<String>, YamlNode>>,
+    ): YamlMap {
+        val overrideByKey = override.entries.entries.associate { it.key.content to it.value }
+        val result = LinkedHashMap<YamlScalar, YamlNode>(base.entries.size)
+        for ((baseKey, baseValue) in base.entries) {
+            val key = baseKey.content
+            val userValue = overrideByKey[key]
+            if (userValue == null || userValue is YamlNull) {
+                result[baseKey] = baseValue
+                continue
+            }
+            val fieldPath = prefix + key
+            if (baseValue is YamlMap) {
+                if (userValue is YamlMap) {
+                    result[baseKey] = mergeYamlMaps(baseValue, userValue, fieldPath, sourceName, leafOverrides)
+                } else {
+                    Logger.warn("[Config] $sourceName 字段 ${fieldPath.joinToString(".")} 不是 YAML Map，回落默认配置")
+                    result[baseKey] = baseValue
+                }
+            } else {
+                result[baseKey] = userValue
+                leafOverrides += fieldPath to userValue
             }
         }
+        return YamlMap(result, base.path)
     }
 
-    private fun YamlMap?.int(key: String, default: Int, sourceName: String): Int {
-        val raw = scalar(key) ?: return default
-        return raw.trim().toIntOrNull() ?: run {
-            Logger.warn("[Config] $sourceName 字段 $key='$raw' 不是有效整数，回落默认 $default")
-            default
+    private fun applyLeafOverridesIndividually(
+        baseMap: YamlMap,
+        defaults: AppConfig,
+        leafOverrides: List<Pair<List<String>, YamlNode>>,
+        sourceName: String,
+    ): AppConfig {
+        var acceptedMap = baseMap
+        var acceptedConfig = defaults
+        for ((fieldPath, userValue) in leafOverrides) {
+            val candidateMap = acceptedMap.replaceAt(fieldPath, userValue)
+            val decoded = runCatching {
+                configYaml.decodeFromYamlNode(AppConfig.serializer(), candidateMap)
+            }.getOrElse { e ->
+                Logger.warn("[Config] $sourceName 字段 ${fieldPath.joinToString(".")} 解析失败，回落默认配置: ${e.message}")
+                null
+            }
+            if (decoded != null) {
+                acceptedMap = candidateMap
+                acceptedConfig = decoded
+            }
         }
+        return acceptedConfig
     }
 
-    private fun YamlMap?.long(key: String, default: Long, sourceName: String): Long {
-        val raw = scalar(key) ?: return default
-        return raw.trim().toLongOrNull() ?: run {
-            Logger.warn("[Config] $sourceName 字段 $key='$raw' 不是有效长整数，回落默认 $default")
-            default
+    private fun YamlMap.replaceAt(path: List<String>, newValue: YamlNode, depth: Int = 0): YamlMap {
+        val targetKey = path[depth]
+        val updated = LinkedHashMap<YamlScalar, YamlNode>(entries.size)
+        for ((k, v) in entries) {
+            updated[k] = if (k.content == targetKey) {
+                if (depth == path.lastIndex) newValue else (v as YamlMap).replaceAt(path, newValue, depth + 1)
+            } else {
+                v
+            }
         }
+        return YamlMap(updated, this.path)
     }
 
-    private fun YamlMap?.str(key: String, default: String, sourceName: String): String {
-        val raw = scalar(key) ?: return default
-        return raw.ifBlank { default }
-    }
+    private fun AppConfig.normalized(defaults: AppConfig): AppConfig = copy(
+        database = database.copy(
+            path = database.path.ifBlank { defaults.database.path },
+        ),
+        network = network.copy(
+            battleUdpHost = network.battleUdpHost.ifBlank { defaults.network.battleUdpHost },
+            battleUdpBasePort = network.battleUdpBasePort.coerceIn(1024, 65500),
+        ),
+        room = room.copy(
+            autoBotCount = room.autoBotCount.coerceIn(0, 7),
+            autoBotBrain = room.autoBotBrain.ifBlank { defaults.room.autoBotBrain },
+            autoBotBomber = room.autoBotBomber.coerceIn(0, 32),
+        ),
+    )
 }
 
 private object YamlResourceAnchor

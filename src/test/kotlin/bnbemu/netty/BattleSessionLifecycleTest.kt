@@ -254,12 +254,13 @@ class BattleSessionLifecycleTest {
             val loaded = ServerConfig.loadFromYaml(
                 """
                 battle:
-                  bombFuseMs: 3100
-                  launchedBombActivationDelayMs: 620
-                  matchTimeoutMs: 90000
-                  gameOverDelayMs: 250
-                  enableDeathItemDrop: false
-                  deathDropPercent: 45
+                  sim:
+                    bombFuseMs: 3100
+                    launchedBombActivationDelayMs: 620
+                    matchTimeoutMs: 90000
+                    gameOverDelayMs: 250
+                    enableDeathItemDrop: false
+                    deathDropPercent: 45
                 """.trimIndent()
             )
             assertEquals(3_100L, loaded.battle.sim.bombFuseMs)

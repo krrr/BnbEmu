@@ -7,12 +7,14 @@ import bnbemu.data.BomberBaseStats
 import bnbemu.data.ShipSpec
 import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.server.bot.BotMoveDirection
+import kotlinx.serialization.Serializable
 
 /**
  * 纯确定性战斗仿真参数（零 Netty / 协议 / 墙钟依赖）。
  *
  * 在线模式由 [bnbemu.server.BattleConfig] 映射生成；无头进化评测与 RL 可自由调节引信、超时与结算缓冲。
  */
+@Serializable
 data class SimConfig(
     /** 水泡引信时长（ms）。 */
     val bombFuseMs: Long = 2_800L,

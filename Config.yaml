@@ -26,11 +26,12 @@ room:
 
 # 单局战斗与结算参数
 battle:
-  matchTimeoutMs: 180000
-  gameOverDelayMs: 1000
+  sim:
+    matchTimeoutMs: 180000
+    gameOverDelayMs: 1000
+    launchedBombActivationDelayMs: 500
   resultReturnDelayMs: 7000
   reenterRoomAfterBack: true
-  launchedBombActivationDelayMs: 500
   movableBoxDedupeWindowMs: 400
   bombMoveDedupeWindowMs: 400
   dartDetonationMaxDelayMs: 500
