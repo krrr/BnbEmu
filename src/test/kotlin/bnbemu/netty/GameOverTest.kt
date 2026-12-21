@@ -2,6 +2,7 @@ package bnbemu.netty
 
 import bnbemu.CaptureFixtures
 import bnbemu.handler.battle.BomberActionReq
+import bnbemu.handler.battle.BomberEventReportReq
 import bnbemu.packet.battle.BOMBER_STATE_DEATH_DROP
 import bnbemu.packet.battle.BOMBER_STATE_DEATH_LIST
 import bnbemu.packet.battle.ReviveBomber
@@ -785,5 +786,49 @@ class GameOverTest {
         }
         assertEquals(seq, reallocated)
         assertEquals(0, battle.sim.slots[1].eatenItemCount, "动态序号再次分配后，旧槽位的已吃记录必须失效")
+    }
+
+    @Test
+    fun testOp154Action5GinsengEndDoesNotKillBomber() {
+        val battle = room.startGame()
+        ch.outboundMessages().clear()
+
+        // 模拟 Wild Ginseng（人参）15 秒到期：C→S op 154 (slotId=0, action=5)
+        val ginsengEndBuf = Unpooled.buffer()
+        SendPacketBase(ginsengEndBuf).apply {
+            Encode2(0)
+            Encode2(5)
+        }
+        with(BomberEventReportReq) { ginsengEndBuf.handle(cs) }
+
+        assertEquals(0, ginsengEndBuf.readableBytes(), "op 154 action=5 字节应完全消费")
+        assertEquals(SlotMatchState.ALIVE, battle.slotStates[0].matchState, "人参到期上报不得把玩家置死")
+        assertTrue(drain().isEmpty(), "人参到期不得广播 BomberDie / BomberDeathList 或触发结算")
+    }
+
+    @Test
+    fun testOp112Action40DeathReportKillsClientAiAndBroadcastsDeathSoundPackets() {
+        val battle = room.startGame()
+        ch.outboundMessages().clear()
+
+        // 模拟原版客户端练习模式击杀本地 AI (slot 1)：C→S op 112 action=0x40
+        // E1(0x40|slot) + E2(posX) + E2(posY) + E1(killerSlot) + E1(count) + count × [E1(row), E1(col), E2(itemSeq)]
+        val deathReportBuf = Unpooled.buffer()
+        SendPacketBase(deathReportBuf).apply {
+            Encode1(0x40 or 1)
+            Encode2(424)
+            Encode2(439)
+            Encode1(0)  // killerSlot = 0 (人类玩家)
+            Encode1(1)  // dropCount = 1
+            Encode1(7)  // dropRow
+            Encode1(0)  // dropCol
+            Encode2(8)  // itemSeq
+        }
+        with(BomberActionReq) { deathReportBuf.handle(cs) }
+
+        assertEquals(0, deathReportBuf.readableBytes(), "op 112 action=0x40 字节应完全消费")
+        assertEquals(SlotMatchState.DEAD, battle.slotStates[1].matchState, "op 112 action=0x40 必须将本地 AI 置死")
+        val ops = drain().map(::opcodeOf)
+        assertEquals(listOf(159, 146), ops, "击杀本地 AI 应按序广播 op 159 + op 146 以触发客户端 0x2A 死亡音效")
     }
 }

@@ -13,8 +13,10 @@ import org.tinylog.kotlin.Logger
 // 逆向定位:
 //   CA.exe 0x0053DD81 / 0x0053DDD1 / 0x00461399 / 0x0046D5C3 / 0x0046D986 / 0x0046D9F8 / 0x0046DB1D
 //   客户端在多种状态下复用 op 154 进行事件/状态上报:
-//   1. action = 5 (0x0046DB1D CGOGameBomber::OnDie): 角色死亡上报 (4 字节)
+//   1. action = 5 (0x0046DAE4, CGOGameBomber::vtable[+0x1E0]): 人参（Wild Ginseng）状态清除/到期上报 (4 字节)
 //      Decode2(slotId) + Decode2(action = 5)
+//      注意：该函数在人参 500 帧到期（0x0046892C）与角色死亡清状态（0x00464199）时均会被调用，并非死亡上报；
+//      真正的角色死亡上报走 C→S op 112 action=0x40（BomberActionReq）。
 //   2. action = 4 (0x0053DDD1): 水泡爆炸炸开箱子生成地面道具列表上报 (变长)
 //      Decode2(subType = 0) + Decode2(action = 4) + Decode2(slotId) + Decode2(count)
 //      + count * [Decode2(itemSeq) + Decode2(gridY) + Decode2(gridX) + Decode1(flag)]
@@ -36,9 +38,9 @@ val BomberEventReportReq = PKTHandler { c ->
     if (debugMode) Logger.debug("[op154] slot=$first action=$action 剩余=${readableBytes()}B")
     when (action) {
         5 -> {
-            // 角色死亡上报: first 为 slotId
-            val slotId = first
-            Room.current?.battle?.onBomberDie(slotId)
+            // CA.exe 0x0046DAE4: 人参（Wild Ginseng）计时器 +0x2AC4 归零（15s 到期）或死亡清状态时发送。
+            // 不是角色死亡；真正死亡上报走 op 112 action=0x40。
+            if (debugMode) Logger.debug("[op154] slot=$first action=5 人参状态结束/清除通知")
         }
         4 -> {
             val slotId = Decode2

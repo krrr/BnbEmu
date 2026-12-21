@@ -95,23 +95,28 @@ val BomberActionReq = PKTHandler { c ->
         // 客户端每帧重发, BattleSession 内部用 gameOverSent 去重。
         0x60 -> Room.current?.battle?.onLastTeamStanding(slotId)
 
+        // 角色死亡上报 (CA.exe 0x0054E4EC CGameStage_CheckBomberBubbleAndTouch / 0x0054D1CC):
+        // E1(0x40 | slotId) + E2(posX) + E2(posY) + E1(killerSlot, 0xFF=-1 自爆/超时)
+        //   + E1(count) + count × [E1(row), E1(col), E2(itemSeq)]
+        // 真人与练习模式本地 AI 阵亡时均由原版客户端直接发送，服务端据此执行死亡流程并广播 op 159 + op 146 触发 0x2A 死亡音。
         0x40 -> if (readableBytes() >= 2) {
-            // E1(param) + E1(count) + count × [E1 gridY, E1 gridX, E2 bombId]
-            // 实测样本 (AI slot 7)：1D A4 C1 A4 DE 5A 5B 5A 5D A5 61
-            //   → action 0x40 / slot 7, x=424 y=439, param=0, count=1,
-            //     gridY=0 gridX=7 bombId=8  ← "AI 7 碰到了 8 号水泡"
-            val param = Decode1
+            val killerRaw = Decode1
+            val killerSlot = if (killerRaw == 0xFF) -1 else killerRaw
             val count = Decode1
-            val hits = mutableListOf<String>()
-            repeat(count.coerceIn(0, 16)) {
-                if (readableBytes() >= 4) {
-                    val gridY = Decode1
-                    val gridX = Decode1
-                    val bombId = Decode2
-                    hits += "bomb#$bombId@($gridX,$gridY)"
-                }
+            val drops = mutableListOf<String>()
+            repeat(count.coerceIn(0, 255)) {
+                if (readableBytes() < 4) return@repeat
+                val dropRow = Decode1
+                val dropCol = Decode1
+                val itemSeq = Decode2
+                drops += "seq#$itemSeq@($dropRow,$dropCol)"
             }
-            if (debugMode) Logger.debug("[op112] slot=$slotId 碰到水泡 param=$param count=$count ${hits.joinToString(" ")}")
+            if (debugMode) {
+                Logger.debug(
+                    "[op112] slot=$slotId action=0x40 死亡上报 killer=$killerSlot count=$count ${drops.joinToString(" ")}"
+                )
+            }
+            Room.current?.battle?.onBomberDie(slotId, killerSlot)
         }
 
         // 13 字节变体: E1(action|slot) + E2 x + E2 y + E4 + E4（两个 32 位 id，语义未定，

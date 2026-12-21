@@ -1186,16 +1186,16 @@ class BattleSession(
     //   结算包延迟 [BattleConfig.gameOverDelayMs] 下发: 客户端要先播完阵亡动画;
     //   在缓冲期内若另一方也全灭则升级为平局。
     //   顺序 op 169 InitGameResult → op 150 GameResult（缺 169/150 不弹结算窗）。
-    fun onBomberDie(slotId: Int) {
+    fun onBomberDie(slotId: Int, killerSlotId: Int = -1) {
         assertInEventLoop()
         if (monster?.isTransitioningOrLoading == true) return
         if (slotId !in slotStates.indices) return
         if (phase != Phase.RUNNING || resultDispatched) return
         // 只有"参战且存活"的槽位才接受阵亡上报（由 sim.killActor 统一执行幂等守卫并置死、清受困）:
-        //   · DEAD         → 重复上报 (CGameMsgCache 重发 / 抓包残流 / 连续两次 OnDie), 忽略
+        //   · DEAD         → 重复上报 (CGameMsgCache 重发 / 抓包残流 / 连续两次上报), 忽略
         //   · OUT_OF_MATCH → 空槽的错位/迟到上报, 忽略, 绝不能给没有 bomber 的槽位发 op 159
-        if (!sim.killActor(slotId, killerSlotId = -1, sink = null)) return
-        onSimActorDied(slotId)
+        if (!sim.killActor(slotId, killerSlotId = killerSlotId, sink = null)) return
+        onSimActorDied(slotId, killerSlotId = killerSlotId)
     }
 
     /**
