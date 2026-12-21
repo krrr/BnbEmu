@@ -352,10 +352,10 @@ class MonsterBattleTest {
         assertEquals(pen01Stage.playTimeMs, createdRoom.battle!!.config.sim.matchTimeoutMs)
         assertTrue(createdRoom.battle!!.monster!!.controlGranted)
 
-        // Verify [111, 112, 100, 136, 175] followed immediately by initialCount x 178 (NO waiting for C149!)
-        // 175 = 飞机空投配置, 与真端 LaunchGameStage 末尾的 SendAirplaneItemProb 同一位置
-        assertEquals(listOf(111, 112, 100, 136, 175), startOps.take(5))
-        val controlPkts = startPackets.drop(5)
+        // Verify [111, 112, 100, 136, 175, 137] followed immediately by initialCount x 178 (NO waiting for C149!)
+        // 175 = 飞机空投配置, 137 = SetSlotFlag 局内右侧玩家列表名字由灰变白
+        assertEquals(listOf(111, 112, 100, 136, 175, 137), startOps.take(6))
+        val controlPkts = startPackets.drop(6)
         assertEquals(pen01Stage.initialCount, controlPkts.size)
         controlPkts.forEachIndexed { expectedId, pkt ->
             assertEquals(178, opcodeOf(pkt))

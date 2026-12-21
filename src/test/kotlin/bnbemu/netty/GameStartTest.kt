@@ -5,6 +5,7 @@ import bnbemu.handler.room.StartGameReq
 import bnbemu.packet.battle.GAME_START_SLOT_ENTRIES
 import bnbemu.packet.battle.GameStart
 import bnbemu.packet.battle.GameStartPeer
+import bnbemu.packet.battle.SetSlotFlag
 import bnbemu.packet.battle.UDP_PEER_ENDPOINTS
 import bnbemu.packet.battle.UdpEndpoint
 import bnbemu.server.Room
@@ -200,6 +201,29 @@ class GameStartTest {
         val expectedFlags = (0 until GAME_START_SLOT_ENTRIES).map { if (it in active) 1 else 0 }
         assertEquals(expectedFlags, flags, "op136 的佔用位必須與 op112 的參戰名單同源")
         assertEquals(headerBytes + active.size * 19 + (GAME_START_SLOT_ENTRIES - active.size), body.size)
+
+        // 緊跟 op 175 DynamicItemTable 之後，必須為每個參戰槽各發一包 op 137 SetSlotFlag
+        val pkt175 = ch.readOutbound<PKT>() ?: error("缺少 op 175 DynamicItemTable")
+        assertEquals(175, OpcodeManager.getSendOp(pkt175::class.java))
+        val emittedSlots = mutableListOf<Int>()
+        while (true) {
+            val pkt = ch.readOutbound<PKT>() ?: break
+            assertEquals(137, OpcodeManager.getSendOp(pkt::class.java), "op175 後應緊跟 op137 SetSlotFlag")
+            val slotBody = encodeBody(pkt)
+            assertEquals(1, slotBody.size, "SetSlotFlag 載荷應為 1 字節")
+            emittedSlots += Unpooled.wrappedBuffer(slotBody).Decode1
+        }
+        assertEquals(active, emittedSlots, "SetSlotFlag 必須覆蓋全部參戰槽")
         ch.finishAndReleaseAll()
+    }
+
+    @Test
+    fun testSetSlotFlagOpcodeAndEncoding() {
+        assertEquals(137, OpcodeManager.getSendOp(SetSlotFlag(0)::class.java), "SetSlotFlag 必須綁定 S→C op 137")
+        for (slot in 0..7) {
+            val body = encodeBody(SetSlotFlag(slot))
+            assertEquals(1, body.size)
+            assertEquals((slot xor 0x5A).toByte(), body[0])
+        }
     }
 }

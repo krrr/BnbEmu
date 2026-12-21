@@ -142,6 +142,7 @@ PracticeSetSlotAI: 103
 StartGameResult: 111
 GameStartMapInfo: 112
 GameStart: 136
+SetSlotFlag: 137
 DynamicItemTable: 175
 DropItemWithArc: 173
 # 局内 AI/角色事件回显 (S→C op 139): 对每个 C→S op 106 回一个, 载荷由 op 106 字段生成

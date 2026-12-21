@@ -15,6 +15,7 @@ import bnbemu.packet.battle.GameStartMapInfo
 import bnbemu.packet.battle.GameStartPeer
 import bnbemu.packet.battle.GameStartSlotConfig
 import bnbemu.packet.battle.RANDOM_CHARACTER_ID
+import bnbemu.packet.battle.SetSlotFlag
 import bnbemu.packet.battle.serverClockMs
 import bnbemu.packet.battle.UdpEndpoint
 import bnbemu.packet.battle.assignSpawnPositions
@@ -241,6 +242,12 @@ val StartGameReq = PKTHandler { c ->
         missionPercent = mapTemplate?.header?.missionType ?: 0,
         entries = AirplaneItemTable.airplaneDrops,
     )
+
+    // S→C op 137 局内槽位就绪标志：将右侧玩家列表中所有参战槽位的名字由灰变白，
+    // 同时停止客户端对本机槽位的每秒 UDP 探测 (CA.exe 0x005480C1 / 0x005686C5)
+    activeSlots.forEach { slotIdx ->
+        startPackets += SetSlotFlag(slotIdx)
+    }
 
     if (room.uniqueClients.any()) {
         room.BC(*startPackets.toTypedArray())

@@ -138,7 +138,7 @@ if __name__ == "__main__":
     replay(
         "practice",
         load_bin("tools/replay_practice_cs.bin"),
-        {87, 83, 4, 113, 100, 108, 106, 114, 104, 105, 103, 198, 423, 111, 112, 136, 175},
+        {87, 83, 4, 113, 100, 108, 106, 114, 104, 105, 103, 198, 423, 111, 112, 136, 175, 137},
         extra_check=verify_practice_invariants,
     )
 
