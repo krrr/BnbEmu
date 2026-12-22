@@ -2565,4 +2565,135 @@ class BattleSimulationTest {
         assertEquals(listOf(3001, 3002, 3000), explodedIds)
         assertNull(sim.findBombById(3000))
     }
+
+    @Test
+    fun `dismount animation lock prevents touching trapped enemy during mutual blast until 1500ms finishes`() {
+        val sim = BattleSimulation(
+            width = 5,
+            height = 5,
+            config = SimConfig(
+                flameWindowMs = 570L,
+                bubbleTouchLockMs = 480L,
+                dismountInvulnMs = 1_500L,
+                dismountLockMs = 1_500L,
+                gameOverDelayMs = 0L,
+                enableAutoOutcome = false,
+            ),
+        )
+        val turtleType = BattleAttrCatalog.findItemType("Item/ItemTurtle0")
+        sim.reset(
+            initialTiles = openGrid(5, 5),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 80, spawnPosY = 119),
+                SimSlotSpec(slotId = 1, teamId = 1, spawnPosX = 80, spawnPosY = 119),
+            ),
+            startNowMs = 1_000L,
+        )
+        sim.setRiding(0, riding = true, vehicleItemType = turtleType)
+
+        val metrics = SimMetricsSink()
+        // 同格自爆：slot 0 受击下马（1500ms 下马硬直），slot 1 同时进泡（480ms 碰触保护）
+        sim.explodeAt(centerRow = 2, centerCol = 2, power = 1, nowMs = 1_000L, ownerSlotId = 0, applyChain = false)
+        sim.step(30L, metrics) // t = 1030
+        assertFalse(sim.slots[0].isRiding, "骑乘方受击应触发下马")
+        assertTrue(sim.isRideAnimLocked(0), "下马后应处于 1500ms 动画硬直期")
+        assertTrue(sim.slots[1].isAlive && sim.slots[1].isTrapped, "敌方应被水泡困住")
+
+        // 推进 49 帧（共 1470ms，已远超 480ms bubbleTouchLockMs，但仍处于 1500ms 下马动画内）
+        repeat(49) {
+            sim.step(30L, metrics)
+            assertTrue(
+                sim.slots[1].isAlive && sim.slots[1].isTrapped,
+                "下马动画未结束（nowMs=${sim.nowMs}）时，handleTrappedActor 不得直接补刀杀死敌人",
+            )
+        }
+        assertEquals(0, metrics.kills[0])
+
+        // 再推进 1 帧（满 1500ms）：下马硬直结束，若仍重叠则正常触发补刀
+        sim.step(30L, metrics) // t = 2530
+        assertFalse(sim.isRideAnimLocked(0))
+        assertFalse(sim.slots[1].isAlive, "下马动画结束后重叠应正常补刀")
+        assertEquals(1, metrics.kills[0])
+    }
+
+    @Test
+    fun `release animation lock and airborne spring jump prevent touching trapped bubble`() {
+        // 1) 脱困 26 Release 动画硬直期间（480ms）不得补刀已过碰触保护锁的受困敌人
+        val releaseSim = BattleSimulation(
+            width = 5,
+            height = 5,
+            config = SimConfig(
+                bubbleTouchLockMs = 480L,
+                releaseAnimLockMs = 480L,
+                enableAutoOutcome = false,
+            ),
+        )
+        val needleType = BattleAttrCatalog.findItemType("Item/ItemNiddle")
+        releaseSim.reset(
+            initialTiles = openGrid(5, 5),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 80, spawnPosY = 119),
+                SimSlotSpec(slotId = 1, teamId = 1, spawnPosX = 80, spawnPosY = 119),
+            ),
+            startNowMs = 1_000L,
+        )
+        releaseSim.applyItemToSlot(0, needleType)
+        assertTrue(releaseSim.trapActor(0, x = 80, y = 119, attackerSlotId = 1))
+        assertTrue(releaseSim.trapActor(1, x = 80, y = 119, attackerSlotId = 0))
+
+        // 先推进 480ms，使 slot 1 超过水泡碰触保护锁（此时 slot 0 仍受困）
+        repeat(16) { releaseSim.step(30L) }
+        assertTrue(releaseSim.slots[1].isAlive && releaseSim.slots[1].isTrapped)
+
+        // slot 0 扎针脱困进入 480ms Release 硬直
+        assertTrue(releaseSim.tryUseNeedle(0))
+        assertTrue(releaseSim.isReleaseAnimLocked(0))
+
+        // 硬直期间（450ms）不得补刀重叠的受困敌人
+        repeat(15) {
+            releaseSim.step(30L)
+            assertTrue(
+                releaseSim.slots[1].isAlive && releaseSim.slots[1].isTrapped,
+                "脱困动画硬直期间（nowMs=${releaseSim.nowMs}）不得补刀受困敌人",
+            )
+        }
+        // 满 480ms 脱困动画结束，允许补刀
+        releaseSim.step(30L)
+        assertFalse(releaseSim.isReleaseAnimLocked(0))
+        assertFalse(releaseSim.slots[1].isAlive, "脱困动画结束后应正常补刀")
+
+        // 2) 弹簧鞋滞空期间不得被 handleTrappedActor 判定为碰触补刀
+        val springSim = BattleSimulation(
+            width = 5,
+            height = 5,
+            config = SimConfig(bubbleTouchLockMs = 480L, enableAutoOutcome = false),
+        )
+        val springType = BattleAttrCatalog.findItemType("Spring")
+        val tiles = openGrid(5, 5)
+        tiles[2 * 5 + 2] = InitialCellTile(TileKind.BOX, durability = 1)
+        springSim.reset(
+            initialTiles = tiles,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 40, spawnPosY = 119),
+                SimSlotSpec(slotId = 1, teamId = 1, spawnPosX = 40, spawnPosY = 119),
+            ),
+            startNowMs = 1_000L,
+        )
+        springSim.applyItemToSlot(0, springType)
+        assertTrue(springSim.trapActor(1, x = 40, y = 119, attackerSlotId = 0))
+        // 在 slot 1 尚处于 480ms 碰触锁内时，slot 0 起跳（滞空 400ms+，起跳点坐标仍与 slot 1 重叠）
+        repeat(14) { springSim.step(30L) } // 已过 420ms
+        assertTrue(springSim.tryUseSpring(0, BotMoveDirection.RIGHT) > 0)
+        assertTrue(springSim.isSpringJumping(0))
+
+        // 推进 3 帧（+90ms -> slot 1 受困已达 510ms > 480ms，且 slot 0 仍在滞空）
+        repeat(3) {
+            springSim.step(30L)
+            assertTrue(springSim.isSpringJumping(0), "slot 0 应仍在弹簧鞋滞空期")
+            assertTrue(
+                springSim.slots[1].isAlive && springSim.slots[1].isTrapped,
+                "弹簧鞋滞空期间（nowMs=${springSim.nowMs}）不得补刀起跳点重叠的受困敌人",
+            )
+        }
+    }
 }

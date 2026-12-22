@@ -1129,7 +1129,23 @@ class BattleSimulation(
         }
     }
 
+    /**
+     * 判断角色当前是否具备触碰受困水泡（救援队友 / 补刀敌人）的资格。
+     *
+     * 对齐 CA.exe `CGameStage_CheckBomberBubbleAndTouch` (`0x54E4EC`) -> `CGOBomber_CanUseActiveItem` (`0x46013B`)：
+     * 处于上下马动画硬直（`m_nShipRideCount != 0`）、脱困 `26 Release` 硬直（`action == 26`）
+     * 或弹簧鞋滞空期（`action in 31..34`）的角色均不可触发水泡碰触判定。
+     */
+    private fun canTouchTrappedBubble(slot: SimSlotState): Boolean =
+        slot.hasSeat &&
+            slot.isAlive &&
+            !slot.isTrapped &&
+            !slot.isRideAnimLocked(nowMs) &&
+            !slot.isReleaseAnimLocked(nowMs) &&
+            !slot.hasPendingSpringLanding()
+
     private fun handleTouchTrappedTargets(actor: SimSlotState, sink: BattleEventSink?) {
+        if (!canTouchTrappedBubble(actor)) return
         for (target in slots) {
             if (target.slotId == actor.slotId || !target.hasSeat || !target.isAlive || !target.isTrapped) continue
             if (target.posX == 0 && target.posY == 0) continue
@@ -1149,7 +1165,7 @@ class BattleSimulation(
     private fun handleTrappedActor(actor: SimSlotState, sink: BattleEventSink?) {
         if (!actor.isBubbleTouchLocked(nowMs, config.bubbleTouchLockMs)) {
             for (other in slots) {
-                if (other.slotId == actor.slotId || !other.hasSeat || !other.isAlive || other.isTrapped) continue
+                if (other.slotId == actor.slotId || !canTouchTrappedBubble(other)) continue
                 if (other.posX == 0 && other.posY == 0) continue
                 if (abs(other.posX - actor.posX) <= SimConfig.TOUCH_RADIUS_PX &&
                     abs(other.posY - actor.posY) <= SimConfig.TOUCH_RADIUS_PX
