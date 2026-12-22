@@ -50,7 +50,10 @@ enum class CharacterType(val value: Int) {
     // 超级露西
     SuperLucy(28),
     // 超级洋葱妹妹
-    SuperErini(29)
+    SuperErini(29),
+    // 隐藏角色：海盗船长 / 圣诞老人
+    Lodumani(30),
+    Santa(31)
 }
 
 /**

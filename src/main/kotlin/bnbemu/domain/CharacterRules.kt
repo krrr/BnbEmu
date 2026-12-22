@@ -21,17 +21,16 @@ object CharacterRules {
             requestedBomber
         }
 
+    private val characterTypeById: Map<Int, CharacterType> =
+        CharacterType.entries.associateBy { it.value }
+
     /**
      * 角色 (bomber id) → 模型名（供 op 60 cat=3 表情/动作定义同步用）。
+     * 默认取 [CharacterType.name]，仅对复用基础形态模型名的角色做特判。
      */
     fun bomberModelName(bomber: Int): String = when (bomber) {
-        1 -> "Diz"
-        2 -> "Moss"
-        3 -> "Melvin"
-        4, 10 -> "Marid"
-        5 -> "Boz"
-        6 -> "Ike"
-        7 -> "Plunk"
-        else -> "Dao"
+        CharacterType.PoshEvie.value -> CharacterType.Marid.name
+        CharacterType.SuperUni1.value -> CharacterType.SuperUni.name
+        else -> characterTypeById[bomber]?.name ?: CharacterType.Dao.name
     }
 }
