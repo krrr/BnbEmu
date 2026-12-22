@@ -8,8 +8,7 @@ import java.io.ByteArrayOutputStream
 
 // server = CChannelCache::MakeStatePacket
 fun ChannelsState() = PKT {
-    // EN op13 = 各頻道開關/狀態 (login.pcap sq=49, 38B; StringTableRevisionReq / EnterChannelReq 回整套推送,
-    // 客戶端另在頻道列表界面以 op 15 ChannelsStateReq 輪詢刷新)
+    // EN op13 = 各頻道開關/狀態 (login.pcap sq=49, 38B; 連線建立時隨整套狀態推送)
     // 條目與 op11 的 EN_CHANNELS 一一對應 (state/enabled 欄位定義在 ChannelEntry),
     // 重編碼與抓包逐位元組一致 (replay_test login 用例斷言 op 13); 結構:
     //   整包 = Encode4(塊長) + SSD 資料塊 (op13 無 Encode1Bool 開頭)

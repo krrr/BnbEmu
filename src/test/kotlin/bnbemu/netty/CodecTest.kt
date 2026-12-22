@@ -246,7 +246,7 @@ class CodecTest {
     @Test
     fun `OpcodeManager getRecvOpName handles valid and out-of-range opcodes`() {
         OpcodeManager.init()
-        assertEquals("ChannelsStateReq", OpcodeManager.getRecvOpName(15))
+        assertEquals("PingReq", OpcodeManager.getRecvOpName(15))
         assertNull(OpcodeManager.getRecvOpName(-1))
         assertNull(OpcodeManager.getRecvOpName(handlerArray.size))
         assertNull(OpcodeManager.getRecvOpName(65535))

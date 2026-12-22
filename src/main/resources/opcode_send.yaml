@@ -13,6 +13,7 @@ ResConnectToSvr: 7
 ChannelsInfo: 10
 ChannelsExtraInfo: 11
 ChannelsState: 13
+PingPong: 19
 ChannelsGameState: 14
 EnterLobbyStage: 15
 EnterShopStage: 17

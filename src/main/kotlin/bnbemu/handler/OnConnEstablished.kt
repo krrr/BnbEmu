@@ -48,7 +48,7 @@ val OnConnEstablished = PKTHandler { c ->
         val flag0 = if (readableBytes() >= 1) Decode1 else 0
         val flag1 = if (readableBytes() >= 1) Decode1 else 0
 
-        // 双频道 Hash (0x84E960B7 -> 0x12233322, 与 op 15 ChannelsStateReq 携带的双 hash 一致)
+        // 双频道 Hash (0x84E960B7 -> 0x12233322, 与 op 15 PingReq 携带的双常量一致)
         val channelHash1 = if (readableBytes() >= 4) Decode4 else 0
         val channelHash2 = if (readableBytes() >= 4) Decode4 else 0
 

@@ -6,7 +6,7 @@ ReqConnectToSvr: 6
 OnConnEstablished: 7
 CrashInfo: 8
 EnterChannelStageReq: 9
-ChannelsStateReq: 15
+PingReq: 15
 Unk_25: 25
 AdminNotifyMsg: 26
 SystemCmd: 27
