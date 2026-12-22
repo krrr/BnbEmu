@@ -6,7 +6,9 @@ import bnbemu.netty.Decode1
 import bnbemu.netty.DecodeTokenStr
 import bnbemu.netty.PKTHandler
 import bnbemu.packet.ChatMessage
+import bnbemu.packet.ClientStage
 import bnbemu.packet.TeamChatMessage
+import bnbemu.server.Channel
 import bnbemu.server.ChatDebugCommands
 import bnbemu.server.Room
 import bnbemu.server.color
@@ -52,6 +54,7 @@ val ChatMsgReq = PKTHandler { c ->
 /**
  * 将 C→S op 18 收到的聊天消息广播回客户端显示：
  * - 在房间/对局内：广播给房间内成员（team 模式仅发给同 color 队友）
+ * - 在广场内：仅广播给当前广场内在线玩家（不混入仍未断开的旧大厅连接）
  * - 在大厅/房间外：广播给当前大厅活跃连接（并包含发送者自身）
  */
 private fun broadcastChat(c: ClientSocket, chatType: Int, text: String) {
@@ -60,14 +63,15 @@ private fun broadcastChat(c: ClientSocket, chatType: Int, text: String) {
     val senderName = c.player?.charName?.takeIf { it.isNotBlank() } ?: "Player"
     val room = Room.current
     val inRoom = room != null && room.uniqueClients.any { it === c }
+    val inSquare = !inRoom && (c.stage == ClientStage.Square.value || Channel.current.square.findByClient(c) != null)
 
     val (pkt, targets) = if (chatType == 1) {
         TeamChatMessage(senderName, text) to if (inRoom) teamRecipients(room, c) else listOf(c)
     } else {
-        ChatMessage(senderName, text) to if (inRoom) {
-            room.uniqueClients.toList()
-        } else {
-            (ClientSocket.lobbyClients() + c).distinct()
+        ChatMessage(senderName, text) to when {
+            inRoom -> room.uniqueClients.toList()
+            inSquare -> (Channel.current.square.players.mapNotNull { it.client } + c).distinct()
+            else -> (ClientSocket.lobbyClients() + c).distinct()
         }
     }
 

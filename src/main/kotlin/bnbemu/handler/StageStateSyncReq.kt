@@ -35,12 +35,22 @@ val StageStateSyncReq = PKTHandler { c ->
         0 -> {
             // 请求离开当前舞台（商城 ExitShop）: 按进商城前的舞台决定去向。
             // 房间舞台(12/16/17/18) → ChangeStage(房间), 客户端发 op 80 并 SetStage 回房;
-            // 其他(默认大厅 11)       → ChangeStage(11), 客户端自动补发 op 78 回大厅。
-            val target = if (isRoomStage(c.shopReturnStage)) c.shopReturnStage else ClientStage.Lobby.value
+            // 广场舞台(20)          → ChangeStage(20), 客户端 SetStage(20) + 自动补发 op 366 回广场;
+            // 其他(默认大厅 11)     → ChangeStage(11), 客户端自动补发 op 78 回大厅。
+            val target = when {
+                isRoomStage(c.shopReturnStage) -> c.shopReturnStage
+                c.shopReturnStage == ClientStage.Square.value -> ClientStage.Square.value
+                else -> ClientStage.Lobby.value
+            }
             c.stage = target
+            val label = when (target) {
+                ClientStage.Lobby.value -> "大厅"
+                ClientStage.Square.value -> "广场"
+                else -> "房间"
+            }
             Logger.info(
                 "StageStateSyncReq -> stageState=0 (退出商城舞台), 来源=${c.shopReturnStage}, " +
-                    "回 ChangeStage($target) [${if (target == ClientStage.Lobby.value) "大厅" else "房间"}]"
+                    "回 ChangeStage($target) [$label]"
             )
             c send ChangeStage(target)
         }

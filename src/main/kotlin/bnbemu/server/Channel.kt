@@ -149,6 +149,12 @@ class Channel(
     val maxCount: Int = EN_CHANNELS.first().maxCount,
     val presetRooms: List<PresetBotRoom> = DEFAULT_PRESET_BOT_ROOMS,
 ) {
+    /** 当前频道是否为广场大地图频道（Town=0x78 / SquareCompat=0x50）。 */
+    val isSquare: Boolean
+        get() = channelId == CHANNEL_ID_TOWN || channelId == CHANNEL_ID_SQUARE_COMPAT
+
+    /** 当前频道的广场大地图运行时状态。 */
+    val square: SquareWorld = SquareWorld()
     // ========================================================================
     // 在线用户列表（单机版最多 1 名真人玩家，SessionEntry / SessionList 唯一事实来源）
     // ========================================================================
@@ -359,13 +365,17 @@ class Channel(
     /** 构建 S→C op 87 [RoomList] 封包。 */
     fun roomListPacket(compress: Boolean = true): PKT = RoomList(roomEntries(), compress = compress)
 
-    /** 清理频道内全部运行时状态（销毁活跃房间并清空在线用户）。 */
+    /** 清理频道内全部运行时状态（销毁活跃房间、清空广场并清空在线用户）。 */
     fun clear() {
         leaveRoom()
+        square.clear()
         clearUsers()
     }
 
     companion object {
+        /** 广场大地图频道 mapNo：Town (0x78 = 120) / SquareCompat (0x50 = 80)。 */
+        const val CHANNEL_ID_TOWN = 0x78
+        const val CHANNEL_ID_SQUARE_COMPAT = 0x50
         /**
          * 频道固定预置的 4 个 Bot PvP 房间（按 1v1 / 2v2 / 3v3 / 4v4 排列）。
          *

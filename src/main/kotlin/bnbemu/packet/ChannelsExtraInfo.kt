@@ -49,16 +49,17 @@ fun ChannelsExtraInfo() = PKT {
 internal const val CHANNEL_GRADE_NORMAL = 0
 internal const val CHANNEL_GRADE_NOVICE = 1
 internal const val CHANNEL_GRADE_LADDER = 50
+internal const val CHANNEL_GRADE_SQUARE = 120
 
-// 抓包頻道 (login.pcap sq=46, 5 頻道) — op11 除 Town / SquareCompat 的分級位元組 (1→0)
-// 與各頻道 maxWinRate (原抓包 0/1 → 統一放寬為 100) 外, 其餘欄位與原塊一致
-// Town / SquareCompat 為特殊大地圖頻道 (mapNo=0x78/0x50)
+// 抓包頻道 (login.pcap sq=46, 5 頻道) — op11 中 Town / SquareCompat 的分級設為 120 (CHANNEL_GRADE_SQUARE)，
+// 使客戶端 sub_67CB71() (sub_67C99E()==120) 命中，在廣場頂部導航欄正確顯示 GlobalUI/BtLobby (6004) 而非 Town 按鈕；
+// 且 120 不命中 sub_629FDB 的推薦掃描 (1/2/70/84/0)，不會破壞選服頁籤記憶。
 // op13 ChannelsState 的條目與本表一一對應 (state/enabled 欄位), 改頻道清單兩包同步生效
 internal val EN_CHANNELS = listOf(
     ChannelEntry("Normal", maxCount = 150, state = 35),
     ChannelEntry("Ranked", maxCount = 150, channelGrade = CHANNEL_GRADE_LADDER, maxLadderGrade = 0x0A, state = 7),
-    ChannelEntry("Town", maxCount = 200, mapNo = 0x78),
-    ChannelEntry("SquareCompat", maxCount = 200, mapNo = 0x50),
+    ChannelEntry("Town", maxCount = 200, channelGrade = CHANNEL_GRADE_SQUARE, mapNo = 0x78),
+    ChannelEntry("SquareCompat", maxCount = 200, channelGrade = CHANNEL_GRADE_SQUARE, mapNo = 0x50),
 )
 
 // 頻道條目 — 欄位由 op11 211B 塊與 CA.exe sub_6B8981 / sub_4DCBB1 逐位元組解出, 每條目 = 4 + 名長 + 27B:

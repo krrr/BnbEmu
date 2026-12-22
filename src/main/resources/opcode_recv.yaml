@@ -131,3 +131,15 @@ ChargeNxReq: 277
 BuyItemReq: 267
 ShopInvenSyncReq: 294
 ShopConnStateReq: 316
+
+# ----- square (广场大地图) -----
+SquareExitToChannelReq: 14
+SquareEnterReq: 364
+SquareReadyReq: 365
+SquareStageInitReq: 366
+SquareMoveReq: 370
+SquareActionReq: 371
+SquareEmotionReq: 372
+SquareConnectReq: 386
+SquareReturnToLobbyReq: 387
+SquareLeaveReq: 389

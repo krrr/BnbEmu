@@ -156,3 +156,14 @@ RoomName: 113
 CashBalance: 201
 EnterShopResult: 259
 BuyItemResult: 202
+
+# ----- square (广场大地图, CSquareStage::OnPacket 0x00642621) -----
+SquareMapInit: 352
+SquarePlayersInit: 353
+SquarePlayerEnter: 355
+SquarePlayerLeave: 356
+SquareMoveSync: 357
+SquarePlayerState: 358
+SquareEmotion: 359
+SquareChangeEquip: 360
+SquareConnectRes: 395

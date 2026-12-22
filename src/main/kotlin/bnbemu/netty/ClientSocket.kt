@@ -64,6 +64,7 @@ class ClientSocket : SimpleChannelInboundHandler<ByteBuf>() {
     override fun channelInactive(ctx: ChannelHandlerContext) {
         activeSockets -= this
         Room.leaveIfMember(this)
+        GameChannel.current.square.leave(this)
         GameChannel.current.leaveUser(this)
         super.channelInactive(ctx)
     }

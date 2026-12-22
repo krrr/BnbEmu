@@ -67,16 +67,21 @@ val OnConnEstablished = PKTHandler { c ->
         // 批次後還有自動空包 81 (⚠️ 非進房, 見 JoinSessionReq.kt 註釋) 與 274/281/276;
         // 大廳期 S 週期推送 [413 UserInventoryInfo, 198, 200, 274 UserItemUpdate×2, 212 FxConfig, 210, 87, 65, 204, 66, 14, 20, 261 ShopVersion, 247, 423]
         // 及 S→C 81 名冊/72 交替
+        val targetStage = if (Channel.current.isSquare) {
+            ClientStage.Square.value
+        } else {
+            ClientStage.Lobby.value
+        }
         c.send(
             PermissionInfo(),
             ChannelsState(),
             ChannelsGameState(),
-            ChangeStage(),
+            ChangeStage(targetStage),
             UserDynamicInfoValue(0, c.lucci),
             Channel.current.roomListPacket(),
             WelcomeNotice(),
         )
-        // 这条 ChangeStage() 默认把客户端切进大厅 (stage 11); 记录为「进商城前的来源舞台」基准
-        c.stage = ClientStage.Lobby.value
+        // 普通频道进入大厅 (stage 11)，Town/SquareCompat 频道进入广场大地图 (stage 20)；记录为进商城前的来源舞台基准
+        c.stage = targetStage
     }
 }

@@ -10,6 +10,7 @@ import bnbemu.netty.Decode1
 import bnbemu.netty.Decode2
 import bnbemu.netty.Decode4
 import bnbemu.netty.PKTHandler
+import bnbemu.packet.SquareChangeEquip
 import bnbemu.packet.room.SetPlayer
 import bnbemu.server.Room
 import bnbemu.service.PlayerService
@@ -203,6 +204,17 @@ val ChangeEquipReq = PKTHandler { c ->
         if (room != null && roomSlotIdx != -1) {
             room.BC(SetPlayer(roomSlotIdx, room.slots[roomSlotIdx], player, withEnterEffect = false))
             Logger.debug("[ChangeEquipReq] 房间槽位 $roomSlotIdx 外观已通过 SetPlayer (op 100, flag16=0) 广播刷新")
+        }
+        // 广场阶段外观刷新：通过 S→C op 360 SquareChangeEquip (CSquareStage::sub_63C6FD) 广播
+        if (c.stage == bnbemu.packet.ClientStage.Square.value) {
+            val sqPlayer = bnbemu.server.Channel.current.square.findByClient(c)
+                ?: bnbemu.server.Channel.current.square.findByUserId(player.userId)
+            if (sqPlayer != null) {
+                bnbemu.server.Channel.current.square.broadcast(
+                    SquareChangeEquip(sqPlayer.slot, player)
+                )
+                Logger.debug("[ChangeEquipReq] 广场槽位 ${sqPlayer.slot} 外观已通过 SquareChangeEquip (op 360) 广播刷新")
+            }
         }
     }
 }
