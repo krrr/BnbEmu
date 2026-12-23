@@ -20,128 +20,102 @@ public static class ServerBuild
 {
     private static readonly TimeSpan BuildTimeout = TimeSpan.FromMinutes(10);
 
+    /// <summary>一次构建判定的内部结论：是否要编、原因、是否必须全量清理、是否需要重算 classpath。</summary>
+    private readonly record struct BuildDecision(bool Needed, string Reason, bool Clean, bool ResolveClasspath);
+
     // ── 判定 ────────────────────────────────────────────────────────────
 
     /// <summary>编译产物是否可以直接用；不能则给出人能看懂的原因。</summary>
     public static bool NeedsBuild(JdkInfo jdk, out string reason)
     {
-        // 便宜的检查放前面：常见路径（产物齐全）要走完全部检查才能跳过编译，
-        // 所以顺序按「一次文件系统调用」到「git 状态扫描」排列。
-        if (!File.Exists(AppPaths.ServerClasspathFile))
-        {
-            reason = "no classpath snapshot";
-            return true;
-        }
+        var decision = EvaluateBuild(jdk);
+        reason = decision.Reason;
+        return decision.Needed;
+    }
 
+    private static BuildDecision EvaluateBuild(JdkInfo jdk)
+    {
+        // 便宜的检查放前面：产物缺失、无凭证、pom/仓库/JDK 变动或 class 数量对不上时，
+        // 必须全量清理（同时删 target\classes 与 target\kotlin-ic），避免增量缓存与输出目录失步。
         if (!Directory.Exists(AppPaths.ServerClassesDir))
-        {
-            reason = "compiled classes are missing";
-            return true;
-        }
+            return new BuildDecision(true, "compiled classes are missing", Clean: true, ResolveClasspath: true);
 
         if (!File.Exists(AppPaths.ServerMainClassFile))
-        {
-            reason = "main class was not compiled";
-            return true;
-        }
+            return new BuildDecision(true, "main class was not compiled", Clean: true, ResolveClasspath: true);
 
         var stamp = ReadStamp();
         if (stamp is null)
-        {
-            reason = "no build record";
-            return true;
-        }
+            return new BuildDecision(true, "no build record", Clean: true, ResolveClasspath: true);
 
         if (!string.Equals(stamp.PomHash, HashFile(AppPaths.PomFile), StringComparison.OrdinalIgnoreCase))
-        {
-            reason = "pom.xml changed";
-            return true;
-        }
+            return new BuildDecision(true, "pom.xml changed", Clean: true, ResolveClasspath: true);
 
         // 用户 .m2 与 runtime\m2repo 之间切换后，server-cp.txt 里每一条依赖路径都换成了另一份仓库的 jar，
         // 旧快照要么指向过期版本、要么指向已经不存在的文件，必须重编。
         if (!string.Equals(stamp.MavenRepo, AppPaths.MavenRepoDir, StringComparison.OrdinalIgnoreCase))
         {
-            reason = stamp.MavenRepo is null
+            var reason = stamp.MavenRepo is null
                 ? "maven repo was not recorded"
                 : "maven repo changed";
-            return true;
+            return new BuildDecision(true, reason, Clean: true, ResolveClasspath: true);
         }
 
         if (!string.Equals(stamp.JdkVersion, jdk.Version, StringComparison.OrdinalIgnoreCase))
-        {
-            reason = $"JDK changed ({stamp.JdkVersion} -> {jdk.Version})";
-            return true;
-        }
+            return new BuildDecision(true, $"JDK changed ({stamp.JdkVersion} -> {jdk.Version})", Clean: true, ResolveClasspath: true);
 
         var classCount = CountClasses();
         if (classCount != stamp.ClassCount)
-        {
-            reason = $"compiled output incomplete ({classCount}/{stamp.ClassCount} classes)";
-            return true;
-        }
+            return new BuildDecision(true, $"compiled output incomplete ({classCount}/{stamp.ClassCount} classes)", Clean: true, ResolveClasspath: true);
 
         var head = GitSource.TryReadHead();
         if (head is null)
-        {
-            reason = "git HEAD is unreadable";
-            return true;
-        }
+            return new BuildDecision(true, "git HEAD is unreadable", Clean: true, ResolveClasspath: true);
+
+        // 到这里为止，产物、凭证、pom、仓库、JDK 都一致，后续仅因源码或 classpath 快照触发的构建可走增量。
+        var needClasspath = !File.Exists(AppPaths.ServerClasspathFile) || FirstMissingDependency() is not null;
 
         if (!string.Equals(stamp.Sha, head.Sha, StringComparison.OrdinalIgnoreCase))
-        {
-            reason = $"source updated ({Short(stamp.Sha)} -> {head.ShortSha})";
-            return true;
-        }
+            return new BuildDecision(true, $"source updated ({Short(stamp.Sha)} -> {head.ShortSha})", Clean: false, ResolveClasspath: needClasspath);
 
         var work = GitSource.ReadWorkTree();
         if (!string.Equals(stamp.WorkTreeHash, work.Fingerprint, StringComparison.OrdinalIgnoreCase))
-        {
-            reason = work.Dirty ? "local source modifications" : "working tree changed";
-            return true;
-        }
+            return new BuildDecision(true, work.Dirty ? "local source modifications" : "working tree changed", Clean: false, ResolveClasspath: needClasspath);
+
+        if (!File.Exists(AppPaths.ServerClasspathFile))
+            return new BuildDecision(true, "no classpath snapshot", Clean: false, ResolveClasspath: true);
 
         var missing = FirstMissingDependency();
         if (missing is not null)
-        {
-            reason = "dependency missing: " + Path.GetFileName(missing);
-            return true;
-        }
+            return new BuildDecision(true, "dependency missing: " + Path.GetFileName(missing), Clean: false, ResolveClasspath: true);
 
-        reason = $"sources unchanged ({head.ShortSha}, {(work.Dirty ? "local edits built" : "clean")})";
-        return false;
+        return new BuildDecision(false, $"sources unchanged ({head.ShortSha}, {(work.Dirty ? "local edits built" : "clean")})", Clean: false, ResolveClasspath: false);
     }
 
-    /// <summary>判定 + 按需编译。force 用于界面上的「重新编译」。</summary>
+    /// <summary>判定 + 按需编译。force 用于界面上的「重新编译」（全量清理后重编）。</summary>
     public static async Task<BuildOutcome> EnsureAsync(JdkInfo jdk, MavenInfo maven, Action<string> log,
         bool force, CancellationToken ct)
     {
-        string reason;
         if (force)
         {
-            reason = "rebuild requested";
-        }
-        else
-        {
-            var check = await Task.Run(() =>
-            {
-                var needed = NeedsBuild(jdk, out var r);
-                return (needed, r);
-            }, ct);
-            if (!check.needed) return new BuildOutcome(false, check.r, TimeSpan.Zero);
-            reason = check.r;
+            return await BuildAsync(jdk, maven, "rebuild requested", log, ct, clean: true, resolveClasspath: true);
         }
 
-        return await BuildAsync(jdk, maven, reason, log, ct);
+        var decision = await Task.Run(() => EvaluateBuild(jdk), ct);
+        if (!decision.Needed) return new BuildOutcome(false, decision.Reason, TimeSpan.Zero);
+
+        return await BuildAsync(jdk, maven, decision.Reason, log, ct, decision.Clean, decision.ResolveClasspath);
     }
 
     // ── 编译 ────────────────────────────────────────────────────────────
 
     public static async Task<BuildOutcome> BuildAsync(JdkInfo jdk, MavenInfo maven, string reason,
-        Action<string> log, CancellationToken ct)
+        Action<string> log, CancellationToken ct, bool clean = true, bool resolveClasspath = true)
     {
         var sw = Stopwatch.StartNew();
-        await Task.Run(() => ResetArtifacts(log), ct);
+        await Task.Run(() => ResetArtifacts(clean, log), ct);
+        log(clean
+            ? "Build mode: full clean compile"
+            : "Build mode: incremental compile (keeping target\\classes and target\\kotlin-ic)");
         log(AppPaths.UseUserMavenRepo
             ? $"Maven repo: {AppPaths.MavenRepoDir} (user .m2 detected)"
             : $"Maven repo: {AppPaths.MavenRepoDir} (no .m2, using bundled)");
@@ -151,9 +125,24 @@ public static class ServerBuild
 
         await RunMavenAsync(jdk, maven, "compile", log, "compile", ct);
 
-        var classpathGoals = "dependency:build-classpath -DincludeScope=runtime" +
-                             " -Dmdep.outputFile=\"" + AppPaths.ServerClasspathFile + "\"";
-        await RunMavenAsync(jdk, maven, classpathGoals, log, "resolve dependencies", ct);
+        // 兜底保护：若增量编译因缓存异常未产出主类，自动清空 target\classes 和 target\kotlin-ic 并重试全量编译
+        if (!clean && !File.Exists(AppPaths.ServerMainClassFile))
+        {
+            log($"Incremental compile finished without {AppPaths.ServerMainClass}; clearing target\\classes and target\\kotlin-ic for a full compile…");
+            await Task.Run(() => ResetArtifacts(clean: true, log), ct);
+            await RunMavenAsync(jdk, maven, "compile", log, "full compile", ct);
+        }
+
+        if (resolveClasspath)
+        {
+            var classpathGoals = "dependency:build-classpath -DincludeScope=runtime" +
+                                 " -Dmdep.outputFile=\"" + AppPaths.ServerClasspathFile + "\"";
+            await RunMavenAsync(jdk, maven, classpathGoals, log, "resolve dependencies", ct);
+        }
+        else
+        {
+            log("Skipping dependency resolution (pom.xml and Maven repo unchanged)");
+        }
 
         await Task.Run(() =>
         {
@@ -164,21 +153,27 @@ public static class ServerBuild
     }
 
     /// <summary>
-    /// 清空产物：先删凭证再删 class，顺序不能反。
-    /// 中途崩溃时留在磁盘上的组合必须是「没有凭证 + 不完整产物」（下次必然重编），
+    /// 准备构建产物：无论全量还是增量，都先删凭证。
+    /// 中途崩溃或取消时留在磁盘上的状态必须是「没有凭证」（下次必然退回全量清理重编），
     /// 而不是「有凭证 + 半成品」。
     ///
-    /// 为什么整个目录删掉而不做增量：Kotlin 的 maven 插件本来就不做增量
-    /// （日志里 compilerMode=NON_INCREMENTAL_COMPILER），每次全量重写；
-    /// 而 OpcodeManager 用 ClassGraph 扫描 bnbemu.handler / bnbemu.packet 自动注册，
-    /// 源文件被删/改名后残留的旧 class 会变成幽灵 handler，甚至直接抛 opcode 冲突。
-    /// 347 个文件的删除只要几十毫秒，换干净的产物完全值得。
+    /// 全量重建（clean = true）时必须**同时**删除 target\classes 与 target\kotlin-ic：
+    /// 开启 kotlin.compiler.incremental 后，增量状态保存在 target\kotlin-ic\compile，
+    /// 若只删 target\classes 而不删缓存，Kotlin 增量编译器会认为源码无变更而跳过编译，
+    /// 留下空壳 classes 目录并导致后续编译一直报 MainKt 缺失。
     /// </summary>
-    private static void ResetArtifacts(Action<string> log)
+    private static void ResetArtifacts(bool clean, Action<string> log)
     {
         FileOps.TryDeleteFile(AppPaths.BuildStampFile);
 
-        var dir = AppPaths.ServerClassesDir;
+        if (!clean) return;
+
+        DeleteBuildDirectory(AppPaths.ServerClassesDir, log);
+        DeleteBuildDirectory(AppPaths.ServerKotlinIcDir, log);
+    }
+
+    private static void DeleteBuildDirectory(string dir, Action<string> log)
+    {
         if (!Directory.Exists(dir)) return;
 
         log($"Clearing {dir}");

@@ -400,7 +400,7 @@
                             <Button Grid.Column="1" Content="Rebuild" Style="{StaticResource LinkButton}"
                                     Margin="10,0,0,0" VerticalAlignment="Center"
                                     Command="{Binding ForceRebuildCommand}"
-                                    ToolTip="Delete target\classes and compile the server again from scratch" />
+                                    ToolTip="Delete target\classes and target\kotlin-ic and compile the server again from scratch" />
                         </Grid>
                     </StackPanel>
 

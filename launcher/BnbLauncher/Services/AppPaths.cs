@@ -90,8 +90,11 @@ public static class AppPaths
     /// <summary>上次成功编译的记录；只有编译成功才会写，失败/中断一律没有。</summary>
     public static string BuildStampFile => Path.Combine(BuildDir, "build-stamp.json");
 
-    /// <summary>mvn 的编译输出目录（每次编译前整个删掉，避免残留 class）。</summary>
+    /// <summary>mvn 的编译输出目录（增量编译时保留，全量重建时与 target\kotlin-ic 一并清空）。</summary>
     public static string ServerClassesDir => Path.Combine(SourceDir, "target", "classes");
+
+    /// <summary>kotlin-maven-plugin 的增量编译缓存目录；全量重建时必须与 target\classes 同步清理。</summary>
+    public static string ServerKotlinIcDir => Path.Combine(SourceDir, "target", "kotlin-ic");
 
     public const string ServerMainClass = "bnbemu.MainKt";
 

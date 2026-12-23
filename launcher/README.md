@@ -38,7 +38,7 @@ Windows 桌面启动器（WPF / .NET 9 / C#）：用 git 拉取 BnbEmu 最新源
   `runtime/source` 执行一次 `mvn compile`，产物记进 `runtime/build/build-stamp.json`；
   平时启动直接用 `java -cp "target\classes;依赖 jar" bnbemu.MainKt`，不再每次都让 Kotlin 全量重编
   （老版本 `mvn compile exec:java` 每次要十几秒，而且服务跑在 Maven 的 JVM 里，堆上限被 MAVEN_OPTS 限制）。
-  编译前会清空 `target\classes`，避免源文件删除后残留 class 被 ClassGraph 扫成幽灵 handler。
+  仅源码变动时保留 `target\classes` 与 `target\kotlin-ic` 走 Kotlin 增量编译；点「Rebuild」或 `pom.xml`/JDK/仓库变化、产物不完整时同步清空两者做全量重编。
   服务进程仍用 Job Object 托管，启动器退出时不会留下孤儿 java 进程
 - **启动器自己会更新**：从 GitHub Release 读 `latest.json`，发现新版本在顶部提示；
   下载后校验 SHA-256，退出后由脚本把 exe 换掉（旧版本留作 `.prev` 可回退），`runtime` 目录完全不动
@@ -62,7 +62,8 @@ Windows 桌面启动器（WPF / .NET 9 / C#）：用 git 拉取 BnbEmu 最新源
     m2repo\                 # Maven 本地仓库（仅当 %USERPROFILE%\.m2 不存在时才用）
     build\                  # 服务端构建产物：server-cp.txt（依赖 classpath）、build-stamp.json（编译凭证，含仓库路径）
     source\                 # BnbEmu 源码（标准 git 仓库，含 .git）
-      target\classes\       # 编译输出；每次重编前整个清空
+      target\classes\       # 编译输出；增量编译时保留，全量重建时与 target\kotlin-ic 同步清空
+      target\kotlin-ic\     # Kotlin 增量编译缓存；全量重建时与 target\classes 同步清空
       resource\             # 客户端资源（git 子模块，按需初始化）
     client\                 # 客户端运行目录（启动器拼出来的）
       CA.exe + *.dll + *.fft + nm.bik
@@ -131,8 +132,8 @@ github.com 的 release 资产地址，启动器读清单时就地换成镜像地
 ### 发布
 
 ```powershell
-git tag launcher-v1.2.1
-git push origin launcher-v1.2.1
+git tag launcher-v1.2.2
+git push origin launcher-v1.2.2
 ```
 
 `.github/workflows/launcher-release.yml` 会：publish → 算 SHA-256 → 生成 `latest.json` →

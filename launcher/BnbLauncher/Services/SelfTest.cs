@@ -101,6 +101,7 @@ public static class SelfTest
         var runServer = args.Any(a => a.Equals("--server", StringComparison.OrdinalIgnoreCase));
         // 只跑构建、不启动服务：端口被别的实例占着时也能验证编译链路
         var runBuild = args.Any(a => a.Equals("--build", StringComparison.OrdinalIgnoreCase));
+        var forceBuild = args.Any(a => a.Equals("--force", StringComparison.OrdinalIgnoreCase));
         var logFile = Path.Combine(AppPaths.LogsDir, $"selftest-{DateTime.Now:yyyyMMdd-HHmmss}.log");
         var report = new StringBuilder();
         var exitCode = 0;
@@ -268,7 +269,7 @@ public static class SelfTest
                 if (jdk is null || maven is null) throw new InvalidOperationException("Runtime not ready");
 
                 var outcome = await ServerBuild.EnsureAsync(jdk, maven, line => Say("[build] " + line),
-                    force: false, CancellationToken.None);
+                    force: forceBuild, CancellationToken.None);
                 Say(outcome.Compiled
                     ? $"[build] compiled in {outcome.Elapsed.TotalSeconds:0.0}s ({outcome.Reason})"
                     : $"[build] skipped: {outcome.Reason}");
