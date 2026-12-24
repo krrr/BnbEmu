@@ -119,12 +119,31 @@ val BomberActionReq = PKTHandler { c ->
             Room.current?.battle?.onBomberDie(slotId, killerSlot)
         }
 
-        // 13 字节变体: E1(action|slot) + E2 x + E2 y + E4 + E4（两个 32 位 id，语义未定，
-        // 大概率是"道具/攻击目标"的两个令牌）。每个 AI 每局大约只发一次，诊断用。
+        // 角色被水泡困住上报 (CA.exe 0x0054C8B3 CGameStage_CheckFlameHitBomber / 0x0054E4EC):
+        // E1(0x20 | slotId) + E2(posX) + E2(posY) + E4(flameTimeMs) + E4(gameClockMs)
         0x20 -> if (readableBytes() >= 8) {
-            val id1 = Decode4
-            val id2 = Decode4
-            if (debugMode) Logger.debug("[op112] slot=$slotId action=0x20 id1=$id1 id2=$id2")
+            val flameTimeMs = Decode4
+            val gameClockMs = Decode4
+            if (debugMode) {
+                Logger.debug("[op112] slot=$slotId action=0x20 受困上报 flameTimeMs=$flameTimeMs gameClockMs=$gameClockMs")
+            }
+            Room.current?.battle?.onHumanTrappedReport(slotId)
+        }
+
+        // 角色脱困/被队友救起上报 (CA.exe 0x0054E449 / 0x0054E4EC):
+        // E1(0x30 | slotId) + E2(posX) + E2(posY) + E1(saverSlot, 0xFF=-1 自救) + E1(isItemRescue)
+        // 道具自救 (isItemRescue != 0) 会紧跟着再发一条 action=0x00 消耗包，由 onHumanSelfNeedle 统一清状态、
+        // 赋予 990ms 脱困无敌并广播 S→C op 146 state=12，因此此处仅在非道具救援（队友碰触救起）时清受困态。
+        0x30 -> if (readableBytes() >= 2) {
+            val saverRaw = Decode1
+            val saverSlot = if (saverRaw == 0xFF) -1 else saverRaw
+            val isItemRescue = Decode1 != 0
+            if (debugMode) {
+                Logger.debug("[op112] slot=$slotId action=0x30 脱困上报 saver=$saverSlot isItemRescue=$isItemRescue")
+            }
+            if (!isItemRescue) {
+                Room.current?.battle?.onHumanRescuedReport(slotId)
+            }
         }
 
         // 情侣针（action 45 / CA.exe 0x46271B）：E1(slot|0xB0) E2(targetX) E2(targetY) E1(targetSlot) E2(itemSeq)

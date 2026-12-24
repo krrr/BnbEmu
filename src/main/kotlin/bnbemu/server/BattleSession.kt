@@ -1826,7 +1826,7 @@ class BattleSession(
         return true
     }
 
-    /** 同步真人受困上报（C→S op 154 `action = 2`），使服务端 Bot 能感知并救队友或补刀。 */
+    /** 同步真人受困上报（C→S op 112 `action = 0x20`），使服务端 Bot 能感知并救队友或补刀。 */
     fun onHumanTrappedReport(slotId: Int, nowMs: Long = nowMs()) {
         assertInEventLoop()
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
@@ -1852,7 +1852,7 @@ class BattleSession(
         }
     }
 
-    /** 同步真人脱困/被救上报（C→S op 154 `action = 3`）。 */
+    /** 同步真人脱困/被队友救起上报（C→S op 112 `action = 0x30`, `isItemRescue = 0`）。 */
     fun onHumanRescuedReport(slotId: Int) {
         assertInEventLoop()
         if (isDestroyed) return

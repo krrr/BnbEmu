@@ -321,9 +321,9 @@ class BotWorldInteractionTest {
         runnerA.init(1_000L)
         battleA.onIntroFinished()
 
-        // 模拟客户端上报真人受困 (op 154 action=2)
-        with(BomberEventReportReq) {
-            encodeReq { Encode2(0); Encode2(2) }.handle(cs)
+        // 模拟客户端上报真人受困 (op 112 action=0x20)
+        with(BomberActionReq) {
+            encodeReq { Encode1(0x20 or 0); Encode2(px.first); Encode2(px.second); Encode4(1000); Encode4(1005) }.handle(cs)
         }
         assertTrue(battleA.slotState(0)!!.isTrapped)
 
@@ -366,8 +366,8 @@ class BotWorldInteractionTest {
         runnerB.init(1_000L)
         battleB.onIntroFinished()
 
-        with(BomberEventReportReq) {
-            encodeReq { Encode2(0); Encode2(2) }.handle(cs)
+        with(BomberActionReq) {
+            encodeReq { Encode1(0x20 or 0); Encode2(px.first); Encode2(px.second); Encode4(1000); Encode4(1005) }.handle(cs)
         }
         runnerB.tick(nowMs = 1_030L, dtMs = 30L)
         assertTrue(battleB.slotState(0)!!.isTrapped, "进泡 30ms 仍在 480ms 碰触锁内，敌方 Bot 不应瞬杀")
@@ -533,5 +533,96 @@ class BotWorldInteractionTest {
         val s3 = battle.slotState(3)!!
         assertTrue(s2.gridX != spawn2.row || s2.gridY != spawn2.col, "Spawn 2 Bot 推箱后应走出 (7,10)")
         assertTrue(s3.gridX != spawn3.row || s3.gridY != spawn3.col, "Spawn 3 Bot 推箱后应走出 (7,4)")
+    }
+
+    @Test
+    fun `op112 action 0x20 marks human trapped and 0x30 distinguishes ally rescue from item self-needle`() {
+        val room = createNormalPvpRoom()
+        val battle = room.startGame(loadedMapId = 1, spawnPixels = mapOf(0 to (80 to 119)))
+        battle.stopSimulation()
+        drainPackets()
+
+        // 0) op 154 action=2（超人结束）不得误把真人标为受困
+        assertFalse(battle.slotState(0)!!.isTrapped)
+        with(BomberEventReportReq) {
+            encodeReq { Encode2(0); Encode2(2) }.handle(cs)
+        }
+        assertFalse(battle.slotState(0)!!.isTrapped, "op 154 action=2 为超人结束通知，不得误标受困")
+
+        // 1) op 112 action=0x20（13B：flameTimeMs + gameClockMs）应立即将真人标记为受困
+        with(BomberActionReq) {
+            encodeReq {
+                Encode1(0x20 or 0)
+                Encode2(80)
+                Encode2(119)
+                Encode4(14_485)
+                Encode4(14_522)
+            }.handle(cs)
+        }
+        assertTrue(battle.slotState(0)!!.isTrapped, "op 112 action=0x20 必须同步真人受困态")
+
+        // op 154 action=3（能力标志位清零）不得误清真人受困态
+        with(BomberEventReportReq) {
+            encodeReq { Encode2(0); Encode2(3) }.handle(cs)
+        }
+        assertTrue(battle.slotState(0)!!.isTrapped, "op 154 action=3 不是脱困上报，不得误清受困态")
+
+        // 2) op 112 action=0x30 isItemRescue=0（队友碰触救起）：直接清受困态，不发 state=12，不赋予无敌
+        with(BomberActionReq) {
+            encodeReq {
+                Encode1(0x30 or 0)
+                Encode2(80)
+                Encode2(119)
+                Encode1(2) // saverSlot = 2
+                Encode1(0) // isItemRescue = 0
+            }.handle(cs)
+        }
+        assertFalse(battle.slotState(0)!!.isTrapped, "队友碰触救援 action=0x30 (isItemRescue=0) 应清受困态")
+        assertTrue(drainPackets().none { it.first == 146 }, "队友碰触救援不得由服务端重复发 op 146 state=12")
+        assertEquals(0L, battle.sim.observationView(0).slotInvulnRemainingMs(0), "队友碰触救援不得赋予无敌")
+
+        // 3) 再次进泡后，自救针序列：先发 action=0x30 (saver=-1, isItemRescue=1)，紧接着发 action=0x00 消耗针道具
+        with(BomberActionReq) {
+            encodeReq {
+                Encode1(0x20 or 0)
+                Encode2(120)
+                Encode2(252)
+                Encode4(16_674)
+                Encode4(16_683)
+            }.handle(cs)
+        }
+        assertTrue(battle.slotState(0)!!.isTrapped)
+
+        with(BomberActionReq) {
+            encodeReq {
+                Encode1(0x30 or 0)
+                Encode2(116)
+                Encode2(253)
+                Encode1(0xFF) // saverSlot = -1
+                Encode1(1)    // isItemRescue = 1
+            }.handle(cs)
+        }
+        assertTrue(battle.slotState(0)!!.isTrapped, "isItemRescue=1 时应保留受困态交由紧随其后的 action=0x00 结算")
+        assertTrue(drainPackets().none { it.first == 146 })
+
+        val needleItemType = BattleAttrCatalog.itemSpecs.first { it.action == 23 }.itemType
+        with(BomberActionReq) {
+            encodeReq {
+                Encode1(0x00 or 0)
+                Encode2(116)
+                Encode2(253)
+                Encode1(0)
+                Encode1(needleItemType)
+                Encode1(1)
+            }.handle(cs)
+        }
+        assertFalse(battle.slotState(0)!!.isTrapped, "紧随的 action=0x00 自救针消耗包应完成脱困")
+        assertTrue(
+            battle.sim.observationView(0).slotInvulnRemainingMs(0) > 0L,
+            "自救针序列完成后应正常赋予脱困无敌",
+        )
+        val freePkt = drainPackets().firstOrNull { it.first == 146 }?.second
+        assertNotNull(freePkt, "自救针序列完成后应广播 op 146 state=12")
+        assertEquals(BOMBER_STATE_FREE, (freePkt!!.Decode1 ushr 4) and 0x0F)
     }
 }

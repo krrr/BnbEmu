@@ -22,9 +22,13 @@ import org.tinylog.kotlin.Logger
 //      + count * [Decode2(itemSeq) + Decode2(gridY) + Decode2(gridX) + Decode1(flag)]
 //   3. action = 1 (0x0046D5C3 / 0x0053DD81): 炸弹/实体状态同步 (8 字节)
 //      Decode2(slotId) + Decode2(action = 1) + Decode4(token)
-//   4. action = 2 / 3 (0x0046D986 / 0x0046D9F8): 角色受困(水泡中)/被救状态变更 (4 字节)
-//      Decode2(slotId) + Decode2(action = 2/3)
-//   5. action = 0 (0x0046133A C2S_Op154_Action0): 拾取主动道具放入快捷栏时，上报槽位内原有的旧道具 (8 字节)
+//   4. action = 2 (0x0046D959, vtable[+0x1D4]): 超人道具（ItemSuperMan）状态结束/清零通知 (4 字节)
+//      Decode2(slotId) + Decode2(action = 2)
+//      注意：不是角色进泡；真正的进泡上报走 C→S op 112 action=0x20（BomberActionReq）。
+//   5. action = 3 (0x0046D9CB, vtable[+0x1D8]): 道具/能力标志位（bomber+0x53C）清零通知 (4 字节)
+//      Decode2(slotId) + Decode2(action = 3)
+//      注意：不是角色脱困；真正的脱困/被救上报走 C→S op 112 action=0x30（BomberActionReq）。
+//   6. action = 0 (0x0046133A C2S_Op154_Action0): 拾取主动道具放入快捷栏时，上报槽位内原有的旧道具 (8 字节)
 //      Decode2(slotId) + Decode2(action = 0) + Decode2(prevItemId, 空为 0xFFFF) + Decode2(prevCount)
 val BomberEventReportReq = PKTHandler { c ->
     if (readableBytes() < 4) {
@@ -79,14 +83,14 @@ val BomberEventReportReq = PKTHandler { c ->
             }
         }
         2 -> {
-            // 真人受困状态同步，供服务端 Bot 感知（救队友 / 补刀敌人）
-            // 不会为AI发
-            Room.current?.battle?.onHumanTrappedReport(first)
+            // CA.exe 0x0046D959 (vtable+0x1D4): 超人道具（ItemSuperMan）144 帧到期或被关闭时发送。
+            // 不是角色进泡；真正进泡上报走 op 112 action=0x20。
+            if (debugMode) Logger.debug("[op154] slot=$first action=2 超人状态结束通知")
         }
         3 -> {
-            // 真人脱困/被救状态同步
-            // 不会为AI发
-            Room.current?.battle?.onHumanRescuedReport(first)
+            // CA.exe 0x0046D9CB (vtable+0x1D8): sub_45E800(a2=0) 清零道具/能力标志位时发送。
+            // 不是角色脱困；真正脱困/被救上报走 op 112 action=0x30。
+            if (debugMode) Logger.debug("[op154] slot=$first action=3 能力标志位清零通知")
         }
         0 -> {
             val prevItemId = Decode2
