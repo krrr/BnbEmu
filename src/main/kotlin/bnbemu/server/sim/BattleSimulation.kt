@@ -1078,7 +1078,7 @@ class BattleSimulation(
         return true
     }
 
-    /** 对齐 CA.exe `sub_55E32C`：检查是否有任意存活角色的 40×40 包围盒与推箱目标格重叠（且未与源格重叠）。 */
+    /** 对齐 CA.exe `sub_55E32C`：检查是否有任意非滞空存活角色的 40×40 包围盒与目标格重叠（且未与源格重叠）。 */
     private fun hasActorOccupyingBoxTarget(toRow: Int, toCol: Int, fromRow: Int, fromCol: Int): Boolean {
         val cell = SimConfig.CELL_PX
         val dstLeft = toCol * cell
@@ -1093,14 +1093,16 @@ class BattleSimulation(
 
         for (other in slots) {
             if (!other.hasSeat || !other.isAlive) continue
-            if (!other.isSimulated && other.posX == 0 && other.posY == 0) {
-                if ((other.gridRow != 0 || other.gridCol != 0) && other.gridRow == toRow && other.gridCol == toCol) {
-                    return true
-                }
-                continue
+            if (other.hasPendingSpringLanding()) continue
+            val ox: Int
+            val oyTop: Int
+            if (!other.isSimulated && other.posX == 0 && other.posY == 0 && (other.gridRow != 0 || other.gridCol != 0)) {
+                ox = other.gridCol * cell
+                oyTop = other.gridRow * cell
+            } else {
+                ox = other.posX
+                oyTop = other.posY - (cell - 1)
             }
-            val ox = other.posX
-            val oyTop = other.posY - (cell - 1)
             val overlapsSrc = ox < srcRight && ox + cell > srcLeft && oyTop < srcBottom && oyTop + cell > srcTop
             if (overlapsSrc) continue
             val overlapsDst = ox < dstRight && ox + cell > dstLeft && oyTop < dstBottom && oyTop + cell > dstTop
@@ -1561,7 +1563,7 @@ class BattleSimulation(
         }
         val originRow = s.gridRow
         val originCol = s.gridCol
-        val farPacked = traceBombSlideEnd(originRow, originCol, effDir, excludeSlotId = slotId)
+        val farPacked = traceBombSlideEnd(originRow, originCol, effDir)
         val farRow = farPacked ushr 16
         val farCol = farPacked and 0xFFFF
         if (farRow == originRow && farCol == originCol) {
@@ -1602,7 +1604,7 @@ class BattleSimulation(
         b.clearPendingLaunch()
 
         // 射出时刻按实时盘面沿发射方向重算最远无阻挡落点（对齐原版服务端收到 op 106 时按实时盘面判定）
-        val farPacked = traceBombSlideEnd(originRow, originCol, launchDir, excludeSlotId = slotId)
+        val farPacked = traceBombSlideEnd(originRow, originCol, launchDir)
         val landingRow = farPacked ushr 16
         val landingCol = farPacked and 0xFFFF
         if (landingRow == originRow && landingCol == originCol) {
@@ -1793,7 +1795,7 @@ class BattleSimulation(
         val b = bombPool[poolIdx]
         if (!b.active || b.state == 0 || b.isMoving || b.pendingLaunchAtMs > 0L || b.isUnactivated(nowMs)) return false
 
-        val farPacked = traceBombSlideEnd(bombRow, bombCol, dir, excludeSlotId = slot.slotId)
+        val farPacked = traceBombSlideEnd(bombRow, bombCol, dir)
         val farRow = farPacked ushr 16
         val farCol = farPacked and 0xFFFF
         if (farRow == bombRow && farCol == bombCol) return false
@@ -1849,7 +1851,7 @@ class BattleSimulation(
         val b = bombPool[poolIdx]
         if (!b.active || b.state == 0 || b.isMoving || b.pendingLaunchAtMs > 0L || b.isUnactivated(nowMs)) return -1
 
-        val farPacked = traceBombSlideEnd(bombRow, bombCol, dir, excludeSlotId = slot.slotId)
+        val farPacked = traceBombSlideEnd(bombRow, bombCol, dir)
         val farRow = farPacked ushr 16
         val farCol = farPacked and 0xFFFF
         if (farRow == bombRow && farCol == bombCol) return -1
@@ -1903,8 +1905,9 @@ class BattleSimulation(
 
     /**
      * 沿正交方向 `dir` 从 `(fromRow, fromCol)` 追踪水泡滑行/发射的最远无阻挡落点（不含固定钉子格截断）。
-     * 对齐 CA.exe `sub_5635FB` -> `sub_5619AD`：
-     * - 遇越界、不可通行实体地形（墙/箱/破箱中残骸）、方向投射物掩码阻挡、已有水泡、地面障碍物或其他存活角色占格时停在前一个合法落点；
+     * 对齐 CA.exe `sub_5635FB` -> `sub_5619AD` + `sub_55E32C`：
+     * - 遇越界、不可通行实体地形（墙/箱/破箱中残骸）、方向投射物掩码阻挡、已有水泡、地面障碍物，
+     *   或任意非滞空存活角色的 `40×40` 包围盒与目标格重叠且未与上一格重叠时，停在前一个合法落点；
      * - 铁丝网（[TileKind.BARBED_WIRE]）在投射物方向掩码允许穿透（如 `Tile16_Passble/Line01..04`）时允许水泡穿过，
      *   但水泡不能停在铁丝网格本身：若铁丝网对面一格被障碍物/角色/水泡/越界阻挡，则停在铁丝网前一格；
      *   实心变体（如 `IceHouse00`，`passProjectileMask = NONE`）在 [SimBoard.canProjectileStep] 处直接截断。
@@ -1914,7 +1917,6 @@ class BattleSimulation(
         fromRow: Int,
         fromCol: Int,
         dir: BotMoveDirection,
-        excludeSlotId: Int,
     ): Int {
         var r = fromRow
         var c = fromCol
@@ -1931,7 +1933,7 @@ class BattleSimulation(
             if (!kind.walkable && !isBarbedWire) break
             if (hasActiveBombAt(nr, nc)) break
             if (board.obstacleTypeAt(nr, nc) >= 0) break
-            if (hasAliveActorAtCell(nr, nc, excludeSlotId = excludeSlotId)) break
+            if (hasActorOccupyingBoxTarget(toRow = nr, toCol = nc, fromRow = r, fromCol = c)) break
             r = nr
             c = nc
             if (!isBarbedWire) {
@@ -1940,15 +1942,6 @@ class BattleSimulation(
             }
         }
         return (landRow shl 16) or (landCol and 0xFFFF)
-    }
-
-    private fun hasAliveActorAtCell(row: Int, col: Int, excludeSlotId: Int = -1): Boolean {
-        for (other in slots) {
-            if (!other.hasSeat || !other.isAlive || other.slotId == excludeSlotId) continue
-            if (other.hasPendingSpringLanding()) continue
-            if (other.gridRow == row && other.gridCol == col) return true
-        }
-        return false
     }
 
     fun placeBotBomb(

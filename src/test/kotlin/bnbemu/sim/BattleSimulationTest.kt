@@ -2696,4 +2696,83 @@ class BattleSimulationTest {
             )
         }
     }
+
+    @Test
+    fun `tank launch and bomb kick block by 40x40 actor bbox matching CA exe sub_55E32C`() {
+        val tankItemType = BattleAttrCatalog.findItemType("Tank")
+        assertTrue(tankItemType >= 0, "Tank item type should exist")
+
+        fun runTankLaunchRight(enemyX: Int, enemyY: Int): Pair<Int, Int> {
+            val sim = BattleSimulation(
+                width = 9,
+                height = 7,
+                config = SimConfig(
+                    bombFuseMs = 2_800L,
+                    bombKickDelayMs = 90L,
+                    enableAutoOutcome = false,
+                ),
+            )
+            sim.reset(
+                initialTiles = openGrid(9, 7),
+                slotSpecs = listOf(
+                    SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 40, spawnPosY = 159), // cell (3, 1)
+                    SimSlotSpec(slotId = 1, teamId = 1, spawnPosX = enemyX, spawnPosY = enemyY),
+                ),
+                startNowMs = 0L,
+            )
+            sim.applyItemToSlot(0, tankItemType)
+            val id = sim.tryLaunchTankBomb(0, BotMoveDirection.RIGHT)
+            assertTrue(id >= 0)
+            sim.advanceBombsAt(90L)
+            val b = sim.findBombById(id)!!
+            return b.gridRow to b.gridCol
+        }
+
+        // 1) 横向 1px 蹭边：弹道在第 3 行（y in [120, 159]）
+        assertEquals(3 to 3, runTankLaunchRight(enemyX = 160, enemyY = 120))
+        assertEquals(3 to 8, runTankLaunchRight(enemyX = 160, enemyY = 119))
+        assertEquals(3 to 3, runTankLaunchRight(enemyX = 160, enemyY = 198))
+        assertEquals(3 to 8, runTankLaunchRight(enemyX = 160, enemyY = 199))
+
+        // 2) 沿弹道远侧 1px 蹭边：提前一格停在 (3, 3)
+        assertEquals(3 to 3, runTankLaunchRight(enemyX = 199, enemyY = 159))
+
+        // 3) 跨在源格与目标格之间：overlapsSrc=true 被放行，直飞右墙 (3, 8)
+        assertEquals(3 to 8, runTankLaunchRight(enemyX = 60, enemyY = 159))
+
+        // 4) 踢泡同样遵循 40×40 包围盒
+        val kickSim = BattleSimulation(
+            width = 9,
+            height = 7,
+            config = SimConfig(
+                bombFuseMs = 2_800L,
+                bombKickDelayMs = 90L,
+                enableAutoOutcome = false,
+            ),
+        )
+        kickSim.reset(
+            initialTiles = openGrid(9, 7),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 40, spawnPosY = 159),
+                SimSlotSpec(slotId = 1, teamId = 1, spawnPosX = 200, spawnPosY = 120),
+            ),
+            startNowMs = 0L,
+        )
+        kickSim.applyItemToSlot(0, 3) // ItemShoe (canKick=true)
+        assertNotNull(
+            kickSim.registerBomb(
+                bombId = 1001,
+                ownerSlotId = 0,
+                row = 3,
+                col = 2,
+                power = 2,
+                fuseMs = 2_800L,
+            ),
+        )
+        kickSim.slots[0].intentMove = BotMoveDirection.RIGHT
+        repeat(8) { kickSim.step(30L) }
+        val kickedBomb = kickSim.findBombById(1001)!!
+        assertEquals(3, kickedBomb.gridRow)
+        assertEquals(4, kickedBomb.gridCol, "踢泡应被第 2 行向下蹭入第 3 行 1px 的敌人挡在 (3, 4)")
+    }
 }
