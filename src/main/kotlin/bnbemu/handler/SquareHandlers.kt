@@ -22,6 +22,7 @@ import bnbemu.packet.SquareEmotion
 import bnbemu.packet.SquareMapInit
 import bnbemu.packet.SquarePlayerState
 import bnbemu.packet.SquarePlayersInit
+import bnbemu.packet.battle.serverClockMs
 import bnbemu.packet.user.MyPageInfo
 import bnbemu.packet.user.MyPageSlots
 import bnbemu.packet.user.MyPageUser
@@ -99,7 +100,7 @@ val SquareStageInitReq = PKTHandler { c ->
     Channel.current.ensureUser(c)
     val sqPlayer = Channel.current.square.enter(c, profile)
     val session = encodeName(profile.charName)
-    val serverTimeMs = (System.currentTimeMillis() and 0x7FFFFFFFL).toInt()
+    val serverTimeMs = serverClockMs()
 
     Logger.info(
         "[SquareStageInitReq] 初始化广场: user=${profile.charName}(id=${profile.userId}), " +

@@ -470,12 +470,21 @@ class SquareTest {
         val (socket, ch) = newClient(9701, "HeartbeatTester")
         socket.stage = ClientStage.Square.value
 
+        val clockBefore = bnbemu.packet.battle.serverClockMs()
         with(PingReq) { Unpooled.wrappedBuffer(raw).handle(socket) }
+        val clockAfter = bnbemu.packet.battle.serverClockMs()
         val pkts = drainPackets(ch)
         assertEquals(listOf(19), sendOps(pkts), "op 15 心跳应回 S→C op 19 PingPong，不能回 op 13 触发广场弹窗")
         val pongBuf = Unpooled.wrappedBuffer(encode(pkts[0]))
         assertEquals(0x011C6984, pongBuf.Decode4, "PingPong 必须原样回显客户端时间戳")
-        pongBuf.Decode4 // serverTimeMs
+        val serverTimeMs = pongBuf.Decode4
+        val elapsedFromBefore = serverTimeMs - clockBefore
+        val remainingToAfter = clockAfter - serverTimeMs
+        assertTrue(
+            elapsedFromBefore >= 0 && remainingToAfter >= 0,
+            "PingPong.serverTimeMs 必须与 GameStart.clockBaseMs 共用 serverClockMs() 单调时钟基准 " +
+                "(before=$clockBefore, serverTimeMs=$serverTimeMs, after=$clockAfter)",
+        )
         assertEquals(0, pongBuf.readableBytes())
     }
 

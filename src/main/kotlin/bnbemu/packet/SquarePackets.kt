@@ -8,6 +8,7 @@ import bnbemu.domain.DEFAULT_LEVEL
 import bnbemu.domain.PlayerProfile
 import bnbemu.netty.PKT
 import bnbemu.netty.SendPacketBase
+import bnbemu.packet.battle.serverClockMs
 import bnbemu.packet.room.SlotAccessories
 import bnbemu.packet.room.slotAccessoriesOf
 import bnbemu.server.Channel
@@ -66,7 +67,7 @@ fun SquareConnectRes(
 fun SquareMapInit(
     mapName: String = DEFAULT_SQUARE_MAP,
     themeName: String = DEFAULT_SQUARE_THEME,
-    serverTimeMs: Int = (System.currentTimeMillis() and 0x7FFFFFFFL).toInt(),
+    serverTimeMs: Int = serverClockMs(),
 ) = PKT {
     EncodeCipherStr(mapName)
     EncodeCipherStr(themeName)
