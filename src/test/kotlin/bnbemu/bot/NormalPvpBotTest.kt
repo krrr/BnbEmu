@@ -373,14 +373,16 @@ class NormalPvpBotTest {
         val trapPkts = drainPackets()
         assertTrue(trapPkts.any { it.first == 146 })
 
-        // 4) 敌方真人靠近受困 Bot -> 480ms 碰触保护锁内不提前击杀，满锁后触发击杀 (op 159 + op 146 state=5) 并结算人类红队胜
+        // 4) 敌方真人靠近受困 Bot -> 840ms (28 帧) 碰触保护锁内不提前击杀，满锁后触发击杀 (op 159 + op 146 state=5) 并结算人类红队胜
         battle.onHumanUdpMove(slotId = 0, posX = botState.posX + 5, posY = botState.posY, action = 22)
         runner.tick(nowMs = t0 + 120L, dtMs = 30L)
-        assertEquals(SlotMatchState.ALIVE, botState.matchState, "进泡 30ms 仍在 480ms 碰触保护锁内")
+        assertEquals(SlotMatchState.ALIVE, botState.matchState, "进泡 30ms 仍在 840ms 碰触保护锁内")
         assertTrue(botState.isTrapped)
-        for (i in 1..15) {
+        for (i in 1..26) {
             runner.tick(nowMs = t0 + 120L + i * 30L, dtMs = 30L)
         }
+        assertEquals(SlotMatchState.ALIVE, botState.matchState, "进泡 810ms (27 帧) 仍在 840ms 碰触保护锁内")
+        runner.tick(nowMs = t0 + 120L + 27 * 30L, dtMs = 30L)
         assertEquals(SlotMatchState.DEAD, botState.matchState)
         assertTrue(battle.gameOverSent)
 

@@ -28,7 +28,9 @@ data class SimConfig(
     val trappedTimeoutMs: Long = DEFAULT_TRAPPED_TIMEOUT_MS,
     /**
      * 角色刚被水泡困住后的碰触保护锁时长（ms）。
-     * 对齐 CA.exe `CGameStage_CheckBomberBubbleAndTouch`（`0x54E4EC`）：`CGOBomber_GetBubbleCounter < 16` 帧 × 30ms = 480ms，
+     * 对齐 CA.exe `CGameStage_CheckBomberBubbleAndTouch`（`0x54E4EC`）与 `CSpriteAnim_StepFrame`（`0x47A7EC`）：
+     * `"Bomb/Bubble"` `00 Lock` 前 3 帧包裹动画（`4 + 4 + 4 = 12` 帧，每切帧清零 `frameCounter`）+
+     * 末帧（`duration = -1`）上 `CGOBomber_GetBubbleCounter < 16` 的 16 帧 = 28 帧 × 30ms = 840ms，
      * 期间屏蔽队友触碰救援与敌方触碰补刀（自救针与情侣针不受此锁限制）。
      */
     val bubbleTouchLockMs: Long = DEFAULT_BUBBLE_TOUCH_LOCK_MS,
@@ -98,7 +100,13 @@ data class SimConfig(
         const val DEFAULT_TICK_MS = CLIENT_TICK_MS
         const val DEFAULT_MATCH_TIMEOUT_MS = 180_000L
         const val DEFAULT_TRAPPED_TIMEOUT_MS = 7_000L
-        const val DEFAULT_BUBBLE_TOUCH_LOCK_MS = 16L * CLIENT_TICK_MS
+        /** `"Bomb/Bubble"` `00 Lock` 起手 3 帧包裹动画时长（`4 + 4 + 4 = 12` 帧，每帧结束清零 `frameCounter`）。 */
+        const val _BUBBLE_LOCK_INTRO_TICKS = 12L
+        /** 末帧（`duration = -1`）上 `CGOBomber_GetBubbleCounter < 16` 的保护帧数（CA.exe `0x54E4EC`）。 */
+        const val _BUBBLE_TOUCH_COUNTER_LOCK_TICKS = 16L
+        /** 角色进泡后的碰触保护锁总时长（12 帧起手包裹 + 16 帧末帧计数 = 28 帧 × 30ms = 840ms）。 */
+        const val DEFAULT_BUBBLE_TOUCH_LOCK_MS =
+            (_BUBBLE_LOCK_INTRO_TICKS + _BUBBLE_TOUCH_COUNTER_LOCK_TICKS) * CLIENT_TICK_MS
         const val DEFAULT_RESCUE_INVULN_MS = 33L * CLIENT_TICK_MS
         const val DEFAULT_RELEASE_ANIM_LOCK_MS = 16L * CLIENT_TICK_MS
         const val DEFAULT_MOUNT_LOCK_MS = 450L
@@ -415,7 +423,7 @@ class SimSlotState(val slotId: Int) {
     var bomberId: Int = 0
     var isAlive: Boolean = false
     var isTrapped: Boolean = false
-    /** 最近一次进入水泡受困态的仿真时钟时刻（ms，用于 [SimConfig.bubbleTouchLockMs] 前 16 帧碰触保护锁）。 */
+    /** 最近一次进入水泡受困态的仿真时钟时刻（ms，用于 [SimConfig.bubbleTouchLockMs] 前 28 帧 / 840ms 碰触保护锁）。 */
     var trappedAtMs: Long = 0L
     var trappedUntilMs: Long = 0L
     var dismountInvulnUntilMs: Long = 0L

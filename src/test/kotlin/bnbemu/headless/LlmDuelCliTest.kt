@@ -144,7 +144,7 @@ class LlmDuelCliTest {
         assertTrue(waitOut.contains("CELL_CLEARED"), "W@CLEAR:R 应在右侧残火熄灭当帧立刻返回:\n$waitOut")
         assertFalse(waitOut.contains("FLAMES:"), "火焰熄灭后不应再打印 FLAMES 行:\n$waitOut")
 
-        // 若对手仍在 480ms 碰触锁内，W@UNLOCK 应在碰触锁解除当帧返回 UNLOCKED
+        // 若对手仍在 840ms 碰触锁内，W@UNLOCK 应在碰触锁解除当帧返回 UNLOCKED
         if (waitOut.contains("touchLock=")) {
             val unlockOut = runCli(
                 "plan",

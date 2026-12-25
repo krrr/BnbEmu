@@ -327,13 +327,15 @@ class BotWorldInteractionTest {
         }
         assertTrue(battleA.slotState(0)!!.isTrapped)
 
-        // 进泡前 480ms (16 帧) 碰触保护锁内不得被队友触碰救起
+        // 进泡前 840ms (12 帧包裹 + 16 帧末帧 = 28 帧) 碰触保护锁内不得被队友触碰救起
         runnerA.tick(nowMs = 1_030L, dtMs = 30L)
-        assertTrue(battleA.slotState(0)!!.isTrapped, "进泡 30ms 仍在 480ms 碰触锁内，同队 Bot 不应瞬救")
+        assertTrue(battleA.slotState(0)!!.isTrapped, "进泡 30ms 仍在 840ms 碰触锁内，同队 Bot 不应瞬救")
+        runnerA.tick(nowMs = 1_810L, dtMs = 30L)
+        assertTrue(battleA.slotState(0)!!.isTrapped, "进泡 810ms (27 帧) 仍在 840ms 碰触锁内，同队 Bot 不应提前救起")
 
-        // 满 480ms 后同队 Bot 靠近救起受困真人，且 op 146 state=3 尾字节 grantInvuln 必须为 0
-        runnerA.tick(nowMs = 1_480L, dtMs = 30L)
-        assertFalse(battleA.slotState(0)!!.isTrapped, "同队 Bot 靠近应在 480ms 保护锁结束后救起受困真人")
+        // 满 840ms 后同队 Bot 靠近救起受困真人，且 op 146 state=3 尾字节 grantInvuln 必须为 0
+        runnerA.tick(nowMs = 1_840L, dtMs = 30L)
+        assertFalse(battleA.slotState(0)!!.isTrapped, "同队 Bot 靠近应在 840ms 保护锁结束后救起受困真人")
         val savePkt = drainPackets().firstOrNull { it.first == 146 }
         assertNotNull(savePkt, "救起真人应广播 S→C op 146 state=3")
         val saveBuf = savePkt!!.second
@@ -370,10 +372,12 @@ class BotWorldInteractionTest {
             encodeReq { Encode1(0x20 or 0); Encode2(px.first); Encode2(px.second); Encode4(1000); Encode4(1005) }.handle(cs)
         }
         runnerB.tick(nowMs = 1_030L, dtMs = 30L)
-        assertTrue(battleB.slotState(0)!!.isTrapped, "进泡 30ms 仍在 480ms 碰触锁内，敌方 Bot 不应瞬杀")
+        assertTrue(battleB.slotState(0)!!.isTrapped, "进泡 30ms 仍在 840ms 碰触锁内，敌方 Bot 不应瞬杀")
+        runnerB.tick(nowMs = 1_810L, dtMs = 30L)
+        assertTrue(battleB.slotState(0)!!.isTrapped, "进泡 810ms (27 帧) 仍在 840ms 碰触锁内，敌方 Bot 不应提前击杀")
 
-        runnerB.tick(nowMs = 1_480L, dtMs = 30L)
-        assertEquals(SlotMatchState.DEAD, battleB.slotState(0)!!.matchState, "敌方 Bot 碰触受困真人应在 480ms 后击杀")
+        runnerB.tick(nowMs = 1_840L, dtMs = 30L)
+        assertEquals(SlotMatchState.DEAD, battleB.slotState(0)!!.matchState, "敌方 Bot 碰触受困真人应在 840ms 后击杀")
         val killOps = drainPackets().map { it.first }
         assertTrue(159 in killOps && 146 in killOps)
     }

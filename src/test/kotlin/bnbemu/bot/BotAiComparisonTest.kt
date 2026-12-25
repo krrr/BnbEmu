@@ -775,8 +775,8 @@ class BotAiComparisonTest {
                 )
                 rescueSim.trapActor(1)
                 val rescueBrain = factory().also { it.reset() }
-                // 进泡默认带 480ms (16 帧) 碰触保护锁，给足 20 帧 (600ms) 验证贴近后在解锁时立刻救起
-                repeat(20) {
+                // 进泡默认带 840ms (28 帧) 碰触保护锁，给足 32 帧 (960ms) 验证贴近后在解锁时立刻救起
+                repeat(32) {
                     if (rescueSim.slots[1].isTrapped) {
                         rescueSim.setIntent(0, rescueBrain.decideBattle(rescueSim.observationView(0)))
                         rescueSim.step(30L)
@@ -802,7 +802,7 @@ class BotAiComparisonTest {
                 )
                 finishSim.trapActor(1)
                 val finishBrain = factory().also { it.reset() }
-                repeat(20) {
+                repeat(32) {
                     if (finishSim.slots[1].isAlive) {
                         finishSim.setIntent(0, finishBrain.decideBattle(finishSim.observationView(0)))
                         finishSim.step(30L)
