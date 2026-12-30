@@ -284,6 +284,7 @@ class BattleRenderer : Disposable {
                 }
             }
             if (!useSprites || actorShadow == null) {
+                val itemShadowExpanded = itemBobOffsetPx(animTimeSec) > 0f
                 for (i in 0 until board.activeItemCount) {
                     val cell = board.activeItemCellAt(i)
                     val r = board.rowOf(cell)
@@ -291,9 +292,8 @@ class BattleRenderer : Disposable {
                     if (bridge.findItemPopProgress(r, c) != null) continue
                     val cx = boardX + c * cellPx + cellPx * 0.5f
                     val cy = boardY + r * cellPx + cellPx - 15f
-                    val expanded = itemBobOffsetPx(animTimeSec, cell) > 0f
-                    val w = if (expanded) 18f else 14f
-                    val h = if (expanded) 9f else 7f
+                    val w = if (itemShadowExpanded) 18f else 14f
+                    val h = if (itemShadowExpanded) 9f else 7f
                     shape.setColor(0f, 0f, 0f, 0.32f)
                     shape.ellipse(cx - w * 0.5f, cy - h * 0.5f, w, h)
                 }
@@ -388,18 +388,19 @@ class BattleRenderer : Disposable {
                 }
             }
             // Layer 2a.5: 道具/水泡/角色脚底半透明阴影（Shadow/Shadow.bin Frame 7/8、4/5/6、0，位于水柱之上、实体之下）
-            for (i in 0 until board.activeItemCount) {
-                val cell = board.activeItemCellAt(i)
-                val r = board.rowOf(cell)
-                val c = board.colOf(cell)
-                // 对齐 CA.exe CGOItem::RenderShadow (sub_47192D)：道具爆出缩放期间不绘制阴影
-                if (bridge.findItemPopProgress(r, c) != null) continue
-                val bobY = itemBobOffsetPx(animTimeSec, cell)
-                val itemShadow = sprites.itemShadowFrame(expanded = bobY > 0f) ?: continue
-                val anchorX = boardX + c * cellPx
-                val anchorY = boardY + r * cellPx + (cellPx - 1f)
-                batch.setColor(Color.WHITE)
-                drawSpriteFrame(itemShadow, anchorX, anchorY)
+            val itemShadow = sprites.itemShadowFrame(expanded = itemBobOffsetPx(animTimeSec) > 0f)
+            if (itemShadow != null) {
+                for (i in 0 until board.activeItemCount) {
+                    val cell = board.activeItemCellAt(i)
+                    val r = board.rowOf(cell)
+                    val c = board.colOf(cell)
+                    // 对齐 CA.exe CGOItem::RenderShadow (sub_47192D)：道具爆出缩放期间不绘制阴影
+                    if (bridge.findItemPopProgress(r, c) != null) continue
+                    val anchorX = boardX + c * cellPx
+                    val anchorY = boardY + r * cellPx + (cellPx - 1f)
+                    batch.setColor(Color.WHITE)
+                    drawSpriteFrame(itemShadow, anchorX, anchorY)
+                }
             }
             for (i in 0 until sim.activeBombCount) {
                 val b = sim.activeBombAt(i)
@@ -677,6 +678,7 @@ class BattleRenderer : Disposable {
         val itemOutlineIsPink = itemOutlinePhase >= ITEM_OUTLINE_PERIOD_SEC * ITEM_OUTLINE_WHITE_RATIO
         val itemOutlineG = if (itemOutlineIsPink) ITEM_OUTLINE_PINK_G else 1f
         val itemOutlineB = if (itemOutlineIsPink) ITEM_OUTLINE_PINK_B else 1f
+        val itemBob = itemBobOffsetPx(animTimeSec)
         for (i in 0 until board.activeItemCount) {
             val cell = board.activeItemCellAt(i)
             val r = board.rowOf(cell)
@@ -686,7 +688,7 @@ class BattleRenderer : Disposable {
             val anchorX = boardX + c * cellPx
             val anchorY = boardY + r * cellPx + (cellPx - 1f)
             val popT = bridge.findItemPopProgress(r, c)
-            val bob = if (popT != null) 0f else itemBobOffsetPx(animTimeSec, cell)
+            val bob = if (popT != null) 0f else itemBob
             val frame = sprites.itemFrame(itemType, animTimeSec)
             val outlineFrame = if (frame != null) sprites.itemOutlineFrame(itemType, animTimeSec) else null
             sortQueue += SortItem(sortRow = r, layer = 1, sortY = anchorY, tieBreaker = c) {
@@ -977,16 +979,6 @@ class BattleRenderer : Disposable {
     private fun bombFrameIndexFor(bombId: Int, animTimeSec: Float): Int =
         ((animTimeSec * BOMB_ANIM_FPS).toInt() + bombId) and 3
 
-    /**
-     * 对齐原版 `CGOItem`（`CA.exe sub_4716D3 / sub_47192D`）：
-     * 60 tick（1.8s）周期、每 5 tick 步进 1px，在 `[-3, +3]` 间做三角波上下浮动。
-     */
-    private fun itemBobOffsetPx(animTimeSec: Float, cell: Int): Float {
-        val tick = ((animTimeSec * (1000f / SimConfig.CLIENT_TICK_MS)).toInt() + cell * 7)
-        val phase = ((tick % 60 + 60) % 60) / 5 // 0..11
-        return (if (phase > 5) 9 - phase else phase - 3).toFloat()
-    }
-
     private fun drawSpriteFrame(frame: SpriteFrame, anchorX: Float, anchorY: Float) {
         batch.draw(
             frame.region,
@@ -1032,6 +1024,7 @@ class BattleRenderer : Disposable {
             }
         }
 
+        val itemBob = itemBobOffsetPx(animTimeSec)
         for (i in 0 until board.activeItemCount) {
             val cell = board.activeItemCellAt(i)
             val r = board.rowOf(cell)
@@ -1042,7 +1035,7 @@ class BattleRenderer : Disposable {
             val cy = boardY + r * cellPx + cellPx * 0.52f
             val popT = bridge.findItemPopProgress(r, c)
             val scale = if (popT != null) (0.08f + 0.92f * popT) else 1f
-            val bob = if (popT != null) 0f else itemBobOffsetPx(animTimeSec, cell)
+            val bob = if (popT != null) 0f else itemBob
             sortQueue += SortItem(sortRow = r, layer = 1, sortY = boardY + (r + 1) * cellPx - 1f, tieBreaker = c) {
                 drawPlaceholderItem(sprites, cx, cy + bob, itemType, scale)
             }
@@ -1496,6 +1489,16 @@ class BattleRenderer : Disposable {
         private const val ITEM_OUTLINE_WHITE_RATIO = 0.65f
         private const val ITEM_OUTLINE_PINK_G = 0.56f
         private const val ITEM_OUTLINE_PINK_B = 0.60f
+
+        /**
+         * 对齐原版 `CGOItem`（`CA.exe sub_4716D3 / sub_47192D`）：
+         * 60 tick（1.8s）周期、每 5 tick 步进 1px，在 `[-3, +3]` 间做三角波上下浮动，场上所有道具同步浮动。
+         */
+        internal fun itemBobOffsetPx(animTimeSec: Float): Float {
+            val tick = (animTimeSec * (1000f / SimConfig.CLIENT_TICK_MS)).toInt()
+            val phase = ((tick % 60 + 60) % 60) / 5 // 0..11
+            return (if (phase > 5) 9 - phase else phase - 3).toFloat()
+        }
 
         /**
          * 还原原版 `CGOBomber::m_nShipRideCount`（`a1 + 1916`）：
