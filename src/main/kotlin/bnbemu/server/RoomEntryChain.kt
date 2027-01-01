@@ -32,6 +32,7 @@ fun sendRoomEntryChain(c: ClientSocket, room: Room, init: Boolean = true) {
     c.send(
         RoomList(listOf(roomEntry)),
         // 进房结果 (op 83): 房型必须原样回显, 客户端 0x0068626F 存进 CFxContext[0x570]。
+        // 第 5 字段 sessionMode 为客户端分队规则 (0x00687393 -> CFxContext[0x1AC]), 暂不透传 room.sessionMode，保持默认 0 (Free/Any)。
         EnterSessionResult(sessionId = room.sessionId, sessionType = room.sessionType),
         UserSimpleInfoResult(), SessionInfoResult(userId = player.userId, session = encodeName(player.charName)),
         // op 113 房名同步: 客户端把字符串直接写进会话对象 +0x1C4 并刷新房间标题。

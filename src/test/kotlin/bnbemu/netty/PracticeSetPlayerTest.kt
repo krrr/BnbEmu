@@ -145,7 +145,7 @@ class PracticeSetPlayerTest {
             val room = Room.current!!
             assertEquals("Come quick~", room.name, "房名必须用 DecodeCipherStr 解出")
             assertEquals("", room.password, "密码为空串")
-            assertEquals(1, room.sessionMode, "a4 = 1 → 普通房")
+            assertEquals(1, room.sessionMode, "a4 = 1 → Manner 模式")
             assertEquals(0, room.sessionType, "a5 = 0 → 普通房, 合法值")
             assertEquals(0, room.ruleId, "规则 id = 0, 合法值")
             assertEquals(listOf(0), room.localBombers, "玩家数 1 → 只读 1 个 bomber id")

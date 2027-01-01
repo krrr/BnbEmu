@@ -22,13 +22,14 @@ import bnbemu.netty.PKT
 //       sessionId = Decode2 → 0x00505123 到 CLobbyStage 的房間快取陣列找同 id 的房
 //                             (基底 +0x6968, 每筆 204B, 筆數 +0x6964, 由 op 87 房間列表填充)
 //                             ⚠️ 找不到就整段跳過 —— id 必須跟 op 87 裡的房號一致才有意義
-//       type      = Decode1 → 0x0068626F → CFxContext[0x570] = 房間類型
-//       state     = Decode1 → 0x00687393 → CFxContext[0x1AC] = 會話狀態
+//       type        = Decode1 → 0x0068626F → CFxContext[0x570] = 房間類型
+//       sessionMode = Decode1 → 0x00687393 → CFxContext[0x1AC] (+428) = 分隊規則 sessionMode
+//                     (0=Free/Any, 1=Manner/Even Teams Only, 2=Fair，房間內由 sub_687C18 讀取；目前保留預設 0)
 //       找到房之後另外從快取補 name / 等級 / 人數, 並把房號寫進 CFxContext[0x190]
 //
 // 所以 body 固定 6 位元組:
-//     E1(result) + E1(flag) + E2(sessionId) + E1(sessionType) + E1(state)
-// 抓包 tst.pcap stream4 sq=190 = 5a 5a a5 22 55 5a → result=0, flag=0, id=75, type=15, state=0
+//     E1(result) + E1(flag) + E2(sessionId) + E1(sessionType) + E1(sessionMode)
+// 抓包 tst.pcap stream4 sq=190 = 5a 5a a5 22 55 5a → result=0, flag=0, id=75, type=15, sessionMode=0
 //
 // ⚠️ 第 2 個位元組(flag) 的讀取者是「大廳策略」而不是 0x00506513:
 //     · 普通大廳 (0x00516C0F) / 任務大廳 (0x00515FE1) / 通關大廳 (0x005187CA)：Decode1 存進
@@ -41,13 +42,13 @@ fun EnterSessionResult(
     sessionType: Int = SESSION_TYPE_PRACTICE,
     result: Int = SESSION_ENTER_OK,
     flag: Int = 0,
-    state: Int = 0,
+    sessionMode: Int = 0,
 ) = PKT {
     Encode1(result)
     Encode1(flag)
     Encode2(sessionId)
     Encode1(sessionType)
-    Encode1(state)
+    Encode1(sessionMode)
 }
 
 // ---- 結果碼 (case 索引 → 客戶端彈窗字串; 0 = 成功) ----

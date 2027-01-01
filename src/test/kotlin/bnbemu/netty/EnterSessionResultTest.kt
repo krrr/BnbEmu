@@ -14,7 +14,7 @@ import java.io.File
  * op 83 「进房结果」改为程序化生成后的回归基准。
  *
  * 字段来源是客户端处理链的反编译结果 (见 packet/EnterSessionResult.kt 顶部注释):
- *   E1 结果码 + E1 flag + E2 房号 + E1 房型 + E1 state
+ *   E1 结果码 + E1 flag + E2 房号 + E1 房型 + E1 sessionMode
  * 抓包 tst.pcap stream4 sq=190 的 body = 5a 5a a5 22 55 5a (0, 0, 75, 15, 0)。
  */
 class EnterSessionResultTest {
@@ -49,7 +49,7 @@ class EnterSessionResultTest {
 
     @Test
     fun `房号与房型由参数决定`() {
-        val actual = encode(EnterSessionResult(sessionId = 61, sessionType = 14, state = 3))
+        val actual = encode(EnterSessionResult(sessionId = 61, sessionType = 14, sessionMode = 3))
         // E1(0) E1(0) E2(61) E1(14) E1(3)
         assertArrayEquals(
             byteArrayOf(
@@ -62,7 +62,7 @@ class EnterSessionResultTest {
 
     @Test
     fun `失败结果码只占 1 字节且后面不再带字段`() {
-        val actual = encode(EnterSessionResult(sessionId = 75, result = SESSION_ENTER_CANT_JOIN, flag = 0, state = 0))
+        val actual = encode(EnterSessionResult(sessionId = 75, result = SESSION_ENTER_CANT_JOIN, flag = 0, sessionMode = 0))
         // 客户端 case 1..12 只弹对话框、不读后续字段; 这里仍按 CAPTURE 形态发完整 6 字节,
         // 但结果码必须落在第 1 字节
         assertEquals((0x5A xor SESSION_ENTER_CANT_JOIN).toByte(), actual[0])

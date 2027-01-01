@@ -56,7 +56,7 @@ data class NetworkConfig(
 /**
  * 房间默认行为配置（目前只有「建房自动补位机器人」）。
  *
- * 仅作用于普通 PvP 房（`sessionMode=1` + `sessionType=0`）；练习房 / 激战 / 怪物模式的槽位布局固定，不受影响。
+ * 仅作用于普通 PvP / 复活房（`sessionType=0 / 10`）；练习房 / 激战 / 怪物模式的槽位布局固定，不受影响。
  */
 @Serializable
 data class RoomConfig(

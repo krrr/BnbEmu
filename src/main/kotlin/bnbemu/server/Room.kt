@@ -85,10 +85,10 @@ class Room(
 
     var sessionId = DEFAULT_SESSION_ID
 
-    /** sub_517233 的 a4: 0 = 练习 / AI 房, 1 = 普通房 */
+    /** sub_517233 的 a4: 分队规则 Teams (普通/任务: 0 = Free/Any 任意人数, 1 = Manner/Even Teams Only 人数相等, 2 = Fair 自动分队; 天梯: 0..3 人数档位) */
     var sessionMode = 0
 
-    /** a5 房型: 15 = 练习房, 0 = 普通房, 14 = 怪物模式, 16 = 激战模式; 需原样回显到 S→C op 83 */
+    /** a5 房型: 15 = 练习房, 0 = 普通房, 10 = 复活模式, 14 = 怪物模式, 16 = 激战模式; 需原样回显到 S→C op 83 */
     var sessionType = SESSION_TYPE_PRACTICE
 
     /** sub_516C5A 按房型查表算出的规则 id: 15 → 66, 0 → 0 */
@@ -102,7 +102,7 @@ class Room(
     var localBombers: List<Int> = emptyList()
 
     val mode: RoomMode
-        get() = RoomMode.fromSession(sessionMode, sessionType)
+        get() = RoomMode.fromSession(sessionType)
 
     val isAIBattle: Boolean
         get() = mode == RoomMode.AI_BATTLE
@@ -174,7 +174,7 @@ class Room(
     }
 
     /**
-     * 普通 PvP 房 (`sessionMode != 0 && sessionType == 0`) 布局初始化：
+     * 普通 PvP / Revival 房 (`sessionType = 0 / 10`，与 `sessionMode` 无关) 布局初始化：
      * - 0 号槽：真人房主 (`FLAG_CHIEF`, 颜色 0)
      * - 1..7 号槽：空闲开放 (`SlotOccupant.Empty`, `state = 0`)，等待服务端 Bot 入座，绝不填客户端 AI。
      */
@@ -979,7 +979,7 @@ class Room(
 }
 
 /**
- * 房间玩法模式枚举：取代散落的 `isAIBattle` / `isMonsterMode` / `sessionMode` 布尔组合，
+ * 房间玩法模式枚举：由 `sessionType`（`a5`）唯一决定，取代散落的布尔组合，
  * 让建房布局、进房链、槽位开关、开局队标与结算在编译期强制穷尽检查。
  */
 enum class RoomMode {
@@ -992,22 +992,20 @@ enum class RoomMode {
     /** 怪物/通关模式（sessionType = 14，0..3 真人合作打怪） */
     MONSTER,
 
-    /** 普通 PvP 房（sessionType = 0 且 sessionMode != 0，真人与服务端 Bot 均按普通玩家参战） */
+    /** 普通 PvP 房（sessionType = 0，真人与服务端 Bot 均按普通玩家参战，与 sessionMode 无关） */
     NORMAL_PVP,
 
-    /** Revival / 复活模式（sessionType = 10 且 sessionMode != 0，PvP 房间布局 + 阵亡 4.5s 复活 + 2 分钟击杀计分） */
+    /** Revival / 复活模式（sessionType = 10，PvP 房间布局 + 阵亡 4.5s 复活 + 2 分钟击杀计分） */
     REVIVAL,
     ;
 
     companion object {
-        fun fromSession(sessionMode: Int, sessionType: Int): RoomMode = when {
-            sessionType == SESSION_TYPE_MONSTER -> MONSTER
-            sessionType == SESSION_TYPE_BATTLE -> AI_BATTLE
-            sessionType == SESSION_TYPE_PRACTICE -> PRACTICE
-            sessionType == SESSION_TYPE_REVIVAL && sessionMode != 0 -> REVIVAL
-            sessionType == SESSION_TYPE_NORMAL && sessionMode != 0 -> NORMAL_PVP
-            sessionMode != 0 -> NORMAL_PVP
-            else -> PRACTICE
+        fun fromSession(sessionType: Int): RoomMode = when (sessionType) {
+            SESSION_TYPE_MONSTER -> MONSTER
+            SESSION_TYPE_BATTLE -> AI_BATTLE
+            SESSION_TYPE_PRACTICE -> PRACTICE
+            SESSION_TYPE_REVIVAL -> REVIVAL
+            else -> NORMAL_PVP
         }
     }
 }

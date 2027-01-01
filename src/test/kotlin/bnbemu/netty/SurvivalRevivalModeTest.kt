@@ -94,11 +94,14 @@ class SurvivalRevivalModeTest {
         assertEquals("SurvivalReviveReq", OpcodeManager.recvOps[144])
         assertEquals(SurvivalReviveReq, handlerArray[144])
 
-        assertEquals(RoomMode.REVIVAL, RoomMode.fromSession(sessionMode = 1, sessionType = SESSION_TYPE_REVIVAL))
-        assertEquals(RoomMode.NORMAL_PVP, RoomMode.fromSession(sessionMode = 1, sessionType = SESSION_TYPE_NORMAL))
-        assertEquals(RoomMode.PRACTICE, RoomMode.fromSession(sessionMode = 0, sessionType = SESSION_TYPE_PRACTICE))
-        // 未知非练习房型 (sessionMode=1) 不再静默掉回练习模式
-        assertEquals(RoomMode.NORMAL_PVP, RoomMode.fromSession(sessionMode = 1, sessionType = 11))
+        assertEquals(RoomMode.REVIVAL, RoomMode.fromSession(SESSION_TYPE_REVIVAL))
+        assertEquals(RoomMode.NORMAL_PVP, RoomMode.fromSession(SESSION_TYPE_NORMAL))
+        assertEquals(RoomMode.PRACTICE, RoomMode.fromSession(SESSION_TYPE_PRACTICE))
+        // 未知非练习房型不再静默掉回练习模式
+        assertEquals(RoomMode.NORMAL_PVP, RoomMode.fromSession(11))
+        // Free 规则 (sessionMode=0) 创建普通房 / 复活房同样按 sessionType 判定，不误判为练习房
+        assertEquals(RoomMode.NORMAL_PVP, Room().apply { sessionMode = 0; sessionType = SESSION_TYPE_NORMAL }.mode)
+        assertEquals(RoomMode.REVIVAL, Room().apply { sessionMode = 0; sessionType = SESSION_TYPE_REVIVAL }.mode)
     }
 
     @Test
