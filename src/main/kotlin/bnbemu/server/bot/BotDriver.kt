@@ -268,6 +268,24 @@ class BotBattleRunner(
         }
     }
 
+    /**
+     * Revival 模式下某服务端 Bot 复活时调用：重置大脑内部目标状态、清除旧坐标审计基线，
+     * 并立即补发一帧位于新出生点的 UDP Move 包，使客户端画面同步到位。
+     */
+    fun onSlotRevived(slotId: Int, nowMs: Long) {
+        val bot = bots[slotId] ?: return
+        bot.brain.reset()
+        bot.lastAuditPosX = Int.MIN_VALUE
+        bot.lastAuditPosY = Int.MIN_VALUE
+        bot.lastGridRow = Int.MIN_VALUE
+        bot.lastGridCol = Int.MIN_VALUE
+        val simSlot = battle.sim.slot(slotId) ?: return
+        val seq = bot.udpSeq
+        bot.udpSeq = (bot.udpSeq + 1) and 0xFF
+        bot.lastProbeAtMs = nowMs
+        sendMove(slotId, bot.userId, simSlot.posX, simSlot.posY, simSlot.action, seq)
+    }
+
     /** 每帧（默认 33ms）推进在线 Bot：维护 UDP 保活并委托 [BattleSession.sim] 执行零分配物理与交互。 */
     fun tick(nowMs: Long, dtMs: Long) {
         if (bots.isEmpty()) return

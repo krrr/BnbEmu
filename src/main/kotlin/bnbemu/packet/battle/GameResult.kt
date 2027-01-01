@@ -78,10 +78,16 @@ sealed class GameResultSlotSnapshot {
         val expBefore: Int = 0,      // +124 战前等级进度，千分比（0..1000 = 00.0%..100.0%）
         val expAfter: Int = 50,      // +128 战后等级进度，EXP% 列动画的终点（0 → 5.0%）
         val lucciGained: Int = 100,  // +152 本局获得金币
+        val kills: Int = 0,          // +72  KILLS
+        val saves: Int = 0,          // +76  SAVES
+        val deaths: Int = 0,         // +208 Revival/Survival 扩展列 1 (CA.exe sub_5416AB)
+        val maxCombo: Int = 0,       // +212 Revival/Survival 扩展列 2 (CA.exe sub_5416AB)
     ) : GameResultSlotSnapshot()
     data class Ai(
         val aiLevel: Int = 1,
         val teamId: Int = WINNER_TEAM_AI,
+        val kills: Int = 0,
+        val saves: Int = 0,
     ) : GameResultSlotSnapshot()
 }
 
@@ -92,6 +98,13 @@ fun GameResult(
     slots: List<GameResultSlotSnapshot>,
     /** 怪物模式最终 Boss 关胜利时置 true（header[0]=1，触发 "MISSION PERFECT!!" 印章）；其余场景恒 false。 */
     missionClear: Boolean = false,
+    /**
+     * Revival / Survival 模式 (`sessionType = 10`) 时置 true：
+     * 客户端 `CSurvivalComponent::sub_573269 -> sub_5416AB` 在每个 `slotType == 1` (Human)
+     * 槽位 63 字节末尾立即额外读取 `E1(deaths) + E1(maxCombo)` 写入 `+208 / +212`；
+     * 若少写这 2 字节会导致后续槽位解析全部错位。
+     */
+    survivalMode: Boolean = false,
 ) = PKT {
     val isDraw = winnerTeam < 0 || winnerTeam == WINNER_TEAM_DRAW
     val headerWinnerTeam = if (isDraw) WINNER_TEAM_DRAW else winnerTeam
@@ -131,8 +144,8 @@ fun GameResult(
                 Encode1(1) // slotType = 1 (Human)
                 Encode4(0) // score / unk（客户端读完即丢弃）
                 Encode1(frame) // +68 结果标签帧 (RESULT_FRAME_WIN / RESULT_FRAME_LOSE)
-                Encode1(0) // +72 KILLS
-                Encode1(0) // +76 SAVES
+                Encode1(slot.kills.coerceIn(0, 255)) // +72 KILLS
+                Encode1(slot.saves.coerceIn(0, 255)) // +76 SAVES
                 Encode1(0) // +80
                 Encode4(expTo) // +84 EXP（备用列布局，header unk4 != 0 时用；0x5599B4 写入 CLadderInfo / 房间槽 +0x3C）
                 Encode1(0) // +88 exp bonus % / CLadderInfo / 房间槽 +0x30
@@ -160,14 +173,19 @@ fun GameResult(
                 Encode4(0) // +164
                 Encode4(0) // +168
                 Encode1(0) // +172
+                if (survivalMode) {
+                    // CA.exe 0x005416AB (CSurvivalComponent::sub_573269): 每 Human 槽额外 2B
+                    Encode1(slot.deaths.coerceIn(0, 255))   // +208
+                    Encode1(slot.maxCombo.coerceIn(0, 255)) // +212
+                }
             }
             is GameResultSlotSnapshot.Ai -> {
                 val aiPlayerLevel = AI_LEVEL_TO_LEVEL[slot.aiLevel] ?: 1
                 Encode1(2) // slotType = 2 (AI Bot)
                 Encode1(frame) // +68 结果标签帧 —— 输的一方必须写 LOSE 帧，
                                // 写 0 会让电脑对手那行显示 "YOU WIN!!"
-                Encode1(0) // +72 KILLS
-                Encode1(0) // +76 SAVES
+                Encode1(slot.kills.coerceIn(0, 255)) // +72 KILLS
+                Encode1(slot.saves.coerceIn(0, 255)) // +76 SAVES
                 Encode2(aiPlayerLevel) // +132
             }
             GameResultSlotSnapshot.Empty -> {

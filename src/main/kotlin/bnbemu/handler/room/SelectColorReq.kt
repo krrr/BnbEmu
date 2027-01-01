@@ -18,7 +18,7 @@ val SelectColorReq = PKTHandler { c ->
     val room = Room.current ?: return@PKTHandler
     if (slotIdx in room.slots.indices) {
         room.setSlotColor(slotIdx, colorIdx, broadcast = false)
-        val pkt = SelectColor(slot = slotIdx, color = colorIdx, extended = room.isNormalPvp)
+        val pkt = SelectColor(slot = slotIdx, color = colorIdx, extended = room.isPvpRoom)
         if (room.uniqueClients.any()) room BC pkt else c send pkt
     }
 }

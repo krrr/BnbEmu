@@ -26,6 +26,7 @@ import bnbemu.packet.lobby.SESSION_TYPE_BATTLE
 import bnbemu.packet.lobby.SESSION_TYPE_MONSTER
 import bnbemu.packet.lobby.SESSION_TYPE_NORMAL
 import bnbemu.packet.lobby.SESSION_TYPE_PRACTICE
+import bnbemu.packet.lobby.SESSION_TYPE_REVIVAL
 import bnbemu.packet.room.PracticeSetSlotAI
 import bnbemu.packet.room.PracticeSlotReady
 import bnbemu.packet.room.RemovePlayer
@@ -112,6 +113,13 @@ class Room(
     val isNormalPvp: Boolean
         get() = mode == RoomMode.NORMAL_PVP
 
+    val isRevivalMode: Boolean
+        get() = mode == RoomMode.REVIVAL
+
+    /** 是否属于标准 PvP 房间舞台（CPrepareStage：普通 PvP 或 Revival 复活模式），支持自由分队与服务端 Bot。 */
+    val isPvpRoom: Boolean
+        get() = mode == RoomMode.NORMAL_PVP || mode == RoomMode.REVIVAL
+
     fun chiefSlotIndex(): Int =
         slots.indexOfFirst { it.occupant is SlotOccupant.Human && (it.state.toInt() and FLAG_CHIEF) != 0 }
             .takeIf { it >= 0 } ?: 0
@@ -130,7 +138,7 @@ class Room(
     fun teamIdForSlot(slotIdx: Int): Int {
         val slot = slots.getOrNull(slotIdx) ?: return WINNER_TEAM_HUMAN
         return when (mode) {
-            RoomMode.NORMAL_PVP -> slot.color.toInt() and SLOT_COLOR_MASK
+            RoomMode.NORMAL_PVP, RoomMode.REVIVAL -> slot.color.toInt() and SLOT_COLOR_MASK
             RoomMode.PRACTICE, RoomMode.AI_BATTLE, RoomMode.MONSTER -> when (slot.occupant) {
                 is SlotOccupant.ClientAi -> WINNER_TEAM_AI
                 else -> WINNER_TEAM_HUMAN
@@ -373,7 +381,7 @@ class Room(
         broadcast: Boolean = true,
     ): Int? {
         assertInEventLoop()
-        if (!isNormalPvp || battle != null) return null
+        if (!isPvpRoom || battle != null) return null
         if (!BotBrainRegistry.exists(brainId)) return null
 
         val targetIdx = if (slotIdx != null) {
@@ -476,7 +484,7 @@ class Room(
         broadcast: Boolean = false,
     ): List<Int> {
         assertInEventLoop()
-        if (!isNormalPvp || battle != null) return emptyList()
+        if (!isPvpRoom || battle != null) return emptyList()
         val want = count.coerceIn(0, MAX_SESSION_SLOTS - 1)
         if (want == 0) return emptyList()
 
@@ -521,7 +529,7 @@ class Room(
         val slot = slots.getOrNull(slotIdx) ?: return false
         slot.color = colorIdx and SLOT_COLOR_MASK
         if (broadcast && uniqueClients.any()) {
-            BC(SelectColor(slot = slotIdx, color = slot.color.toInt(), extended = isNormalPvp))
+            BC(SelectColor(slot = slotIdx, color = slot.color.toInt(), extended = isPvpRoom))
         }
         return true
     }
@@ -536,9 +544,9 @@ class Room(
         return true
     }
 
-    /** 普通 PvP 房开局前校验：返回 null 表示允许开局，否则返回 S→C op 111 失败原因码。 */
+    /** PvP 房开局前校验：返回 null 表示允许开局，否则返回 S→C op 111 失败原因码。 */
     fun validateNormalPvpStart(): Int? {
-        if (!isNormalPvp) return null
+        if (!isPvpRoom) return null
         val seated = slots.indices.filter { slots[it].isProtocolHuman }
         if (seated.size < 2) return START_ERR_NEED_MORE_PLAYERS
         val chief = chiefSlotIndex()
@@ -639,6 +647,11 @@ class Room(
         val sessionConfig = battleConfig.copy()
         if (monsterStage != null && sessionConfig.sim.matchTimeoutMs == SimConfig.DEFAULT_MATCH_TIMEOUT_MS) {
             sessionConfig.sim = sessionConfig.sim.copy(matchTimeoutMs = monsterStage.playTimeMs)
+        } else if (isRevivalMode && sessionConfig.sim.matchTimeoutMs == SimConfig.DEFAULT_MATCH_TIMEOUT_MS) {
+            sessionConfig.sim = sessionConfig.sim.copy(matchTimeoutMs = SurvivalBattleController.MATCH_DURATION_MS)
+        }
+        if (isMonsterMode || isRevivalMode) {
+            sessionConfig.sim = sessionConfig.sim.copy(enableAutoOutcome = false)
         }
         val hasServerBots = initialSlots.any { it.actor is BattleActor.ServerBot }
         if (hasServerBots) {
@@ -674,6 +687,11 @@ class Room(
                     chiefSlotProvider = { chiefSlotIndex() },
                     resolveHumanSlotProvider = { client, reported -> resolveHumanSlot(client, reported) },
                     onBoardChanged = { nextRef -> activeMapId = nextRef.mapId },
+                )
+            } else if (isRevivalMode) {
+                session.survival = SurvivalBattleController(
+                    battle = session,
+                    mapId = loadedMapId,
                 )
             }
             if (hasServerBots) {
@@ -976,13 +994,19 @@ enum class RoomMode {
 
     /** 普通 PvP 房（sessionType = 0 且 sessionMode != 0，真人与服务端 Bot 均按普通玩家参战） */
     NORMAL_PVP,
+
+    /** Revival / 复活模式（sessionType = 10 且 sessionMode != 0，PvP 房间布局 + 阵亡 4.5s 复活 + 2 分钟击杀计分） */
+    REVIVAL,
     ;
 
     companion object {
         fun fromSession(sessionMode: Int, sessionType: Int): RoomMode = when {
             sessionType == SESSION_TYPE_MONSTER -> MONSTER
             sessionType == SESSION_TYPE_BATTLE -> AI_BATTLE
+            sessionType == SESSION_TYPE_PRACTICE -> PRACTICE
+            sessionType == SESSION_TYPE_REVIVAL && sessionMode != 0 -> REVIVAL
             sessionType == SESSION_TYPE_NORMAL && sessionMode != 0 -> NORMAL_PVP
+            sessionMode != 0 -> NORMAL_PVP
             else -> PRACTICE
         }
     }

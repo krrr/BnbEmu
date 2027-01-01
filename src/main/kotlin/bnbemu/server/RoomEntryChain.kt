@@ -88,8 +88,8 @@ fun sendRoomEntryChain(c: ClientSocket, room: Room, init: Boolean = true) {
             }
             c.send(NpcAvailability())
         }
-        RoomMode.NORMAL_PVP -> {
-            // 普通 PvP 房（CPrepareStage）：绝不发 op 103；逐槽下发已有普通玩家（含服务端 Bot）的 op 100 / 104 / 105 / 102。
+        RoomMode.NORMAL_PVP, RoomMode.REVIVAL -> {
+            // PvP 房（CPrepareStage，普通/Revival 共用）：绝不发 op 103；逐槽下发已有普通玩家（含服务端 Bot）的 op 100 / 104 / 105 / 102。
             for (slotIdx in 0 until MAX_SESSION_SLOTS) {
                 val s = room.slots[slotIdx]
                 if (!s.isProtocolHuman) continue

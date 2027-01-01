@@ -444,7 +444,7 @@ object ChatDebugCommands {
             }
             "add" -> {
                 val room = Room.current ?: throw IllegalStateException("not in a room")
-                require(room.isNormalPvp) { "room is ${room.mode}, !bot add requires PvP room" }
+                require(room.isPvpRoom) { "room is ${room.mode}, !bot add requires PvP room" }
                 require(room.battle == null) { "cannot add bot during battle" }
                 val count = args.int(1, 1).coerceIn(1, 7)
                 val brainId = args.str(2)?.lowercase() ?: TacticalBotBrain.BRAIN_ID

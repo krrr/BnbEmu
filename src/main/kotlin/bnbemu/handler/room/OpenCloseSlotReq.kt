@@ -39,7 +39,7 @@ val OpenCloseSlotReq = PKTHandler { c ->
     if (slotIdx !in room.slots.indices) return@PKTHandler
 
     when (room.mode) {
-        RoomMode.NORMAL_PVP, RoomMode.MONSTER -> {
+        RoomMode.NORMAL_PVP, RoomMode.REVIVAL, RoomMode.MONSTER -> {
             handleHumanSlotToggle(room, c, slotIdx, isClosing)
         }
         RoomMode.AI_BATTLE -> {

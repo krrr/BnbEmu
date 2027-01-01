@@ -69,6 +69,9 @@ EatObstacleResult: 144
 DynamicItemDrop: 295
 BomberDie: 159
 ReviveBomber: 160
+# ----- revival / survival (mode 10, CA.exe CSurvivalComponent::OnPacket 0x00573F55) -----
+SurvivalScoreSync: 154
+SurvivalReviveSchedule: 161
 SetBomberState: 146
 BomberSpringJump: 146
 BomberDeathDrop: 146

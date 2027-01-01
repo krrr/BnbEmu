@@ -462,6 +462,10 @@ class BattleSession(
     var monster: MonsterBattleController? = null
         internal set
 
+    /** Revival / Survival 模式（Mode 10）控制器；仅 Revival 对局实例化，随本会话销毁自动释放。 */
+    var survival: SurvivalBattleController? = null
+        internal set
+
     /** 服务端 PvP Bot 局内驱动器；仅存在 [BattleActor.ServerBot] 时挂载，随本会话销毁自动释放。 */
     var botRunner: BotBattleRunner? = null
         internal set
@@ -633,6 +637,7 @@ class BattleSession(
         }
 
         if (!isDestroyed && !gameOverSent) {
+            survival?.tick(now)
             botRunner?.tick(now, dtMs)
         }
     }
@@ -1311,6 +1316,12 @@ class BattleSession(
         val dropDesc = if (drops.isEmpty()) "" else " | 爆落=${drops.size}件"
         Logger.info("[BattleSession] BomberDie slot=$slotId ($actorLabel, team=${slot.teamId}) | 存活阵营=$aliveTeams$dropDesc")
 
+        val survivalCtrl = survival
+        if (survivalCtrl != null) {
+            survivalCtrl.onActorDied(victimSlot = slotId, killerSlot = killerSlotId, nowMs = nowMs())
+            return
+        }
+
         finishMatchIfDecided()
     }
 
@@ -1324,8 +1335,8 @@ class BattleSession(
 
     fun onLastTeamStanding(slotId: Int) {
         assertInEventLoop()
-        // 怪物模式（Mode 14）胜负完全由怪物通关目标决定，不走客户端"只剩一队"（否则 2P 开局即误判胜利）
-        if (monster != null) return
+        // 怪物模式（Mode 14）与 Revival 模式（Mode 10）均不走客户端"只剩一队"淘汰结算
+        if (monster != null || survival != null) return
         if (slotId !in slotStates.indices) return
         if (phase != Phase.RUNNING || gameOverSent) return
 
@@ -1355,19 +1366,29 @@ class BattleSession(
         )
     }
 
-    /** 对局超时（默认 3 分钟 = 180,000ms，怪物模式默认 120,000ms）：普通/练习判平局，怪物模式判失败。 */
+    /** 对局超时（默认 3 分钟 = 180,000ms，怪物/Revival 模式默认 120,000ms）：普通/练习判平局，怪物模式判失败，Revival 按击杀数判胜负。 */
     fun onMatchTimeout() {
         assertInEventLoop()
         if (phase != Phase.RUNNING || gameOverSent) return
         if (monster?.isTransitioningOrLoading == true) return
-        val timeoutOutcome: MatchOutcome =
-            if (monster != null) MatchOutcome.TeamWin(WINNER_TEAM_AI) else MatchOutcome.Draw
+        val timeoutOutcome: MatchOutcome = when {
+            monster != null -> MatchOutcome.TeamWin(WINNER_TEAM_AI)
+            survival != null -> survival!!.resolveTimeoutOutcome()
+            else -> MatchOutcome.Draw
+        }
         emitMatchResult(
             outcome = timeoutOutcome,
             winnerSlot = -1,
             trigger = MatchEndTrigger.TIMEOUT,
             detail = "对局超时(${config.sim.matchTimeoutMs}ms)"
         )
+    }
+
+    /** 响应客户端 `C→S op 144 (SurvivalReviveReq)`，完成 Revival 模式本机玩家复活。 */
+    fun onSurvivalClientRevived(slotId: Int): Boolean {
+        assertInEventLoop()
+        if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return false
+        return survival?.onClientReviveAck(slotId, nowMs()) ?: false
     }
 
     /**
@@ -2362,16 +2383,23 @@ class BattleSession(
         delayMs: Int,
         missionClear: Boolean = false,
     ): PKT {
+        val survivalCtrl = survival
         val mergedSlots = resultSlotsProvider().mapIndexed { idx, snap ->
             val reward = settlement?.slotRewards?.get(idx)
-            if (snap is GameResultSlotSnapshot.Human && reward != null) {
-                snap.copy(
-                    expBefore = reward.expBefore,
-                    expAfter = reward.expAfter,
-                    lucciGained = reward.lucciGained,
+            val sStat = survivalCtrl?.statsOf(idx)
+            when (snap) {
+                is GameResultSlotSnapshot.Human -> snap.copy(
+                    expBefore = reward?.expBefore ?: snap.expBefore,
+                    expAfter = reward?.expAfter ?: snap.expAfter,
+                    lucciGained = reward?.lucciGained ?: snap.lucciGained,
+                    kills = sStat?.kills ?: snap.kills,
+                    deaths = sStat?.deaths ?: snap.deaths,
+                    maxCombo = sStat?.maxCombo ?: snap.maxCombo,
                 )
-            } else {
-                snap
+                is GameResultSlotSnapshot.Ai -> snap.copy(
+                    kills = sStat?.kills ?: snap.kills,
+                )
+                GameResultSlotSnapshot.Empty -> snap
             }
         }
         return GameResult(
@@ -2379,6 +2407,7 @@ class BattleSession(
             delayMs = delayMs,
             slots = mergedSlots,
             missionClear = missionClear,
+            survivalMode = survivalCtrl != null,
         )
     }
 
@@ -2530,6 +2559,8 @@ class BattleSession(
         managedFutures.clear()
         managedSnapshot.forEach { it.cancel(false) }
         monster = null
+        survival?.clear()
+        survival = null
         botRunner?.destroy()
         botRunner = null
         clearSimulationState()

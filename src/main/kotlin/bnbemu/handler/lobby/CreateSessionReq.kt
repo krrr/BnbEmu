@@ -20,7 +20,7 @@ val CreateSessionReq = PKTHandler { c ->
     val mode = Decode1                          // a4: 0 练习 / AI 房, 1 普通房
     val playerCount = Decode1.coerceIn(0, 8)
     val bombers = List(playerCount) { Decode1 } // 每个本地玩家一个, 不能固定读 1 个
-    val sessionType = Decode1                   // a5: 15 练习房, 0 普通房, 14 怪物, 16 激战
+    val sessionType = Decode1                   // a5: 15 练习房, 0 普通房, 10 复活, 14 怪物, 16 激战
     val ruleId = Decode4
 
     val roomLoop = runCatching { c.ch.eventLoop() }.getOrElse { NettyServer.workerGroup.next() }
@@ -54,7 +54,7 @@ val CreateSessionReq = PKTHandler { c ->
             room.setupMonsterSlots(player, c, bombers)
         }
         RoomMode.AI_BATTLE -> room.setupAiBattleSlots(player, c, bombers)
-        RoomMode.NORMAL_PVP -> room.setupNormalPvpSlots(player, c, bombers)
+        RoomMode.NORMAL_PVP, RoomMode.REVIVAL -> room.setupNormalPvpSlots(player, c, bombers)
         RoomMode.PRACTICE -> room.setupPracticeSlots(player, c, bombers)
     }
 

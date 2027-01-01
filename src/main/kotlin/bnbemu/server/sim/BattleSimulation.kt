@@ -2544,7 +2544,13 @@ class BattleSimulation(
         s.clearEatenItems()
     }
 
-    fun reviveActor(slotId: Int): Boolean {
+    fun reviveActor(
+        slotId: Int,
+        spawnPosX: Int? = null,
+        spawnPosY: Int? = null,
+        invulnMs: Long = 0L,
+        resetStats: Boolean = false,
+    ): Boolean {
         if (phase != SimPhase.RUNNING) return false
         val s = slots.getOrNull(slotId) ?: return false
         if (!s.hasSeat || s.isAlive) return false
@@ -2552,10 +2558,14 @@ class BattleSimulation(
         s.isTrapped = false
         s.trappedAtMs = 0L
         s.trappedUntilMs = 0L
-        s.stats.vehicleItemType = -1
-        s.stats.clearActiveItem()
+        if (resetStats) {
+            s.stats = ActorBattleStats.fromBase(BattleAttrCatalog.bomberStats(s.bomberId))
+        } else {
+            s.stats.vehicleItemType = -1
+            s.stats.clearActiveItem()
+        }
         s.dismountInvulnUntilMs = 0L
-        s.rescueInvulnUntilMs = 0L
+        s.rescueInvulnUntilMs = if (invulnMs > 0L) nowMs + invulnMs else 0L
         s.releaseAnimLockUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
         s.clearShield()
@@ -2564,6 +2574,15 @@ class BattleSimulation(
         resetPushState(s)
         s.clearEatenItems()
         s.clearDeathDrops()
+        if (spawnPosX != null && spawnPosY != null) {
+            s.posX = spawnPosX
+            s.posY = spawnPosY
+            s.gridRow = SimConfig.pixelToGridRow(spawnPosY, height)
+            s.gridCol = SimConfig.pixelToGridCol(spawnPosX, width)
+            s.lastMoveDir = BotMoveDirection.DOWN
+            s.action = BotMoveDirection.DOWN.idleAction
+            s.moveRemainderSubPx = 0L
+        }
         return true
     }
 

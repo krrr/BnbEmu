@@ -47,6 +47,8 @@ EatItemReq: 110
 EatObstacleReq: 111
 BomberActionReq: 112
 ThrowDartReq: 121
+# ----- revival / survival (mode 10, CA.exe CSurvivalComponent::Update 0x005736C3) -----
+SurvivalReviveReq: 144
 SetEffectReq: 147
 DropObstacleReq: 148
 SyncErrorReportReq: 149

@@ -24,11 +24,13 @@ import bnbemu.packet.lobby.SESSION_TYPE_BATTLE
 import bnbemu.packet.lobby.SESSION_TYPE_MONSTER
 import bnbemu.packet.lobby.SESSION_TYPE_NORMAL
 import bnbemu.packet.lobby.SESSION_TYPE_PRACTICE
+import bnbemu.packet.lobby.SESSION_TYPE_REVIVAL
 import bnbemu.packet.room.SetPlayer
 import bnbemu.packet.room.StartGameResult
 import bnbemu.server.Room
 import bnbemu.server.RoomMode
 import bnbemu.server.SlotOccupant
+import bnbemu.server.SurvivalBattleController
 import bnbemu.server.bomber
 import bnbemu.service.player
 import bnbemu.service.protocolProfile
@@ -119,7 +121,7 @@ val StartGameReq = PKTHandler { c ->
     val activeSlots = room.slots.indices.filter { i ->
         when (room.mode) {
             RoomMode.MONSTER -> room.slots[i].occupant is SlotOccupant.Human
-            RoomMode.NORMAL_PVP -> room.slots[i].isProtocolHuman
+            RoomMode.NORMAL_PVP, RoomMode.REVIVAL -> room.slots[i].isProtocolHuman
             RoomMode.PRACTICE, RoomMode.AI_BATTLE -> room.slots[i].isOccupied
         }
     }.ifEmpty { if (room.isMonsterMode) listOf(room.chiefSlotIndex()) else (0..7).toList() }
@@ -131,7 +133,7 @@ val StartGameReq = PKTHandler { c ->
     val slotTeams = activeSlots.associateWith { i ->
         val slot = room.slots.getOrNull(i)
         when (room.mode) {
-            RoomMode.NORMAL_PVP -> room.teamIdForSlot(i)
+            RoomMode.NORMAL_PVP, RoomMode.REVIVAL -> room.teamIdForSlot(i)
             RoomMode.PRACTICE, RoomMode.AI_BATTLE, RoomMode.MONSTER ->
                 if (i == 0 || slot?.occupant is SlotOccupant.Human) 0 else 8
         }
@@ -158,10 +160,15 @@ val StartGameReq = PKTHandler { c ->
         RoomMode.MONSTER -> SESSION_TYPE_MONSTER
         RoomMode.AI_BATTLE -> SESSION_TYPE_BATTLE
         RoomMode.NORMAL_PVP -> SESSION_TYPE_NORMAL
+        RoomMode.REVIVAL -> SESSION_TYPE_REVIVAL
         RoomMode.PRACTICE -> SESSION_TYPE_PRACTICE
     }
     val monsterStage = if (room.isMonsterMode) MapCatalog.monsterStageOf(effectiveMapId) else null
-    val timerASec = monsterStage?.let { (it.playTimeMs / 1000L).toInt() } ?: 180
+    val timerASec = when {
+        monsterStage != null -> (monsterStage.playTimeMs / 1000L).toInt()
+        room.isRevivalMode -> SurvivalBattleController.MATCH_DURATION_SEC
+        else -> 180
+    }
 
     val hasServerBots = botCount > 0
     // 注意：CA.exe sub_553AA0 (L288551) 会对 localEndpoint.ip 额外做 htonl，而对 peers[] 不做；
@@ -212,8 +219,8 @@ val StartGameReq = PKTHandler { c ->
         ),
     )
 
-    if (room.isNormalPvp) {
-        // 普通 PvP 房为所有普通玩家槽（真人 + 服务端 Bot）下发开局版 SetPlayer(isStart=true)
+    if (room.isPvpRoom) {
+        // PvP 房（普通 / Revival）为所有普通玩家槽（真人 + 服务端 Bot）下发开局版 SetPlayer(isStart=true)
         activeSlots.forEach { slotIdx ->
             val slot = room.slots[slotIdx]
             val profile = slot.protocolProfile ?: if (slotIdx == 0) c.player else null
