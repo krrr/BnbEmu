@@ -4,10 +4,10 @@ import bnbemu.data.FxdynMapInfo
 import bnbemu.netty.PKT
 
 // ============================================================================
-// S→C op 212: 特效與角色可用性配置 (進頻道握手推送 #7, seq=118, 20B)
+// S→C op 212: 特效與可用遊戲模式配置 (進頻道握手推送 #7)
 // ============================================================================
 // 反編譯確認 CA.exe.c + F:/Games/PopTag/CA.exe 二進位 xref 交叉核對。
-// handler 共兩份、讀取順序完全一致：0x004FE5D5 (CStage::OnPacket, CA.exe.c:216374)、
+// handler 共兩份、讀取順序完全一致：0x004FE5D5 (CStage::OnPacket, CA.exe.c:216482)、
 // 0x00639944 (CSquareStage::OnPacket, CA.exe.c:490183)。
 //
 // [E4] fxDynMapChecksum ── fxdynmapinfo 資料版本/校驗戳（不是亂數種子）
@@ -35,24 +35,29 @@ import bnbemu.netty.PKT
 //     保持抓包常數即可，改值不影響客戶端行為（只要包長正確）。
 //
 // [E1] count → sub_6874FC(CFxContext, count)，經 sub_44B4D1 以混淆 byte 存入 +0x630
-// [E1×N] characters → sub_686323(CFxContext) 取 +0x628 的 std::list<int>，
-//   sub_4F9669 清空後逐筆 sub_4FD973 push_back；sub_6872E1 以「ID 是否在表內」
-//   判斷角色可用性（0~9 基礎角色直接處理、10~13 需查表、14/16 另判），
-//   呼叫點見 CA.exe.c:143771 / 150738~150746 / 159076 / 231058 / 236536。
+//   （VCCreateDlgRenew::sub_4A8233 / RoomInfoDlg::sub_4BA698 用 sub_687F1A < 3 判斷
+//   是否禁用遊戲模式大類按鈕 5103 / 5006）。
+// [E1×N] enabledGameTypes → sub_686323(CFxContext) 取 +0x628 的 std::list<int>，
+//   sub_4F9669 清空後逐筆 sub_4FD973 push_back；sub_6872E1 以「模式 ID 是否在表內」
+//   判斷各遊戲模式可用性：
+//   - 0=普通（不查表直接返回 1）
+//   - 10=Survival (Rehab)、11=Hedgehog、12=Captain (FlagHunt)、13=TimeBomb
+//   - 14=Monster (改判 CNewConfig flag 15)、16=AI Battle
+//   呼叫點見 CA.exe.c:143878 / 145183 / 150845~150853 / 159183 / 160206 / 231165 / 236643。
 //
 fun FxConfig(
     fxDynMapChecksum: Int = FxdynMapInfo.checksum,
     highLevelMacroDetect: Int = 0,
     reservedU16: Int = 22,
     reservedU32: Int = 1,
-    characters: List<Int> = listOf(0, 1, 2, 3, 4, 6, 8, 9)
+    enabledGameTypes: List<Int> = listOf(0, 10, 11, 12, 13, 16)
 ) = PKT {
     Encode4(fxDynMapChecksum)
     Encode1(highLevelMacroDetect)
     Encode2(reservedU16)
     Encode4(reservedU32)
-    Encode1(characters.size)
-    for (charId in characters) {
-        Encode1(charId)
+    Encode1(enabledGameTypes.size)
+    for (gameTypeId in enabledGameTypes) {
+        Encode1(gameTypeId)
     }
 }

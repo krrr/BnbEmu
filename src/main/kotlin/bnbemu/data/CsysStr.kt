@@ -161,6 +161,12 @@ object CsysStr {
         "Ch28" to "Posh Lucy",
         "Ch30" to "Erini",
         "Ch31" to "Posh Erini",
+
+        // ---- 创建房间 / 房间信息对话框：游戏子模式说明 Tooltip ----
+        "CreateDlgRenewGTSurvival" to "Respawn after getting popped! Score the most KOs to win!",
+        "CreateDlgRenewGTHedgehog" to "Popped players turn into spiky hedgehogs that can pop foes or rescue teammates!",
+        "CreateDlgRenewGTCaptain" to "Protect your Captain! If the Captain is popped, the whole team loses!",
+        "CreateDlgRenewGTTimebomb" to "Pass the ticking time bomb to another player before it explodes!",
     )
 
     /** csysstr.ssd 缓存体明文：u16 LE 条数 + 逐条两个 u32 LE 长度前缀串。 */

@@ -192,14 +192,14 @@ class FxdynMapInfoPacketTest {
         FxConfig().encode(SendPacketBase(buf))
         val bytes = ByteArray(buf.readableBytes())
         buf.readBytes(bytes)
-        assertEquals(20, bytes.size)
+        assertEquals(18, bytes.size)
 
         val wire = bytes.copyOfRange(0, 4).fold(0) { acc, b -> (acc shl 8) or (b.toInt() and 0xFF) }
         assertEquals(FxdynMapInfo.checksum xor 0x96CA5395.toInt(), wire, "Encode4 写入实时校验戳")
         assertArrayEquals(
-            "5a a5 7f 96 ca 53 94 52 5a 5b 58 59 5e 5c 52 53".toBA(),
-            bytes.copyOfRange(4, 20),
-            "macroDetect / 两个保留字段 / 角色列表仍与抓包逐字节一致",
+            "5a a5 7f 96 ca 53 94 5c 5a 50 51 56 57 4a".toBA(),
+            bytes.copyOfRange(4, 18),
+            "macroDetect / 两个保留字段 / 可用游戏模式列表（0, 10~13, 16）逐字节一致",
         )
     }
 }
