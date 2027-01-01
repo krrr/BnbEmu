@@ -145,7 +145,7 @@ class BotBattleRunner(
         }
 
         override fun onActorRescued(slotId: Int, saverSlotId: Int, posX: Int, posY: Int) {
-            battle.freeBomber(slotId, saverSlot = saverSlotId, x = posX, y = posY)
+            battle.onSimActorRescued(slotId, saverSlot = saverSlotId, x = posX, y = posY)
         }
 
         override fun onActorUsedNeedle(slotId: Int, posX: Int, posY: Int) {

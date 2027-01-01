@@ -142,7 +142,7 @@ val BomberActionReq = PKTHandler { c ->
                 Logger.debug("[op112] slot=$slotId action=0x30 脱困上报 saver=$saverSlot isItemRescue=$isItemRescue")
             }
             if (!isItemRescue) {
-                Room.current?.battle?.onHumanRescuedReport(slotId)
+                Room.current?.battle?.onHumanRescuedReport(slotId, saverSlot = saverSlot)
             }
         }
 

@@ -1181,6 +1181,7 @@ class BattleSimulation(
             }
         }
         if (actor.trappedUntilMs in 1..nowMs) {
+            // 受困计时耗尽自然死亡不归属放泡者或任何人，killerSlotId 恒为 -1 (0xFF)。
             killActor(actor.slotId, killerSlotId = -1, sink = sink)
         }
     }

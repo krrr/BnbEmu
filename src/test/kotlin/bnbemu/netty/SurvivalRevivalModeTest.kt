@@ -1,6 +1,7 @@
 package bnbemu.netty
 
 import bnbemu.domain.PlayerProfile
+import bnbemu.handler.battle.BomberActionReq
 import bnbemu.handler.battle.SurvivalReviveReq
 import bnbemu.handler.lobby.CreateSessionReq
 import bnbemu.handler.room.SelectColorReq
@@ -386,5 +387,127 @@ class SurvivalRevivalModeTest {
         val normalBuf = Unpooled.buffer().also { GameResult(winnerTeam = WINNER_TEAM_DRAW, slots = slots, survivalMode = false).encode(SendPacketBase(it)) }
         val survivalBuf = Unpooled.buffer().also { GameResult(winnerTeam = WINNER_TEAM_DRAW, slots = slots, survivalMode = true).encode(SendPacketBase(it)) }
         assertEquals(normalBuf.readableBytes() + 2, survivalBuf.readableBytes(), "每个 Human 槽在 survivalMode 下应恰好增加 2 字节")
+    }
+
+    @Test
+    fun `test normal PvP tracks kills and saves in shared scoreboard and writes them to GameResult`() {
+        val (ch, client) = newClient(userId = 9706, bomber = 1)
+        val room = Room.current!!
+        room.sessionMode = 1
+        room.sessionType = SESSION_TYPE_NORMAL
+        room.battleConfig.resultReturnDelayMs = -1L
+        room.battleConfig.sim = room.battleConfig.sim.copy(gameOverDelayMs = 0L)
+        room.setupNormalPvpSlots(client.player, client, listOf(1))
+        room.slots[0].color = 0
+        for (idx in 1 until 8) room.removeServerBot(idx, broadcast = false)
+        // 2v2 + 1 队友: slot 0(Human, team=0) + slot 1(Bot, team=0) + slot 4(Bot, team=0) vs slot 2/3(Bot, team=1)
+        assertEquals(1, room.addServerBot(slotIdx = 1, color = 0, broadcast = false))
+        assertEquals(2, room.addServerBot(slotIdx = 2, color = 1, broadcast = false))
+        assertEquals(3, room.addServerBot(slotIdx = 3, color = 1, broadcast = false))
+        assertEquals(4, room.addServerBot(slotIdx = 4, color = 0, broadcast = false))
+        drainOutbound(ch)
+
+        val battle = room.startGame(loadedMapId = 1)
+        assertNull(battle.survival, "普通 PvP 不挂载 SurvivalBattleController，但共享 battle.scoreboard")
+
+        // 1) slot 0 被困后由同队 slot 1 经 op 112 action=0x30 救起 -> slot 1 saves = 1
+        battle.onHumanTrappedReport(0)
+        val rescueReq = encodePacket {
+            Encode1(0x30 or 0) // action=0x30, slot=0
+            Encode2(40)
+            Encode2(79)
+            Encode1(1)         // saverSlot=1 (队友)
+            Encode1(0)         // isItemRescue=false
+        }
+        with(BomberActionReq) { rescueReq.handle(client) }
+        assertEquals(1, battle.scoreboard.statsOf(1)?.saves)
+        // 对齐真端 SetSaverIndex 8×8 矩阵：同局同一对 (saver=1, rescued=0) 再次救起不再重复计分
+        battle.onHumanTrappedReport(0)
+        val repeatSamePairReq = encodePacket {
+            Encode1(0x30 or 0)
+            Encode2(40)
+            Encode2(79)
+            Encode1(1)
+            Encode1(0)
+        }
+        with(BomberActionReq) { repeatSamePairReq.handle(client) }
+        assertEquals(1, battle.scoreboard.statsOf(1)?.saves)
+
+        // 2) slot 0 分别救起不同队友 slot 1 和 slot 4 -> slot 0 saves 累加为 2
+        assertTrue(battle.trapBotSlot(slotId = 1, x = 80, y = 79))
+        assertTrue(battle.rescueBotSlot(slotId = 1, saverSlot = 0, x = 80, y = 79))
+        assertEquals(1, battle.scoreboard.statsOf(0)?.saves)
+        assertTrue(battle.trapBotSlot(slotId = 4, x = 160, y = 79))
+        assertTrue(battle.rescueBotSlot(slotId = 4, saverSlot = 0, x = 160, y = 79))
+        assertEquals(2, battle.scoreboard.statsOf(0)?.saves)
+
+        // 3) slot 2 被 slot 0 炸困但计时耗尽自然爆泡死亡 -> 对齐真端，不给放泡者记击杀 (killerSlotId = -1)
+        val t0 = battle.sim.nowMs
+        assertTrue(battle.sim.trapActor(slotId = 2, x = 120, y = 119, attackerSlotId = 0, sink = null))
+        var timeoutKiller = -99
+        battle.sim.syncClock(t0 + battle.sim.config.trappedTimeoutMs + 1L)
+        battle.sim.stepTrappedAndFlamePhase(object : bnbemu.server.sim.BattleEventSink {
+            override fun onActorDied(slotId: Int, killerSlotId: Int) {
+                timeoutKiller = killerSlotId
+                battle.onSimActorDied(slotId, killerSlotId)
+            }
+        })
+        assertEquals(-1, timeoutKiller, "受困超时自然死亡必须传 killerSlotId=-1")
+        assertEquals(0, battle.scoreboard.statsOf(0)?.kills, "受困超时自然死亡不给放泡者增加击杀数")
+
+        // 4) slot 3 被 slot 1 显式踩爆击杀 -> 敌队全灭结算，op 150 标准布局 (无 +2B 扩展) 写出全部 kills & saves
+        battle.onBomberDie(slotId = 3, killerSlotId = 1)
+        roomCh.runPendingTasks()
+        val endPkts = drainOutbound(ch)
+        val op150 = endPkts.first { it.first == 150 }.second
+
+        assertEquals(0, op150.Decode1) // gameType
+        assertEquals(0, op150.Decode1) // winnerTeam = 0
+        op150.Decode1; op150.Decode1; op150.Decode1
+        op150.Decode4
+        op150.Decode1; op150.Decode1
+
+        val parsedKills = IntArray(8)
+        val parsedSaves = IntArray(8)
+        for (slotIdx in 0 until 8) {
+            val slotType = op150.Decode1
+            if (slotType == 1) {
+                op150.Decode4 // score/unk
+                op150.Decode1 // frame
+                parsedKills[slotIdx] = op150.Decode1 // +72 KILLS
+                parsedSaves[slotIdx] = op150.Decode1 // +76 SAVES
+                op150.Decode1 // +80
+                op150.Decode4; op150.Decode1
+                op150.Decode4; op150.Decode1
+                op150.Decode4; op150.Decode1
+                op150.Decode4; op150.Decode1; op150.Decode1; op150.Decode1
+                op150.Decode2; op150.Decode2
+                op150.Decode2; op150.Decode2
+                op150.Decode1
+                op150.Decode1; op150.Decode1; op150.Decode1
+                op150.Decode4
+                op150.Decode2
+                op150.Decode4
+                op150.Decode2
+                op150.Decode4; op150.Decode4
+                op150.Decode1
+            } else if (slotType == 2) {
+                op150.Decode1
+                parsedKills[slotIdx] = op150.Decode1
+                parsedSaves[slotIdx] = op150.Decode1
+                op150.Decode2
+            }
+        }
+        repeat(5) {
+            op150.Decode1
+            op150.Decode1
+        }
+        assertEquals(0, op150.readableBytes())
+        assertEquals(0, parsedKills[0])
+        assertEquals(2, parsedSaves[0])
+        assertEquals(1, parsedKills[1])
+        assertEquals(1, parsedSaves[1])
+        assertEquals(0, parsedKills[2])
+        assertEquals(0, parsedKills[3])
     }
 }

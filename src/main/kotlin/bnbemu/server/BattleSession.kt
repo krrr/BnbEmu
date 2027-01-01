@@ -458,6 +458,9 @@ class BattleSession(
     val activeSlotCount: Int
         get() = slotStates.count { it.hasSeat }
 
+    /** 全模式通用战绩计分板（击杀 / 救人 / 死亡 / 连杀），普通模式与 Revival 模式共用。 */
+    val scoreboard = BattleScoreboard()
+
     /** 怪物模式（StageClear / Mode 14）控制器；仅怪物模式对局实例化，随本会话销毁自动释放。 */
     var monster: MonsterBattleController? = null
         internal set
@@ -584,6 +587,7 @@ class BattleSession(
             sim.slots[it.slotId].rescueInvulnUntilMs = 0L
             it.hasUdpPose = false
         }
+        scoreboard.reset()
         phase = Phase.RUNNING
         auditDestroyedBoxCells.fill(false)
         val now = nowMs()
@@ -1314,11 +1318,17 @@ class BattleSession(
             .groupBy { it.teamId }
             .mapValues { (_, list) -> list.map { it.slotId } }
         val dropDesc = if (drops.isEmpty()) "" else " | 爆落=${drops.size}件"
-        Logger.info("[BattleSession] BomberDie slot=$slotId ($actorLabel, team=${slot.teamId}) | 存活阵营=$aliveTeams$dropDesc")
+        val killRecord = scoreboard.recordDeath(victimSlot = slotId, killerSlot = killerSlotId, slots = slotStates)
+        val killDesc = if (killRecord.effectiveKillerSlot >= 0) {
+            " | killer=${killRecord.effectiveKillerSlot}(kills=${killRecord.killerKills})"
+        } else {
+            ""
+        }
+        Logger.info("[BattleSession] BomberDie slot=$slotId ($actorLabel, team=${slot.teamId})$killDesc | 存活阵营=$aliveTeams$dropDesc")
 
         val survivalCtrl = survival
         if (survivalCtrl != null) {
-            survivalCtrl.onActorDied(victimSlot = slotId, killerSlot = killerSlotId, nowMs = nowMs())
+            survivalCtrl.onActorDied(killRecord = killRecord, nowMs = nowMs())
             return
         }
 
@@ -1923,13 +1933,36 @@ class BattleSession(
     }
 
     /** 同步真人脱困/被队友救起上报（C→S op 112 `action = 0x30`, `isItemRescue = 0`）。 */
-    fun onHumanRescuedReport(slotId: Int) {
+    fun onHumanRescuedReport(slotId: Int, saverSlot: Int = -1) {
         assertInEventLoop()
         if (isDestroyed) return
         val state = slotStates.getOrNull(slotId) ?: return
         state.isTrapped = false
         sim.slots[slotId].trappedAtMs = 0L
         state.trappedUntilMs = 0L
+        if (phase == Phase.RUNNING && !gameOverSent && saverSlot >= 0) {
+            if (scoreboard.recordSave(rescuedSlot = slotId, saverSlot = saverSlot, slots = slotStates)) {
+                Logger.info("[BattleSession] 队友救起: rescued=$slotId saver=$saverSlot(saves=${scoreboard.statsOf(saverSlot)?.saves})")
+            }
+        }
+    }
+
+    /** 仿真器/Bot 触发队友碰触救起：统一记入通用计分板并广播 S→C op 146 state=3。 */
+    internal fun onSimActorRescued(
+        slotId: Int,
+        saverSlot: Int,
+        x: Int,
+        y: Int,
+        grantInvuln: Boolean = false,
+    ): Boolean {
+        assertInEventLoop()
+        if (isDestroyed) return false
+        if (phase == Phase.RUNNING && !gameOverSent && saverSlot >= 0) {
+            if (scoreboard.recordSave(rescuedSlot = slotId, saverSlot = saverSlot, slots = slotStates)) {
+                Logger.info("[BattleSession] 队友救起: rescued=$slotId saver=$saverSlot(saves=${scoreboard.statsOf(saverSlot)?.saves})")
+            }
+        }
+        return freeBomber(slotId, saverSlot = saverSlot, x = x, y = y, grantInvuln = grantInvuln)
     }
 
     /** 广播槽位开启护盾（S→C op 146 state=9，`0x54E20F -> sub_45E923`）。 */
@@ -2196,7 +2229,7 @@ class BattleSession(
         assertInEventLoop()
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return false
         if (!sim.rescueActor(slotId, saverSlotId = saverSlot, x = x, y = y, grantInvuln = grantInvuln, sink = null)) return false
-        return freeBomber(slotId, saverSlot = saverSlot, x = x, y = y, grantInvuln = grantInvuln)
+        return onSimActorRescued(slotId, saverSlot = saverSlot, x = x, y = y, grantInvuln = grantInvuln)
     }
 
     // ========================================================================
@@ -2383,21 +2416,23 @@ class BattleSession(
         delayMs: Int,
         missionClear: Boolean = false,
     ): PKT {
-        val survivalCtrl = survival
+        val isSurvival = survival != null
         val mergedSlots = resultSlotsProvider().mapIndexed { idx, snap ->
             val reward = settlement?.slotRewards?.get(idx)
-            val sStat = survivalCtrl?.statsOf(idx)
+            val stat = scoreboard.statsOf(idx)
             when (snap) {
                 is GameResultSlotSnapshot.Human -> snap.copy(
                     expBefore = reward?.expBefore ?: snap.expBefore,
                     expAfter = reward?.expAfter ?: snap.expAfter,
                     lucciGained = reward?.lucciGained ?: snap.lucciGained,
-                    kills = sStat?.kills ?: snap.kills,
-                    deaths = sStat?.deaths ?: snap.deaths,
-                    maxCombo = sStat?.maxCombo ?: snap.maxCombo,
+                    kills = stat?.kills ?: snap.kills,
+                    saves = stat?.saves ?: snap.saves,
+                    deaths = if (isSurvival) (stat?.deaths ?: snap.deaths) else snap.deaths,
+                    maxCombo = if (isSurvival) (stat?.maxCombo ?: snap.maxCombo) else snap.maxCombo,
                 )
                 is GameResultSlotSnapshot.Ai -> snap.copy(
-                    kills = sStat?.kills ?: snap.kills,
+                    kills = stat?.kills ?: snap.kills,
+                    saves = stat?.saves ?: snap.saves,
                 )
                 GameResultSlotSnapshot.Empty -> snap
             }
@@ -2407,7 +2442,7 @@ class BattleSession(
             delayMs = delayMs,
             slots = mergedSlots,
             missionClear = missionClear,
-            survivalMode = survivalCtrl != null,
+            survivalMode = isSurvival,
         )
     }
 
@@ -2528,6 +2563,7 @@ class BattleSession(
             sim.slots[it.slotId].trappedAtMs = 0L
             sim.slots[it.slotId].rescueInvulnUntilMs = 0L
         }
+        scoreboard.reset()
         phase = Phase.RUNNING
         val now = nowMs()
         matchStartTimeMs = now
